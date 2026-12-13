@@ -57,12 +57,11 @@ rootNoiseEnabled = false
 rootPolicyTemperature = 1.0
 rootPolicyTemperatureEarly = 1.0
 winLossUtilityFactor = 1.0
-staticScoreUtilityFactor = 0.0
-dynamicScoreUtilityFactor = 0.40
 useLcbForSelection = true
 lcbStdevs = 5.0
 minVisitPropForLCB = 0.15
 cpuctExploration = 1.1
+reportAnalysisWinratesAs = SIDETOMOVE
 useGraphSearch = true
 """
 
@@ -120,7 +119,7 @@ def main():
                     gtp_moves.append([color, xy_to_gtp(int(x_s), int(y_s))])
                 req = {
                     "id": p["id"],
-                    "rules": "freestyle",
+                    "rules": {"basicRule": "FREESTYLE"},
                     "boardXSize": 15,
                     "boardYSize": 15,
                     "moves": gtp_moves,
@@ -145,18 +144,12 @@ def main():
                 # Let's check currentPlayer explicitly: default KataGo reportAnalysisWinratesAs=BLACK!
                 # Wait: check `rootInfo.currentPlayer` and convert cleanly to side-to-move (STM) perspective!
                 stm = ri.get("currentPlayer", "B" if len(src["moves"]) % 2 == 0 else "W")
-                # In KataGo analysis default (`reportAnalysisWinratesAs = BLACK`):
-                # `winrate` = P(Black win) + 0.5*P(Draw)? Actually KataGo `rootInfo` has `winrate` (Black winrate),
-                # or in KataGomo check `winrate`, `drawrate`! Let's store raw AND derive STM WDL carefully.
-                raw_win = float(ri.get("winrate", 0.5))
-                raw_draw = float(ri.get("drawrate", ri.get("noResult", 0.0)))
-                # KataGo winrate = P(win) + 0.5*P(draw) -> P(B_win) = raw_win - 0.5*raw_draw
-                b_win = max(0.0, min(1.0, raw_win - 0.5 * raw_draw))
-                b_loss = max(0.0, min(1.0, 1.0 - raw_draw - b_win))
-                if stm == "B":
-                    stm_wdl = [b_win, raw_draw, b_loss]
-                else:
-                    stm_wdl = [b_loss, raw_draw, b_win]
+                # With reportAnalysisWinratesAs = SIDETOMOVE, rootInfo["winrate"] is exact STM W + 0.5*D.
+                stm_wr = max(0.0, min(1.0, float(ri.get("winrate", 0.5))))
+                raw_draw = max(0.0, min(1.0, float(ri.get("drawrate", ri.get("noResult", 0.0)))))
+                stm_w = max(0.0, min(1.0, stm_wr - 0.5 * raw_draw))
+                stm_l = max(0.0, min(1.0, 1.0 - raw_draw - stm_w))
+                stm_wdl = [stm_w, raw_draw, stm_l]
 
                 # Build visit-count MCTS policy from `moveInfos`
                 move_infos = resp.get("moveInfos", [])

@@ -103,15 +103,15 @@ def score_subset(oracle_rows: list[dict], preds: list[dict]) -> dict:
     for o, pr in zip(oracle_rows, preds):
         ow, od, ol = o["oracle_wdl_stm"]
         pw, pd, pl = pr["wdl"]
-        # WDL KL(oracle || pred)
+        o_wr = ow + 0.5 * od
+        p_wr = pw + 0.5 * pd
+        # Binary winrate KL(o_wr || p_wr) - exact with KataGomo analysis winrate!
         kl_v = 0.0
-        for a, b in ((ow, pw), (od, pd), (ol, pl)):
+        for a, b in ((o_wr, p_wr), (1.0 - o_wr, 1.0 - p_wr)):
             if a > 1e-6:
                 kl_v += a * math.log(a / max(b, eps))
         wdl_kls.append(kl_v)
 
-        o_wr = ow + 0.5 * od
-        p_wr = pw + 0.5 * pd
         wr_mses.append((p_wr - o_wr) ** 2)
         wr_maes.append(abs(p_wr - o_wr))
 

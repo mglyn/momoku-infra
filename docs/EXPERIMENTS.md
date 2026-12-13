@@ -24,6 +24,16 @@ All Momoku matches use `bench/openings/stc_tune_256.json` (`ltc_validate_256.jso
 | `v1 (Policy ON)` vs `v1 (Policy OFF)` | 64 | `53 / 1 / 10` | 83.59% | `[1, 0, 8, 1, 22]` | **`+282.9 ± 127.4`** |
 | `Official (Policy ON)` vs `Official (Policy OFF)` | 64 | `55 / 5 / 4` | 89.84% | `[0, 0, 4, 5, 23]` | **`+378.7 ± 131.6`** |
 
+- **L1 Search-Independent Oracle Benchmark (`1,600` positions, KataGomo `b24c256` @ 1,600 visits, zero noise, 8-sym)**:
+
+| Bucket | Weight | `WR_KL` ↓ | `WR_MSE` ↓ | `Val AUC` ↑ | `Slope` | `Pol_KL` ↓ | `Top-1` ↑ | `Top-3` ↑ | `Only@3` ↑ | `P1` / `Ent` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **Overall (1,600)** | Official `Mix9sVQ` | **0.138** | **0.0483** | **0.9317** | 39.4 | **0.947** | **51.9%** | **77.0%** | **87.1%** | 0.455 / 1.74 |
+| | Self `v1` | 0.203 | 0.0733 | 0.8407 | 27.3 | 1.071 | 48.5% | 73.2% | 82.2% | 0.432 / 1.86 |
+| Endgame 46+ (300) | Official / Self `v1` | 0.110 / 0.180 | 0.0324 / 0.0552 | 0.9916 / 0.9708 | — | 0.705 / 0.742 | 53.0% / **54.0%** | 72.0% / **72.3%** | 89.8% / **91.2%** | — |
+| Midgame 13–45 (800) | Official / Self `v1` | **0.204** / 0.307 | **0.0710** / 0.1123 | **0.9072** / 0.7756 | — | **0.958** / 1.060 | **50.1%** / 47.5% | **74.4%** / 71.0% | **86.3%** / 81.3% | — |
+| Opening 5–12 (500) | Official / Self `v1` | 0.048 / 0.049 | 0.0215 / 0.0218 | — | — | **1.073** / 1.286 | **54.2%** / 46.8% | **84.2%** / 77.2% | **86.9%** / 79.8% | — |
+
 - **Key Takeaways**:
   1. Zero sign/coordinate/quantization bugs (depth-1 Pearson `r = 0.733` vs official, std `79.2` vs `79.7 cp`).
   2. Pure value gap on only 2.3M rows is `-141 Elo`; Policy + Policy-LMR synergy amplifies total gap to `-361 Elo`.
