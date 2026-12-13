@@ -36,20 +36,18 @@ def xy_to_sgf(x: int, y: int) -> str:
 
 
 def canonical_key(b_pts, w_pts):
-    best = None
-    for k in range(4):
-        for flip in (False, True):
-            def tf(pt):
-                x, y = pt
-                for _ in range(k):
-                    x, y = 14 - y, x
-                if flip:
-                    x = 14 - x
-                return (x, y)
-            key = (tuple(sorted(tf(p) for p in b_pts)), tuple(sorted(tf(p) for p in w_pts)))
-            if best is None or key < best:
-                best = key
-    return best
+    # Fast unrolled D4 canonicalization (8 symmetries, zero inner loops)
+    syms = (
+        (tuple(sorted(b_pts)), tuple(sorted(w_pts))),
+        (tuple(sorted((14 - x, y) for x, y in b_pts)), tuple(sorted((14 - x, y) for x, y in w_pts))),
+        (tuple(sorted((x, 14 - y) for x, y in b_pts)), tuple(sorted((x, 14 - y) for x, y in w_pts))),
+        (tuple(sorted((14 - x, 14 - y) for x, y in b_pts)), tuple(sorted((14 - x, 14 - y) for x, y in w_pts))),
+        (tuple(sorted((y, x) for x, y in b_pts)), tuple(sorted((y, x) for x, y in w_pts))),
+        (tuple(sorted((14 - y, x) for x, y in b_pts)), tuple(sorted((14 - y, x) for x, y in w_pts))),
+        (tuple(sorted((y, 14 - x) for x, y in b_pts)), tuple(sorted((y, 14 - x) for x, y in w_pts))),
+        (tuple(sorted((14 - y, 14 - x) for x, y in b_pts)), tuple(sorted((14 - y, 14 - x) for x, y in w_pts))),
+    )
+    return min(syms)
 
 
 def rand_edge(rng, max_d=2):
@@ -97,25 +95,41 @@ def gen_wide_split(rng):
 
 
 def gen_edge_corner(rng):
+    # Mix 65% 3-ply + 35% 5-ply edge/corner clusters so D4 space is >10^7 (never saturates)
+    is_5ply = rng.random() < 0.35
     for _ in range(100):
         a = rand_corner(rng, 3) if rng.random() < 0.55 else rand_edge(rng, 2)
         used = {a}
-        p2 = sample_near(rng, a, 4, used); used.add(p2)
-        p3 = sample_near(rng, a, 5, used)
-        xs = (a[0], p2[0], p3[0]); ys = (a[1], p2[1], p3[1])
-        if 2 <= max(max(xs) - min(xs), max(ys) - min(ys)) <= 6:
-            return [a, p3], [p2]
+        p2 = sample_near(rng, a, 5, used); used.add(p2)
+        p3 = sample_near(rng, a, 6, used); used.add(p3)
+        if not is_5ply:
+            xs = (a[0], p2[0], p3[0]); ys = (a[1], p2[1], p3[1])
+            if 2 <= max(max(xs) - min(xs), max(ys) - min(ys)) <= 7:
+                return [a, p3], [p2]
+        else:
+            p4 = sample_near(rng, a, 6, used); used.add(p4)
+            p5 = sample_near(rng, a, 6, used)
+            xs = (a[0], p2[0], p3[0], p4[0], p5[0]); ys = (a[1], p2[1], p3[1], p4[1], p5[1])
+            if 2 <= max(max(xs) - min(xs), max(ys) - min(ys)) <= 8:
+                return [a, p3, p5], [p2, p4]
     return [(1, 1), (3, 2)], [(2, 3)]
 
 
 def gen_edge_center(rng):
+    is_5ply = rng.random() < 0.25
     for _ in range(100):
         if rng.random() < 0.5:
             b1, b2, w1 = rand_edge(rng, 2), rand_center(rng), (rand_center(rng) if rng.random() < 0.6 else rand_edge(rng, 3))
         else:
             b1, b2, w1 = rand_edge(rng, 2), rand_corner(rng, 3), rand_center(rng)
-        if len({b1, b2, w1}) == 3:
+        used = {b1, b2, w1}
+        if len(used) < 3:
+            continue
+        if not is_5ply:
             return [b1, b2], [w1]
+        w2 = sample_near(rng, b2, 4, used); used.add(w2)
+        b3 = sample_near(rng, b1 if rng.random() < 0.5 else b2, 4, used)
+        return [b1, b2, b3], [w1, w2]
     return [(1, 7), (7, 7)], [(8, 8)]
 
 
@@ -214,7 +228,10 @@ def main():
     for name, frac, fn in archetypes:
         tgt = int(round(args.candidates * frac))
         got = 0
-        while got < tgt:
+        attempts = 0
+        max_attempts = tgt * 30
+        while got < tgt and attempts < max_attempts:
+            attempts += 1
             b_pts, w_pts = fn(rng)
             key = canonical_key(b_pts, w_pts)
             if key in seen:
@@ -222,6 +239,8 @@ def main():
             seen.add(key)
             cands.append((name, b_pts, w_pts))
             got += 1
+        if got < tgt:
+            print(f"  [warn] archetype={name} saturated at {got:,}/{tgt:,} after {attempts:,} attempts", flush=True)
     rng.shuffle(cands)
     print(f"Generated {len(cands):,} D4-unique candidates in {time.time()-t0:.1f}s. Scoring with KataGomo raw NN (1v)...", flush=True)
 
@@ -318,6 +337,10 @@ def main():
     rng.shuffle(mild)
     rng.shuffle(extreme)
     selected = balanced[:n_bal_tgt] + mild[:n_mild_tgt] + extreme[:n_ext_tgt]
+    if len(selected) < args.target:
+        leftovers = balanced[n_bal_tgt:] + mild[n_mild_tgt:] + extreme[n_ext_tgt:]
+        rng.shuffle(leftovers)
+        selected.extend(leftovers[: args.target - len(selected)])
     rng.shuffle(selected)
 
     os.makedirs(args.output_dir, exist_ok=True)
