@@ -47,11 +47,8 @@ optim_type: adamw
 learning_rate: 0.002
 weight_decay: 1.0e-7
 clip_grad_norm: 1.0
-lr_scheduler_type: step
-lr_scheduler_args:
-  step_size: 5000
-  step_gamma: 0.7
-iterations: 20000
+lr_scheduler_type: cosine
+iterations: 22000
 log_interval: 250
 show_interval: 500
 val_interval: 2500

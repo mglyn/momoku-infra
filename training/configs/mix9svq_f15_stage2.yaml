@@ -13,8 +13,9 @@ model_args:
   num_codebooks: 1
   use_cosine_sim: false
   kmeans_init: true
+  kmeans_sample_multiplier: 4
   ema_update: true
-  rotation_trick: false
+  rotation_trick: true
 load_from: run_dirs/momoku_mix9s_v2/ckpts/ckpt_ema0.999_mix9s_basicns_64f32p64v32d_0020000.pt
 data_pipelines:
   line_encoding:
@@ -50,16 +51,13 @@ loss_args:
   policy_reg_lambda: 0.001
   value_policy_ratio: 4
   vq_lambda: 1.0
-batch_size: 1024
+batch_size: 2048
 optim_type: adamw
 learning_rate: 0.0005
 weight_decay: 1.0e-7
 clip_grad_norm: 1.0
-lr_scheduler_type: step
-lr_scheduler_args:
-  step_size: 4000
-  step_gamma: 0.7
-iterations: 15000
+lr_scheduler_type: cosine
+iterations: 10000
 log_interval: 250
 show_interval: 500
 val_interval: 2500

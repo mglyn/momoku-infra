@@ -48,9 +48,23 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
   - On iteration 4, `vq.forward` emits `vq_loss` and `vq_*` metrics for the first time, tripping `_synchronize_step_validity`.
 - **Solution**: Apply `patches/trainer-vq-kmeans-schema.patch`, which allows the one-time schema promotion when `vq_loss` first appears on a model with VQ modules.
 
-### 2.4 Stage 2 VQ Under-Training Leaves Dead Codebook Entries
-- **Symptom**: Running Stage 2 for only 6,000 steps (~2.6 epochs on 2.3M rows) left validation loss still dropping steeply (`1.7285 → 1.7065 → 1.6806`) and `mapping 2` with **18.3% unused codes** (`12,023 / 65,536`).
-- **Solution**: Run Stage 2 long enough for VQ perplexity and val loss to plateau (≥ 15,000–30,000 steps on small/medium datasets, up to 200k+ on 30M+ rows).
+### 2.4 Stage 2 VQ Under-Training & `rotation_trick` + `kmeans_sample_multiplier`
+- **Symptom**: Running Stage 2 for only 6,000 steps with `rotation_trick: false` and `kmeans_sample_multiplier: 1` left `mapping 1/2` with 14%–24% unused codebook entries (`9,401` / `15,855` dead codes in v2).
+- **Solution**: Enable **`rotation_trick: true`** and **`kmeans_sample_multiplier: 4`** with `lr_scheduler_type: cosine` and ≥10,000 steps @ BS=2048. In v3 this raised active codebook utilization to **`96.2%` (`mapping 1`, only 2,508 unused) / `90.1%` (`mapping 2`, 6,489 unused)** with **zero Stage 1 → Stage 2 validation policy loss degradation** (`1.3503 → 1.3442`).
+
+### 2.5 `--dynamo_backend no` Costs 2.9× Training Speed on RTX 5090D v2
+- **Symptom**: Passing `--dynamo_backend no` kept 5090D v2 at 60–64% GPU utilization (`9,470 samples/s` on Stage 1 `Mix9s`—half the throughput of an RTX 4080 SUPER!).
+- **Solution**: Use **`--dynamo_backend inductor --dynamo_mode max-autotune`** for Stage 1 (`BS=2048`) and **`--dynamo_backend inductor --dynamo_mode default`** for Stage 2 (`BS=2048`). Measured on 5090D v2: Stage 1 jumped **`9,470 → 27,790 samples/s` (`2.93×`, 99% GPU util)** and Stage 2 jumped **`6,900 → 13,900–17,200 samples/s` (`2.0–2.5×`)**.
+
+### 2.6 `configargparse` + PyYAML 1.1 Scientific-Notation String Trap (`eta_min: 1.0e-5`)
+- **Symptom**: Putting `lr_scheduler_args: {eta_min: 0.00001}` or `1.0e-5` in YAML triggers `TypeError: unsupported operand type(s) for -: 'float' and 'str'` inside `CosineAnnealingLR.step()`.
+- **Root cause**: `configargparse` parses `0.00001` to Python float `1e-05`, re-serializes the dict with `str(1e-05) == "1e-05"` (no decimal point), and `type=yaml.safe_load` (PyYAML 1.1) parses `"1e-05"` without a decimal point as a `str`.
+- **Solution**: Omit `lr_scheduler_args` for `cosine` (the trainer default is already Python float `1e-5`), or use values whose `str()` keeps a decimal point (e.g., `0.0001`).
+
+### 2.7 `muon-adamw` Unclipped Gradient Spike on Fake-Quantized `Mix9s`
+- **Symptom**: Training `Mix9s` with `optim_type: muon-adamw` (`lr=0.002`) converged ~3× faster initially (`Val@10k = 0.9572`), then suffered a sudden `15×` gradient norm spike (`0.94 → 13.87`) at iteration 13,000 that collapsed the feature mapping (`Loss 0.99 → 1.76`, never recovered).
+- **Root cause**: `utils/training_utils.py` defaults `muon_args.clip_gradients = False`, and Muon's orthogonalized step size is much larger than AdamW at `lr=0.002` against `Mix9s`'s clamped fake-quantization boundaries.
+- **Solution**: Use `optim_type: adamw` (`lr=0.002`, `cosine`, `clip_grad_norm=1.0`) for rock-solid zero-spike convergence (or if experimenting with `muon-adamw`, explicitly enable `clip_gradients: true` and lower `lr`).
 
 ---
 
