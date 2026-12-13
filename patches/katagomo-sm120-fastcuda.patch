@@ -1,0 +1,318 @@
+diff --git a/cpp/neuralnet/fastcuda_kernels.cu b/cpp/neuralnet/fastcuda_kernels.cu
+index 543962e..08f264b 100644
+--- a/cpp/neuralnet/fastcuda_kernels.cu
++++ b/cpp/neuralnet/fastcuda_kernels.cu
+@@ -4814,7 +4814,7 @@ gemmGrpResRmsKernel(
+   constexpr int G_PER_W = NT / 4; // 1 (WN=32) or 2 (WN=64)
+   union SmemLayout {
+     struct { int8_t a[STAGES][BM * 64]; int8_t w[STAGES][C_DIM * 64]; } main;
+-    struct { float ss[BM][WN_W]; float mx[BM][WN_W]; } red;
++    struct { half h[BM / 2][C_DIM]; float ss[BM / 2][WN_W]; float mx[BM / 2][WN_W]; } red;
+   };
+   extern __shared__ __align__(16) uint8_t dyn_smem_u8[];
+   SmemLayout& smem = *reinterpret_cast<SmemLayout*>(dyn_smem_u8);
+@@ -4970,13 +4970,12 @@ gemmGrpResRmsKernel(
+     }
+   }
+ 
+-  __syncthreads();
+-  uint4 hOut[4][G_PER_W];
+   #pragma unroll
+   for (int mr = 0; mr < 2; mr++) {
++    __syncthreads();
+     #pragma unroll
+     for (int hr = 0; hr < 2; hr++) {
+-      const int ridx = mr * 2 + hr;
++      const int slr = wm * 16 + hr * 8 + gr;
+       const int lr = wm * WM + mr * 16 + hr * 8 + gr;
+       const int gr_out = mBase + lr;
+       const bool live = (gr_out < M);
+@@ -5006,40 +5005,35 @@ gemmGrpResRmsKernel(
+             ss = fmaf(fv.x, fv.x, fmaf(fv.y, fv.y, ss));
+           }
+           *reinterpret_cast<uint4*>(D + (size_t)gr_out * C_DIM + colBase + q4*8) = val;
+-          hOut[ridx][g] = val;
++          *reinterpret_cast<uint4*>(&smem.red.h[slr][colBase + q4*8]) = val;
+         }
+       }
+       ss += __shfl_xor_sync(0xffffffff, ss, 1);
+       ss += __shfl_xor_sync(0xffffffff, ss, 2);
+-      if (q4 == 0) smem.red.ss[lr][wn] = ss;
++      if (q4 == 0) smem.red.ss[slr][wn] = ss;
+     }
+-  }
+-  __syncthreads();
++    __syncthreads();
+ 
+-  uint4 gam[G_PER_W];
+-  #pragma unroll
+-  for (int g = 0; g < G_PER_W; g++) {
+-    gam[g] = __ldg(reinterpret_cast<const uint4*>(nextGamma + wn * WN + g * 32 + q4 * 8));
+-  }
+-  float rstd_r[4];
+-  #pragma unroll
+-  for (int mr = 0; mr < 2; mr++) {
++    float rstd_r[2];
+     #pragma unroll
+     for (int hr = 0; hr < 2; hr++) {
+-      const int ridx = mr * 2 + hr;
++      const int slr = wm * 16 + hr * 8 + gr;
+       const int lr = wm * WM + mr * 16 + hr * 8 + gr;
+       const int gr_out = mBase + lr;
+       float ss_tot = 0.0f;
+       #pragma unroll
+-      for (int w = 0; w < WN_W; w++) ss_tot += smem.red.ss[lr][w];
++      for (int w = 0; w < WN_W; w++) ss_tot += smem.red.ss[slr][w];
+       float rstd = rsqrtf(ss_tot * (1.0f / (float)C_DIM) + eps);
+-      rstd_r[ridx] = rstd;
++      rstd_r[hr] = rstd;
+       float mx = 0.0f;
+       if (gr_out < M) {
+         #pragma unroll
+         for (int g = 0; g < G_PER_W; g++) {
+-          const half2* vh = reinterpret_cast<const half2*>(&hOut[ridx][g]);
+-          const half2* gh = reinterpret_cast<const half2*>(&gam[g]);
++          const int colBase = wn * WN + g * 32;
++          uint4 hval = *reinterpret_cast<const uint4*>(&smem.red.h[slr][colBase + q4*8]);
++          uint4 gval = __ldg(reinterpret_cast<const uint4*>(nextGamma + colBase + q4*8));
++          const half2* vh = reinterpret_cast<const half2*>(&hval);
++          const half2* gh = reinterpret_cast<const half2*>(&gval);
+           #pragma unroll
+           for (int k = 0; k < 4; k++) {
+             float2 fv = __half22float2(vh[k]);
+@@ -5050,16 +5044,13 @@ gemmGrpResRmsKernel(
+       }
+       mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
+       mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
+-      if (q4 == 0) smem.red.mx[lr][wn] = mx;
++      if (q4 == 0) smem.red.mx[slr][wn] = mx;
+     }
+-  }
+-  __syncthreads();
++    __syncthreads();
+ 
+-  #pragma unroll
+-  for (int mr = 0; mr < 2; mr++) {
+     #pragma unroll
+     for (int hr = 0; hr < 2; hr++) {
+-      const int ridx = mr * 2 + hr;
++      const int slr = wm * 16 + hr * 8 + gr;
+       const int lr = wm * WM + mr * 16 + hr * 8 + gr;
+       const int gr_out = mBase + lr;
+       if (gr_out >= Mp_alloc) continue;
+@@ -5072,14 +5063,17 @@ gemmGrpResRmsKernel(
+       }
+       float mx_tot = 0.0f;
+       #pragma unroll
+-      for (int w = 0; w < WN_W; w++) mx_tot = fmaxf(mx_tot, smem.red.mx[lr][w]);
++      for (int w = 0; w < WN_W; w++) mx_tot = fmaxf(mx_tot, smem.red.mx[slr][w]);
+       float sc = fmaxf(mx_tot, 1e-12f) * (1.0f / 127.0f);
+-      float inv_s = (127.0f / fmaxf(mx_tot, 1e-12f)) * rstd_r[ridx];
++      float inv_s = (127.0f / fmaxf(mx_tot, 1e-12f)) * rstd_r[hr];
+       if (wn == 0 && q4 == 0) rowScale[gr_out] = sc;
+       #pragma unroll
+       for (int g = 0; g < G_PER_W; g++) {
+-        const half2* vh = reinterpret_cast<const half2*>(&hOut[ridx][g]);
+-        const half2* gh = reinterpret_cast<const half2*>(&gam[g]);
++        const int colBase = wn * WN + g * 32;
++        uint4 hval = *reinterpret_cast<const uint4*>(&smem.red.h[slr][colBase + q4*8]);
++        uint4 gval = __ldg(reinterpret_cast<const uint4*>(nextGamma + colBase + q4*8));
++        const half2* vh = reinterpret_cast<const half2*>(&hval);
++        const half2* gh = reinterpret_cast<const half2*>(&gval);
+         float2 f0 = __half22float2(vh[0]), g0 = __half22float2(gh[0]);
+         float2 f1 = __half22float2(vh[1]), g1 = __half22float2(gh[1]);
+         float2 f2 = __half22float2(vh[2]), g2 = __half22float2(gh[2]);
+@@ -5087,7 +5081,7 @@ gemmGrpResRmsKernel(
+         uint2 out;
+         out.x = pack_s8x4_ptx(f0.x*g0.x*inv_s, f0.y*g0.y*inv_s, f1.x*g1.x*inv_s, f1.y*g1.y*inv_s);
+         out.y = pack_s8x4_ptx(f2.x*g2.x*inv_s, f2.y*g2.y*inv_s, f3.x*g3.x*inv_s, f3.y*g3.y*inv_s);
+-        *reinterpret_cast<uint2*>(Y_q + (size_t)gr_out * C_DIM + wn * WN + g * 32 + q4 * 8) = out;
++        *reinterpret_cast<uint2*>(Y_q + (size_t)gr_out * C_DIM + colBase + q4 * 8) = out;
+       }
+     }
+   }
+@@ -6897,9 +6891,13 @@ struct FastCudaFullEngineImpl {
+       (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+     };
+     if constexpr (C_DIM == 256) {
+-      setSm(gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32, 64, 2, 8, 3, 1>, 3 * (64 + 256) * 64);
+-      setSm(gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32, 32, 1, 8, 2, 2>, 2 * (32 + 256) * 64);
+-      setSm(gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32, 32, 1, 8, 3, 1>, 3 * (32 + 256) * 64);
++      setSm(gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32,  64, 2, 8, 3, 1>, 3 * ( 64 + 256) * 64);
++      setSm(gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32,  32, 1, 8, 2, 2>, 2 * ( 32 + 256) * 64);
++      setSm(gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32,  32, 1, 8, 3, 1>, 3 * ( 32 + 256) * 64);
++      setSm(gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32,  64, 2, 4, 2, 2>, 2 * ( 64 + 256) * 64);
++      setSm(gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32, 128, 4, 4, 2, 1>, 2 * (128 + 256) * 64);
++      setSm(gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32, 128, 4, 4, 3, 1>, 3 * (128 + 256) * 64);
++      setSm(gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32,  64, 2, 4, 3, 1>, 3 * ( 64 + 256) * 64);
+     } else {
+       setSm(gemmGrpResRmsKernel<K_DIM, 384, IS_GRP32, 64, 2, 6, 3, 1>, 3 * (64 + 384) * 64);
+       setSm(gemmGrpResRmsKernel<K_DIM, 384, IS_GRP32, 64, 2, 6, 2, 1>, 2 * (64 + 384) * 64);
+@@ -6913,9 +6911,13 @@ struct FastCudaFullEngineImpl {
+     half* D, const half* nextGamma, int8_t* Y_q, float* rowScale, float eps, cudaStream_t s
+   ) const {
+     if constexpr (C_DIM == 256) {
+-      if      (variant == 0) gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32, 64, 2, 8, 3, 1><<<(M + 63) / 64, 512, 3 * (64 + 256) * 64, s>>>(A, sA_col, W, sW, D, nextGamma, Y_q, rowScale, M, Mp_alloc, eps);
+-      else if (variant == 1) gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32, 32, 1, 8, 2, 2><<<(M + 31) / 32, 256, 2 * (32 + 256) * 64, s>>>(A, sA_col, W, sW, D, nextGamma, Y_q, rowScale, M, Mp_alloc, eps);
+-      else                   gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32, 32, 1, 8, 3, 1><<<(M + 31) / 32, 256, 3 * (32 + 256) * 64, s>>>(A, sA_col, W, sW, D, nextGamma, Y_q, rowScale, M, Mp_alloc, eps);
++      if      (variant == 0) gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32,  64, 2, 8, 3, 1><<<(M +  63) /  64, 512, 3 * ( 64 + 256) * 64, s>>>(A, sA_col, W, sW, D, nextGamma, Y_q, rowScale, M, Mp_alloc, eps);
++      else if (variant == 1) gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32,  32, 1, 8, 2, 2><<<(M +  31) /  32, 256, 2 * ( 32 + 256) * 64, s>>>(A, sA_col, W, sW, D, nextGamma, Y_q, rowScale, M, Mp_alloc, eps);
++      else if (variant == 2) gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32,  32, 1, 8, 3, 1><<<(M +  31) /  32, 256, 3 * ( 32 + 256) * 64, s>>>(A, sA_col, W, sW, D, nextGamma, Y_q, rowScale, M, Mp_alloc, eps);
++      else if (variant == 3) gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32,  64, 2, 4, 2, 2><<<(M +  63) /  64, 256, 2 * ( 64 + 256) * 64, s>>>(A, sA_col, W, sW, D, nextGamma, Y_q, rowScale, M, Mp_alloc, eps);
++      else if (variant == 4) gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32, 128, 4, 4, 2, 1><<<(M + 127) / 128, 512, 2 * (128 + 256) * 64, s>>>(A, sA_col, W, sW, D, nextGamma, Y_q, rowScale, M, Mp_alloc, eps);
++      else if (variant == 5) gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32, 128, 4, 4, 3, 1><<<(M + 127) / 128, 512, 3 * (128 + 256) * 64, s>>>(A, sA_col, W, sW, D, nextGamma, Y_q, rowScale, M, Mp_alloc, eps);
++      else                   gemmGrpResRmsKernel<K_DIM, 256, IS_GRP32,  64, 2, 4, 3, 1><<<(M +  63) /  64, 256, 3 * ( 64 + 256) * 64, s>>>(A, sA_col, W, sW, D, nextGamma, Y_q, rowScale, M, Mp_alloc, eps);
+     } else {
+       if      (variant == 0) gemmGrpResRmsKernel<K_DIM, 384, IS_GRP32, 64, 2, 6, 3, 1><<<(M + 63) / 64, 384, 3 * (64 + 384) * 64, s>>>(A, sA_col, W, sW, D, nextGamma, Y_q, rowScale, M, Mp_alloc, eps);
+       else if (variant == 1) gemmGrpResRmsKernel<K_DIM, 384, IS_GRP32, 64, 2, 6, 2, 1><<<(M + 63) / 64, 384, 2 * (64 + 384) * 64, s>>>(A, sA_col, W, sW, D, nextGamma, Y_q, rowScale, M, Mp_alloc, eps);
+@@ -7187,10 +7189,10 @@ struct FastCudaFullEngineImpl {
+           useFusedOutRms = itOr->second.first;
+           i8OutRmsVar    = itOr->second.second;
+         } else {
+-          float bestFusMs = 1e9f; int bestFusV = multiStream ? 1 : 0;
+-          const int vStart = multiStream ? 1 : 0;
+-          const int vEnd   = multiStream ? 2 : 3;
+-          for (int v = vStart; v < vEnd; v++) {
++          float bestFusMs = 1e9f; int bestFusV = multiStream ? 3 : 0;
++          const int nFusV = (C_DIM == 256) ? 7 : 3;
++          for (int v = 0; v < nFusV; v++) {
++            if (multiStream && C_DIM == 256 && (v == 0 || v == 2 || v == 5 || v == 6)) continue;
+             float ms = timeKernelGraphLayers([&](const DeviceLayerWeights& Li) {
+               if (C_DIM == 256) launchGrpResRms<256, 256, true>(v, qBufI8, d_grp_scale, reinterpret_cast<const int8_t*>(Li.w_out), reinterpret_cast<const float*>(Li.s_out), d_h_chunk, Li.norm2_gamma, reinterpret_cast<int8_t*>(d_scratch), d_row_scale, Li.norm2_eps, stream);
+               else              launchGrpResRms<384, 384, true>(v, qBufI8, d_grp_scale, reinterpret_cast<const int8_t*>(Li.w_out), reinterpret_cast<const float*>(Li.s_out), d_h_chunk, Li.norm2_gamma, reinterpret_cast<int8_t*>(d_scratch), d_row_scale, Li.norm2_eps, stream);
+@@ -7215,6 +7217,9 @@ struct FastCudaFullEngineImpl {
+           float tB2 = timeKernelGraphLayers(runFus, e0, e1);
+           float tA2 = timeKernelGraphLayers(runSep, e0, e1);
+           useFusedOutRms = ((tB1 + tB2) < (tA1 + tA2) * 0.99f);
++          if (const char* eF = std::getenv("KATAGO_FASTCUDA_FORCE_FUSED_RMS")) useFusedOutRms = (eF[0] == '1');
++          if (const char* eV = std::getenv("KATAGO_FASTCUDA_VERBOSE")) if (eV[0] == '1')
++            std::fprintf(stderr, "[FC_OUT_RMS] sep=%.3fms fus(v=%d)=%.3fms -> use=%d\n", 0.5f*(tA1+tA2), bestFusV, 0.5f*(tB1+tB2), (int)useFusedOutRms);
+           i8OutRmsVar = bestFusV;
+           g_fusedOutRmsCache[orKey] = {useFusedOutRms, i8OutRmsVar};
+         }
+@@ -7361,10 +7366,10 @@ struct FastCudaFullEngineImpl {
+           useFusedDnRms = itDr->second.first;
+           i8DnRmsVar    = itDr->second.second;
+         } else {
+-          float bestFusMs = 1e9f; int bestFusV = multiStream ? 1 : 0;
+-          const int vStart = multiStream ? 1 : 0;
+-          const int vEnd   = multiStream ? 2 : 3;
+-          for (int v = vStart; v < vEnd; v++) {
++          float bestFusMs = 1e9f; int bestFusV = multiStream ? 3 : 0;
++          const int nFusV = (C_DIM == 256) ? 7 : 3;
++          for (int v = 0; v < nFusV; v++) {
++            if (multiStream && C_DIM == 256 && (v == 0 || v == 2 || v == 5 || v == 6)) continue;
+             float ms = timeKernelGraphLayers([&](const DeviceLayerWeights& Li) {
+               if (C_DIM == 256) launchGrpResRms<768,  256, false>(v, scrI8, d_grp_scale, reinterpret_cast<const int8_t*>(Li.w_down), reinterpret_cast<const float*>(Li.s_down), d_h_chunk, Li.norm1_gamma, reinterpret_cast<int8_t*>(d_qbuf), d_row_scale, Li.norm1_eps, stream);
+               else              launchGrpResRms<1024, 384, false>(v, scrI8, d_grp_scale, reinterpret_cast<const int8_t*>(Li.w_down), reinterpret_cast<const float*>(Li.s_down), d_h_chunk, Li.norm1_gamma, reinterpret_cast<int8_t*>(d_qbuf), d_row_scale, Li.norm1_eps, stream);
+@@ -7389,6 +7394,9 @@ struct FastCudaFullEngineImpl {
+           float tB2 = timeKernelGraphLayers(runFus, e0, e1);
+           float tA2 = timeKernelGraphLayers(runSep, e0, e1);
+           useFusedDnRms = ((tB1 + tB2) < (tA1 + tA2) * 0.99f);
++          if (const char* eF = std::getenv("KATAGO_FASTCUDA_FORCE_FUSED_RMS")) useFusedDnRms = (eF[0] == '1');
++          if (const char* eV = std::getenv("KATAGO_FASTCUDA_VERBOSE")) if (eV[0] == '1')
++            std::fprintf(stderr, "[FC_DN_RMS]  sep=%.3fms fus(v=%d)=%.3fms -> use=%d\n", 0.5f*(tA1+tA2), bestFusV, 0.5f*(tB1+tB2), (int)useFusedDnRms);
+           i8DnRmsVar = bestFusV;
+           g_fusedDnRmsCache[drKey] = {useFusedDnRms, i8DnRmsVar};
+         }
+@@ -7915,9 +7923,10 @@ struct FastCudaFullEngineImpl {
+       throw std::runtime_error("FastCudaFullEngine: ropeCosSinPerLayer size mismatch");
+     }
+ 
+-    int ccMajor = 0, ccMinor = 0;
++    int ccMajor = 0, ccMinor = 0, smCount = 0;
+     FC_CHECK_CUDA(cudaDeviceGetAttribute(&ccMajor, cudaDevAttrComputeCapabilityMajor, gpuIdx));
+     FC_CHECK_CUDA(cudaDeviceGetAttribute(&ccMinor, cudaDevAttrComputeCapabilityMinor, gpuIdx));
++    FC_CHECK_CUDA(cudaDeviceGetAttribute(&smCount, cudaDevAttrMultiProcessorCount, gpuIdx));
+     const bool isSm120 = (ccMajor >= 10);
+     isSm120Dev = isSm120;
+     multiStream = (concurrentStreams >= 2);
+@@ -7927,7 +7936,7 @@ struct FastCudaFullEngineImpl {
+     // - SM 8.9 (Ada / 4090 D): int8 (All-Fused INT8 + FP16 Attn, zero calibration)
+     const bool hasModelClip = (!model.layers.empty() && model.layers[0].swigluClip > 0.0f);
+     if (reqMode == FastCudaMode::AUTO) {
+-      mode = isSm120 ? FastCudaMode::PERF_INT8_MX8 : FastCudaMode::INT8;
++      mode = (isSm120 && !(C_DIM == 256 && !hasModelClip)) ? FastCudaMode::PERF_INT8_MX8 : FastCudaMode::INT8;
+     } else {
+       mode = reqMode;
+     }
+@@ -7952,6 +7961,8 @@ struct FastCudaFullEngineImpl {
+     }
+     inv_gA_norm = hasModelClip ? 256.0f : 64.0f;
+     inv_gA_prod = hasModelClip ? 160.0f : 6.0f;
++    if (const char* eN = std::getenv("KATAGO_FASTCUDA_INV_GA_NORM")) { float v = (float)std::atof(eN); if (v > 0.0f) inv_gA_norm = v; }
++    if (const char* eP = std::getenv("KATAGO_FASTCUDA_INV_GA_PROD")) { float v = (float)std::atof(eP); if (v > 0.0f) inv_gA_prod = v; }
+ 
+     p1 = model.p1Channels;
+     g1 = model.g1Channels;
+@@ -7987,6 +7998,9 @@ struct FastCudaFullEngineImpl {
+       // SM 12.0 96 MB L2 residency for multi-stream 19x19 B=64 S=2 (+2.7-3.1% on b36 & b24!)
+       microB = 32;
+       nChunks = totalB / 32;
++    } else if (isSm120 && smCount == 170 && boardLen == 15 && totalB > 85 && (totalB % 85) == 0) {
++      microB = 85;
++      nChunks = totalB / 85;
+     } else if (totalB > 64 && (totalB % 64) == 0) {
+       microB = 64;
+       nChunks = totalB / 64;
+@@ -8238,8 +8252,12 @@ struct FastCudaFullEngineImpl {
+ 
+     int nv4Edge = 0;
+     if (const char* envEdg = std::getenv("KATAGO_FASTCUDA_NV4_EDGE")) nv4Edge = std::atoi(envEdg);
++    int dn4Edge = -1;
++    if (const char* envDEdg = std::getenv("KATAGO_FASTCUDA_DN4_EDGE")) dn4Edge = std::atoi(envDEdg);
+     int qkvEdge = 2;
+     if (const char* envQEdg = std::getenv("KATAGO_FASTCUDA_QKV_EDGE")) qkvEdge = std::atoi(envQEdg);
++    bool allowUnclippedDn4 = false;
++    if (const char* envAD4 = std::getenv("KATAGO_FASTCUDA_ALLOW_UNCLIPPED_DN4")) allowUnclippedDn4 = (envAD4[0] == '1');
+ 
+     const bool hasValidSidecar = (sidecar != nullptr && sidecar->loaded &&
+                               (int)sidecar->numLayers == nLayers &&
+@@ -8276,20 +8294,25 @@ struct FastCudaFullEngineImpl {
+       } else if (mode == FastCudaMode::PERF_INT8_MX8_FP8A) {
+         qQkv = ProjQuant::INT8; qOut = ProjQuant::MXFP8; qUg = ProjQuant::INT8; qDn = ProjQuant::MXFP8;
+       } else if (mode == FastCudaMode::PERF_INT8_DN4) {
++        const int effDnEdge = (dn4Edge >= 0) ? dn4Edge : nv4Edge;
+         qQkv = ProjQuant::INT8;
+         qOut = sm120UseInt8Out ? ProjQuant::INT8 : ProjQuant::MXFP8;
+         qUg  = ProjQuant::INT8;
+-        qDn  = ProjQuant::NVFP4;
++        qDn  = (effDnEdge > 0 && (i < effDnEdge || i >= nLayers - effDnEdge)) ? ProjQuant::INT8 : ProjQuant::NVFP4;
+       } else if (mode == FastCudaMode::PERF_INT8_NV4) {
++        const int effDnEdge = (dn4Edge >= 0) ? dn4Edge : nv4Edge;
++        const bool useDnNv4 = hasModelClip || hasValidSidecar || allowUnclippedDn4;
+         qQkv = ProjQuant::INT8;
+         qOut = sm120UseInt8Out ? ProjQuant::INT8 : ProjQuant::MXFP8;
+         qUg  = (nv4Edge > 0 && (i < nv4Edge || i >= nLayers - nv4Edge)) ? ProjQuant::INT8 : ProjQuant::NVFP4;
+-        qDn  = hasModelClip ? ProjQuant::NVFP4 : ProjQuant::MXFP8;
++        qDn  = (effDnEdge > 0 && (i < effDnEdge || i >= nLayers - effDnEdge)) ? ProjQuant::INT8 : (useDnNv4 ? ProjQuant::NVFP4 : ProjQuant::MXFP8);
+       } else if (mode == FastCudaMode::PERF_NV4_ALL) {
++        const int effDnEdge = (dn4Edge >= 0) ? dn4Edge : nv4Edge;
++        const bool useDnNv4 = hasModelClip || hasValidSidecar || allowUnclippedDn4;
+         qQkv = (qkvEdge > 0 && (i < qkvEdge || i >= nLayers - qkvEdge)) ? ProjQuant::INT8 : ProjQuant::NVFP4;
+         qOut = sm120UseInt8Out ? ProjQuant::INT8 : ProjQuant::MXFP8;
+         qUg  = (nv4Edge > 0 && (i < nv4Edge || i >= nLayers - nv4Edge)) ? ProjQuant::INT8 : ProjQuant::NVFP4;
+-        qDn  = hasModelClip ? ProjQuant::NVFP4 : ProjQuant::MXFP8;
++        qDn  = (effDnEdge > 0 && (i < effDnEdge || i >= nLayers - effDnEdge)) ? ProjQuant::INT8 : (useDnNv4 ? ProjQuant::NVFP4 : ProjQuant::MXFP8);
+       } else if (mode == FastCudaMode::MXFP8 || mode == FastCudaMode::MXFP8_FP8A) {
+         // all MXFP8
+       } else if (mode == FastCudaMode::PERF_DN_NVFP4) {
+@@ -8408,12 +8431,15 @@ struct FastCudaFullEngineImpl {
+     FC_CHECK_CUDA(cudaStreamSynchronize(stream));
+     autotuneAttn();
+     autotuneInt8Kernels();
++    bool seenNv4Out[2] = {false, false};
+     for (int i = 0; i < nLayers; i++) {
+       if (layers[(size_t)i].ug_q == ProjQuant::NVFP4) {
+         const bool outNv4 = (layers[(size_t)i].down_q == ProjQuant::NVFP4);
+-        if (C_DIM == 256) prepareDualFfnNvfp4V2Attrs<256,  768>(hasModelClip, outNv4);
+-        else              prepareDualFfnNvfp4V2Attrs<384, 1024>(hasModelClip, outNv4);
+-        break;
++        if (!seenNv4Out[(int)outNv4]) {
++          seenNv4Out[(int)outNv4] = true;
++          if (C_DIM == 256) prepareDualFfnNvfp4V2Attrs<256,  768>(hasModelClip, outNv4);
++          else              prepareDualFfnNvfp4V2Attrs<384, 1024>(hasModelClip, outNv4);
++        }
+       }
+     }
+ 

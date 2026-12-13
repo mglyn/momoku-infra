@@ -1,0 +1,30 @@
+# NNUE Training Experiment Ledger
+
+All Momoku matches use `bench/openings/stc_tune_256.json` (`ltc_validate_256.json` is strictly held out) and pass `scripts/momoku_tune.py verify-games`.
+
+---
+
+## v1 — First End-to-End Baseline (`momoku_mix9svq_v1.bin.lz4`)
+
+- **Goal**: Validate full pipeline (`KataGomo .npz` → `Mix9s` → `Mix9sVQ` → `bin-lz4` → Momoku AVX2) and measure exact gap vs official Rapfi `Mix9sVQ`.
+- **Dataset**: `2,298,645` train / `44,245` val rows (`b24c256h8tflrs`, 400v/100v, raw uncleaned).
+  - Audit: `W=23.0%, L=18.0%, D=58.9%` (58.9% draws), `5–9 ply = 7.3%`.
+  - Value target: **`value_td_level = 0`** (90.2% noisy `{0, 1}` game outcomes — identified as major bottleneck!).
+- **Training (RTX 5090D v2, BF16)**:
+  - Stage 1 (`Mix9sNet`, 20k steps @ BS=2048, lr=2e-3, StepLR 5k×0.7, 1.29 h): best Val Loss **`1.6402`** (`v=0.6705, p=1.4183`) at iter 17.5k; slight overfitting by 20k (train `1.5877`, val `1.6485`).
+  - Stage 2 (`Mix9sVQ`, 65,536 codebook, 6k steps @ BS=1024, lr=5e-4, StepLR 2k×0.7, 23 min): Val Loss **`1.6806`** (`v=0.6657, p=1.4082`, still decreasing).
+  - Export: `10.66 MB`, `ArchHash = 0x84e275f6`, codebook usage `mapping 1 = 90.2%`, `mapping 2 = 81.7%`.
+- **Momoku Match Results (`100ms/move`, 10 workers, `stc_tune_256.json`)**:
+
+| Match (Cand vs Base) | Games | W / D / L | Score | Pentanomial `[LL,LD,WL/DD,WD,WW]` | Elo (95% CI) |
+|---|---:|---|---:|---|---:|
+| `v1` vs Classical `<internal>` | 128 | `120 / 0 / 8` | 93.75% | `[0, 0, 8, 0, 56]` | **`+470.4 ± 141.7`** |
+| `v1` vs Official `Mix9sVQ` (Full) | 256 | `21 / 15 / 220` | 11.13% | `[97, 11, 15, 4, 1]` | **`-360.9 ± 68.9`** |
+| `v1` vs Official `Mix9sVQ` (**Value Only**, `NNUEPolicyWeight=0`) | 96 | `29 / 1 / 66` | 30.73% | `[22, 0, 22, 1, 3]` | **`-141.2 ± 72.4`** |
+| `v1 (Policy ON)` vs `v1 (Policy OFF)` | 64 | `53 / 1 / 10` | 83.59% | `[1, 0, 8, 1, 22]` | **`+282.9 ± 127.4`** |
+| `Official (Policy ON)` vs `Official (Policy OFF)` | 64 | `55 / 5 / 4` | 89.84% | `[0, 0, 4, 5, 23]` | **`+378.7 ± 131.6`** |
+
+- **Key Takeaways**:
+  1. Zero sign/coordinate/quantization bugs (depth-1 Pearson `r = 0.733` vs official, std `79.2` vs `79.7 cp`).
+  2. Pure value gap on only 2.3M rows is `-141 Elo`; Policy + Policy-LMR synergy amplifies total gap to `-361 Elo`.
+  3. Next controlled test (**v2**): keep the exact same 2.3M dataset, switch to cleaned data + `value_td_level = 4` (MCTS soft value) + policy tail pruning + longer Stage 2 VQ, and evaluate on both L1 Oracle benchmark and L2 Momoku matches.

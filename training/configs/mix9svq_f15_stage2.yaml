@@ -1,0 +1,68 @@
+# Stage 2: Mix9sVQ (65,536 codebook, ArchHashBase 0x84a071fe, compatible with Momoku)
+# Uses value_td_level=4 (MCTS soft value) and 15,000 steps for full codebook convergence.
+rundir: run_dirs/momoku_mix9svq_v2
+model_type: mix9svq
+model_args:
+  dim_middle: 128
+  dim_feature: 64
+  dim_policy: 32
+  dim_value: 64
+  dim_dwconv: 32
+  input_type: basicns
+  codebook_size: 65536
+  num_codebooks: 1
+  use_cosine_sim: false
+  kmeans_init: true
+  ema_update: true
+  rotation_trick: false
+load_from: run_dirs/momoku_mix9s_v2/ckpts/ckpt_ema0.999_mix9s_basicns_64f32p64v32d_0020000.pt
+data_pipelines:
+  line_encoding:
+    line_length: 11
+    raw_code: false
+
+dataset_type: batched_katago_numpy
+train_datas:
+- /path/to/cleaned/tdata
+dataset_args:
+  rules: [freestyle]
+  rule: freestyle
+  boardsizes: 15
+  apply_symmetry: true
+  shuffle_window_size: 262144
+  value_td_level: 4
+val_datas:
+- /path/to/cleaned/vdata
+val_dataset_type: batched_katago_numpy
+val_dataset_args:
+  rules: [freestyle]
+  rule: freestyle
+  boardsizes: 15
+  apply_symmetry: false
+  value_td_level: 4
+data_pipeline: {}
+cuda_prefetch_batches: 1
+performance_level: 2
+num_worker: 0
+
+loss_type: KL+KL
+loss_args:
+  policy_reg_lambda: 0.001
+  value_policy_ratio: 4
+  vq_lambda: 1.0
+batch_size: 1024
+optim_type: adamw
+learning_rate: 0.0005
+weight_decay: 1.0e-7
+clip_grad_norm: 1.0
+lr_scheduler_type: step
+lr_scheduler_args:
+  step_size: 4000
+  step_gamma: 0.7
+iterations: 15000
+log_interval: 250
+show_interval: 500
+val_interval: 2500
+save_interval: 5000
+temp_save_interval: 2500
+ema_decay: 0.999

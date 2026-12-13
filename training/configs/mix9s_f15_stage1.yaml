@@ -1,0 +1,60 @@
+# Stage 1: Continuous Mix9sNet (15x15 Freestyle, MCTS soft value via value_td_level=4)
+# Replace train_datas / val_datas with your cleaned .npz shard directories.
+rundir: run_dirs/momoku_mix9s_v2
+model_type: mix9s
+model_args:
+  dim_middle: 128
+  dim_feature: 64
+  dim_policy: 32
+  dim_value: 64
+  dim_dwconv: 32
+  input_type: basicns
+data_pipelines:
+  line_encoding:
+    line_length: 11
+    raw_code: false
+
+dataset_type: batched_katago_numpy
+train_datas:
+- /path/to/cleaned/tdata
+dataset_args:
+  rules: [freestyle]
+  rule: freestyle
+  boardsizes: 15
+  apply_symmetry: true
+  shuffle_window_size: 262144
+  value_td_level: 4
+val_datas:
+- /path/to/cleaned/vdata
+val_dataset_type: batched_katago_numpy
+val_dataset_args:
+  rules: [freestyle]
+  rule: freestyle
+  boardsizes: 15
+  apply_symmetry: false
+  value_td_level: 4
+data_pipeline: {}
+cuda_prefetch_batches: 1
+performance_level: 2
+num_worker: 0
+
+loss_type: KL+KL
+loss_args:
+  policy_reg_lambda: 0.001
+  value_policy_ratio: 4
+batch_size: 2048
+optim_type: adamw
+learning_rate: 0.002
+weight_decay: 1.0e-7
+clip_grad_norm: 1.0
+lr_scheduler_type: step
+lr_scheduler_args:
+  step_size: 5000
+  step_gamma: 0.7
+iterations: 20000
+log_interval: 250
+show_interval: 500
+val_interval: 2500
+save_interval: 5000
+temp_save_interval: 2500
+ema_decay: 0.999

@@ -1,0 +1,33 @@
+# Datasets, checkpoints, and exported weights (NEVER commit)
+*.npz
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.bin.gz
+*.bin.lz4
+*.onnx
+*.sgf
+*.bwq
+
+# Runtime outputs & logs
+*.log
+*.jsonl
+run_dirs/
+selfplay_data/
+selfplay_models/
+eval_outputs/
+oracle_data/
+.env
+
+# Build artifacts & Python environments
+build*/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.so
+*.pyd
+*.exe
+.DS_Store
+Thumbs.db
