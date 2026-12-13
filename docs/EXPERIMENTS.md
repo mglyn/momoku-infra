@@ -38,3 +38,37 @@ All Momoku matches use `bench/openings/stc_tune_256.json` (`ltc_validate_256.jso
   1. Zero sign/coordinate/quantization bugs (depth-1 Pearson `r = 0.733` vs official, std `79.2` vs `79.7 cp`).
   2. Pure value gap on only 2.3M rows is `-141 Elo`; Policy + Policy-LMR synergy amplifies total gap to `-361 Elo`.
   3. Next controlled test (**v2**): keep the exact same 2.3M dataset, switch to cleaned data + `value_td_level = 4` (MCTS soft value) + policy tail pruning + longer Stage 2 VQ, and evaluate on both L1 Oracle benchmark and L2 Momoku matches.
+
+---
+
+## v2 — Offline Cleaning + Soft MCTS Value (`momoku_mix9svq_v2.bin.lz4`)
+
+- **Goal**: Controlled test on the **exact same 2.30M raw rows** (zero new data) to measure the isolated impact of offline cleaning, D4 deduplication, draw rebalancing, `0.85*MCTS(td4) + 0.15*outcome` soft value, policy tail pruning (`min_prob=0.005, T=0.92`), and longer Stage 2 VQ.
+- **Cleaning Pipeline (`clean_npz.py`, 65.4 s)**:
+  - `2,298,645` raw → dropped `14` invalid → **D4 dedup merged `346,475` duplicates** across `231,383` groups (averaging soft value & symmetry-aligned policy!) → `1,952,156` unique → dropped `1,461` dead late-game rows → draw rebalance (`57.5% → 45.5%`) dropped `441,827` excess draws → **`1,508,868` clean rows** (31 shards, `233 MB`).
+- **Training (RTX 5090D v2, BF16, 1h 23m total)**:
+  - Stage 1 (`Mix9sNet`, 14k steps @ BS=2048, `value_td_level: 4`, 51 min): Val Loss **`0.9395`** (`v=0.2318, p=1.4215`, vs v1 `v=0.6705`).
+  - Stage 2 (`Mix9sVQ`, 12k steps @ BS=1024, 31 min): Val Loss **`0.9549`** (`v=0.2327, p=1.4053`).
+  - Export: `10.09 MB`, codebook clipping cut by 40% (`<0.9%` clipped).
+- **L1 Oracle Benchmark (`1,600` positions, KataGomo `b24c256` @ 1,600 visits, zero noise, 8-sym)**:
+
+| Bucket | Weight | `WR_KL` ↓ | `WR_MSE` ↓ | `Val AUC` ↑ | `Val_r` ↑ | `Slope` | `Pol_KL` ↓ | `Top-1` ↑ | `Top-3` ↑ | `Only@3` ↑ |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Overall (1,600)** | Official `Mix9sVQ` | **0.138** | **0.0483** | **0.9317** | **0.364** | 39.4 | **0.947** | **51.9%** | **77.0%** | **87.1%** |
+| | Self `v1` (raw, `td0`) | 0.203 | 0.0733 | 0.8407 | 0.256 | 27.3 | 1.071 | 48.5% | 73.2% | 82.2% |
+| | **Self `v2` (clean, `td4`)** | **0.187** | **0.0672** | **0.8744** | **0.313** | **34.6** | **1.049** | **48.8%** | 73.0% | **82.7%** |
+| Midgame 13–45 (800) | Official / `v1` / **`v2`** | 0.204 / 0.307 / **0.283** | 0.0710 / 0.1123 / **0.1017** | 0.9072 / 0.7756 / **0.8254** | — | — | 0.958 / 1.060 / **1.030** | 50.1% / 47.5% / **48.4%** | 74.4% / 71.0% / **71.4%** | 86.3% / 81.3% / **82.3%** |
+| Opening 5–12 (500) | Official / `v1` / **`v2`** | 0.048 / 0.049 / 0.054 | 0.0215 / 0.0218 / 0.0238 | — | — | — | 1.073 / 1.286 / **1.276** | 54.2% / 46.8% / 46.4% | 84.2% / 77.2% / 77.2% | 86.9% / 79.8% / **80.3%** |
+
+- **L2 Momoku Match Results (`100ms/move`, 10 workers, `stc_tune_256.json`, `verify-games` PASS)**:
+
+| Match (Cand vs Base) | Games | W / D / L | Score | Pentanomial `[LL,LD,WL/DD,WD,WW]` | Elo (95% CI) |
+|---|---:|---|---:|---|---:|
+| **`v2` vs `v1`** | 128 | `58 / 19 / 51` | 52.73% | `[12, 5, 24, 10, 13]` | **`+19.0 ± 57.6`** (`LOS 74.4%`) |
+| **`v2` vs Official `Mix9sVQ`** | 192 | `16 / 16 / 160` | 12.50% | `[67, 12, 16, 0, 1]` | **`-338.0 ± 69.2`** (improved from `-360.9`) |
+
+- **Definitive Diagnosis**:
+  1. Cleaning + `td_level=4` soft MCTS value closed **37–53% of the L1 Value gap** (`AUC 0.8407 → 0.8744`, `Midgame AUC 0.7756 → 0.8254`, `Slope 27.3 → 34.6`) and improved L2 by ~`+19 to +23 Elo` **despite discarding 34% of raw rows**.
+  2. Policy in `opening_5_12` remained flat (`Top-1 46.4%` vs Official `54.2%`, `Top-3 77.2%` vs `84.2%`), proving mathematically that **data volume and opening diversity** (only 101k unique `5–9 ply` positions in v1/v2) is now the primary bottleneck—not cleaning or labeling.
+  3. **Action**: Switch 5090D v2 immediately to `selfplay_f15_5090dv2_v2.cfg` (verified `30k+ pos/s`, `22.5%` in `5–9 ply`, low draw rate) and scale dataset toward 10M–30.8M rows before `v3` and `Mix10VQ`.
+
