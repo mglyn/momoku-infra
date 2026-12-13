@@ -197,7 +197,8 @@ def main():
     ap.add_argument("--katago", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--output-dir", required=True)
-    ap.add_argument("--candidates", type=int, default=240000)
+    ap.add_argument("--candidates", type=int, default=2000000, help="Max candidates to generate/score before stopping")
+    ap.add_argument("--chunk-size", type=int, default=150000, help="Streaming chunk size per scoring round")
     ap.add_argument("--target", type=int, default=100000)
     ap.add_argument("--balanced-frac", type=float, default=0.65, help="Share in [0.30, 0.70]")
     ap.add_argument("--mild-frac", type=float, default=0.25, help="Share in [0.15, 0.30) U (0.70, 0.85]")
@@ -223,33 +224,26 @@ def main():
         ("near_center", 0.10, gen_near_center),
     ]
 
+    n_bal_tgt = int(round(args.target * args.balanced_frac))
+    n_mild_tgt = int(round(args.target * args.mild_frac))
+    n_ext_tgt = args.target - n_bal_tgt - n_mild_tgt
+    # Color-symmetric sub-targets so mean_wr stays near 0.50
+    n_mild_lo_tgt = n_mild_tgt // 2
+    n_mild_hi_tgt = n_mild_tgt - n_mild_lo_tgt
+    n_ext_lo_tgt = n_ext_tgt // 2
+    n_ext_hi_tgt = n_ext_tgt - n_ext_lo_tgt
+
     seen = set(excluded)
-    cands = []
-    for name, frac, fn in archetypes:
-        tgt = int(round(args.candidates * frac))
-        got = 0
-        attempts = 0
-        max_attempts = tgt * 30
-        while got < tgt and attempts < max_attempts:
-            attempts += 1
-            b_pts, w_pts = fn(rng)
-            key = canonical_key(b_pts, w_pts)
-            if key in seen:
-                continue
-            seen.add(key)
-            cands.append((name, b_pts, w_pts))
-            got += 1
-        if got < tgt:
-            print(f"  [warn] archetype={name} saturated at {got:,}/{tgt:,} after {attempts:,} attempts", flush=True)
-    rng.shuffle(cands)
-    print(f"Generated {len(cands):,} D4-unique candidates in {time.time()-t0:.1f}s. Scoring with KataGomo raw NN (1v)...", flush=True)
+    balanced = []
+    mild_lo, mild_hi = [], []
+    ext_lo, ext_hi = [], []
+    total_scored = 0
 
     cfg_text = FAST_EVAL_CFG.format(batch_size=args.batch_size, threads=args.threads, nn_threads=args.nn_threads)
     with tempfile.NamedTemporaryFile("w", suffix=".cfg", delete=False) as tf:
         tf.write(cfg_text)
         cfg_path = tf.name
 
-    winrates = [None] * len(cands)
     t_eval = time.time()
     try:
         proc = subprocess.Popen(
@@ -261,84 +255,133 @@ def main():
             bufsize=1,
         )
 
-        def writer():
-            buf = []
-            for idx, (_, b_pts, w_pts) in enumerate(cands):
-                # Interleave B, W, B (, W, B)
-                moves = []
-                for i in range(len(b_pts)):
-                    moves.append(["B", xy_to_gtp(*b_pts[i])])
-                    if i < len(w_pts):
-                        moves.append(["W", xy_to_gtp(*w_pts[i])])
-                req = {
-                    "id": str(idx),
-                    "rules": {"basicRule": "FREESTYLE"},
-                    "boardXSize": 15,
-                    "boardYSize": 15,
-                    "moves": moves,
-                    "maxVisits": 1,
-                }
-                buf.append(json.dumps(req))
-                if len(buf) >= 1024:
+        round_idx = 0
+        while total_scored < args.candidates:
+            need_bal = len(balanced) < n_bal_tgt
+            need_mild = len(mild_lo) < n_mild_lo_tgt or len(mild_hi) < n_mild_hi_tgt
+            need_ext = len(ext_lo) < n_ext_lo_tgt or len(ext_hi) < n_ext_hi_tgt
+            if not (need_bal or need_mild or need_ext):
+                break
+
+            round_idx += 1
+            chunk_n = min(args.chunk_size, args.candidates - total_scored)
+            cands = []
+            for name, frac, fn in archetypes:
+                tgt = int(round(chunk_n * frac))
+                got = 0
+                attempts = 0
+                max_attempts = tgt * 25
+                while got < tgt and attempts < max_attempts:
+                    attempts += 1
+                    b_pts, w_pts = fn(rng)
+                    key = canonical_key(b_pts, w_pts)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    cands.append((name, b_pts, w_pts))
+                    got += 1
+            if not cands:
+                break
+            rng.shuffle(cands)
+
+            def writer(batch):
+                buf = []
+                for idx, (_, b_pts, w_pts) in enumerate(batch):
+                    moves = []
+                    for i in range(len(b_pts)):
+                        moves.append(["B", xy_to_gtp(*b_pts[i])])
+                        if i < len(w_pts):
+                            moves.append(["W", xy_to_gtp(*w_pts[i])])
+                    req = {
+                        "id": str(idx),
+                        "rules": {"basicRule": "FREESTYLE"},
+                        "boardXSize": 15,
+                        "boardYSize": 15,
+                        "moves": moves,
+                        "maxVisits": 1,
+                    }
+                    buf.append(json.dumps(req))
+                    if len(buf) >= 1024:
+                        proc.stdin.write("\n".join(buf) + "\n")
+                        proc.stdin.flush()
+                        buf.clear()
+                if buf:
                     proc.stdin.write("\n".join(buf) + "\n")
                     proc.stdin.flush()
-                    buf.clear()
-            if buf:
-                proc.stdin.write("\n".join(buf) + "\n")
-                proc.stdin.flush()
-            proc.stdin.close()
 
-        wt = threading.Thread(target=writer, daemon=True)
-        wt.start()
+            wt = threading.Thread(target=writer, args=(cands,), daemon=True)
+            wt.start()
 
-        done = 0
-        for line in proc.stdout:
-            if not line.strip():
-                continue
-            r = json.loads(line)
-            if "error" in r:
-                raise RuntimeError(f"KataGomo error: {r}")
-            idx = int(r["id"])
-            winrates[idx] = float(r["rootInfo"]["winrate"])
-            done += 1
-            if done % 25000 == 0 or done == len(cands):
-                el = time.time() - t_eval
-                print(f"  Scored {done:,}/{len(cands):,} ({done/el:,.0f} pos/s, {el:.1f}s)", flush=True)
+            got_resp = 0
+            while got_resp < len(cands):
+                line = proc.stdout.readline()
+                if not line:
+                    raise RuntimeError("KataGomo analysis exited unexpectedly")
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                if "error" in r:
+                    raise RuntimeError(f"KataGomo error: {r}")
+                idx = int(r["id"])
+                wr = float(r["rootInfo"]["winrate"])
+                item = cands[idx]
+                if 0.30 <= wr <= 0.70:
+                    balanced.append((item, wr))
+                elif 0.15 <= wr < 0.30:
+                    mild_lo.append((item, wr))
+                elif 0.70 < wr <= 0.85:
+                    mild_hi.append((item, wr))
+                elif wr < 0.15:
+                    if len(ext_lo) < n_ext_lo_tgt * 2:
+                        ext_lo.append((item, wr))
+                else:
+                    if len(ext_hi) < n_ext_hi_tgt * 2:
+                        ext_hi.append((item, wr))
+                got_resp += 1
 
-        wt.join(timeout=30)
+            wt.join(timeout=30)
+            total_scored += len(cands)
+            el = time.time() - t_eval
+            print(
+                f"  Round {round_idx}: scored {total_scored:,} ({total_scored/el:,.0f} pos/s, {el:.1f}s) | "
+                f"bal={len(balanced):,}/{n_bal_tgt:,} mild={len(mild_lo):,}+{len(mild_hi):,}/{n_mild_tgt:,} "
+                f"ext={len(ext_lo):,}+{len(ext_hi):,}/{n_ext_tgt:,}",
+                flush=True,
+            )
+
+        proc.stdin.close()
         proc.wait(timeout=30)
     finally:
         if os.path.exists(cfg_path):
             os.unlink(cfg_path)
 
-    # Bucket by winrate (superset: keep balanced + mild + controlled extreme slice)
-    balanced = []
-    mild = []
-    extreme = []
-    for item, wr in zip(cands, winrates):
-        if wr is None:
-            continue
-        if 0.30 <= wr <= 0.70:
-            balanced.append((item, wr))
-        elif (0.15 <= wr < 0.30) or (0.70 < wr <= 0.85):
-            mild.append((item, wr))
-        else:
-            extreme.append((item, wr))
-
     print(
-        f"Raw NN winrate audit: balanced[0.30..0.70]={len(balanced):,} ({100*len(balanced)/len(cands):.1f}%), "
-        f"mild={len(mild):,} ({100*len(mild)/len(cands):.1f}%), extreme={len(extreme):,} ({100*len(extreme)/len(cands):.1f}%)"
+        f"Final bucket pool after {total_scored:,} scored: "
+        f"balanced={len(balanced):,} ({100*len(balanced)/max(total_scored,1):.2f}%), "
+        f"mild_lo={len(mild_lo):,}, mild_hi={len(mild_hi):,}, ext_lo={len(ext_lo):,}, ext_hi={len(ext_hi):,}",
+        flush=True,
     )
 
-    n_bal_tgt = int(round(args.target * args.balanced_frac))
-    n_mild_tgt = int(round(args.target * args.mild_frac))
-    n_ext_tgt = args.target - n_bal_tgt - n_mild_tgt
     rng.shuffle(balanced)
-    rng.shuffle(mild)
-    rng.shuffle(extreme)
-    selected = balanced[:n_bal_tgt] + mild[:n_mild_tgt] + extreme[:n_ext_tgt]
+    rng.shuffle(mild_lo); rng.shuffle(mild_hi)
+    rng.shuffle(ext_lo); rng.shuffle(ext_hi)
+
+    pick_bal = balanced[:n_bal_tgt]
+    pick_mild = mild_lo[:n_mild_lo_tgt] + mild_hi[:n_mild_hi_tgt]
+    if len(pick_mild) < n_mild_tgt:
+        extra_mild = mild_lo[n_mild_lo_tgt:] + mild_hi[n_mild_hi_tgt:]
+        rng.shuffle(extra_mild)
+        pick_mild.extend(extra_mild[: n_mild_tgt - len(pick_mild)])
+    pick_ext = ext_lo[:n_ext_lo_tgt] + ext_hi[:n_ext_hi_tgt]
+    if len(pick_ext) < n_ext_tgt:
+        extra_ext = ext_lo[n_ext_lo_tgt:] + ext_hi[n_ext_hi_tgt:]
+        rng.shuffle(extra_ext)
+        pick_ext.extend(extra_ext[: n_ext_tgt - len(pick_ext)])
+
+    selected = pick_bal + pick_mild + pick_ext
     if len(selected) < args.target:
-        leftovers = balanced[n_bal_tgt:] + mild[n_mild_tgt:] + extreme[n_ext_tgt:]
+        print(f"WARNING: target {args.target:,} not fully reached (got {len(selected):,}); backfilling.", flush=True)
+        leftovers = balanced[n_bal_tgt:] + mild_lo[n_mild_lo_tgt:] + mild_hi[n_mild_hi_tgt:] + ext_lo[n_ext_lo_tgt:] + ext_hi[n_ext_hi_tgt:]
         rng.shuffle(leftovers)
         selected.extend(leftovers[: args.target - len(selected)])
     rng.shuffle(selected)
