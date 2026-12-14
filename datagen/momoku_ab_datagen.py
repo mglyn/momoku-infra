@@ -27,24 +27,42 @@ from datetime import datetime
 
 BOARD_SIZE = 15
 SGF_MOVE_RE = re.compile(r";[BW]\[([a-o])([a-o])\]")
+SGF_SETUP_RE = re.compile(r"\(;AB((?:\[[a-o]{2}\])+)AW((?:\[[a-o]{2}\])+)(?:PL\[([BW])\])?\)")
+SGF_COORD_RE = re.compile(r"\[([a-o])([a-o])\]")
 
 
 def load_sgf_openings(openings_dir: str) -> list[list[str]]:
-    """Load opening move sequences from SGF files (each line or tree ';B[hh];W[ii]...')."""
+    """Load opening move sequences from KataGomo SGF files (supports AB/AW setup trees and ;B/;W)."""
     files = sorted(glob.glob(os.path.join(openings_dir, "*.sgf")))
     if not files:
         raise FileNotFoundError(f"No .sgf files found in {openings_dir}")
     openings = []
     for path in files:
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                if ";" not in line:
-                    continue
+            txt = f.read()
+        # 1. KataGomo multi-branch setup format: (;AB[lh][ni][gd]AW[nh][mj]PL[W])
+        for ab_s, aw_s, _pl in SGF_SETUP_RE.findall(txt):
+            blacks = [f"{ord(x) - ord('a')},{ord(y) - ord('a')}" for x, y in SGF_COORD_RE.findall(ab_s)]
+            whites = [f"{ord(x) - ord('a')},{ord(y) - ord('a')}" for x, y in SGF_COORD_RE.findall(aw_s)]
+            if len(blacks) == len(whites) + 1:
+                seq = []
+                for b, w in zip(blacks, whites):
+                    seq.append(b)
+                    seq.append(w)
+                seq.append(blacks[-1])
+                openings.append(seq)
+            elif len(blacks) == len(whites):
+                seq = []
+                for b, w in zip(blacks, whites):
+                    seq.append(b)
+                    seq.append(w)
+                openings.append(seq)
+        # 2. Fallback: line-by-line ;B[..];W[..]
+        if not openings:
+            for line in txt.splitlines():
                 mvs = SGF_MOVE_RE.findall(line)
-                if not mvs:
-                    continue
-                coords = [f"{ord(x) - ord('a')},{ord(y) - ord('a')}" for x, y in mvs]
-                openings.append(coords)
+                if mvs:
+                    openings.append([f"{ord(x) - ord('a')},{ord(y) - ord('a')}" for x, y in mvs])
     if not openings:
         raise RuntimeError(f"Loaded 0 openings from {openings_dir}")
     return openings
