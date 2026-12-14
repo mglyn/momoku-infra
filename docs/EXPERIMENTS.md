@@ -107,4 +107,40 @@ All Momoku matches use `bench/openings/stc_tune_256.json` (`ltc_validate_256.jso
   - ~2× cleaned data + Swap1 openings + `rotation_trick` + `kmeans_mult=4` produced **`+94.6 Elo`** over `v2` (`+118 Elo` total over `v1`), cutting `deep_blunder_to_mate` vs Official from `9 → 2` and raising `WW` double-wins vs Official 5× (`1/96 → 5/96`).
   - Empirical scaling slope is **`~+90–100 Elo` per `2×` data doubling**, confirming a clean trajectory to match/surpass Official `Mix9sVQ` at 20M–30M rows + ResNet KD (`kd_alpha=0.8`) + `Mix10VQ`.
 
+---
+
+## v4 — 2× Scale + Calibrated Gold Superset Openings (`8.23M raw → 5.86M clean`, `momoku_mix9svq_v4.bin.lz4`)
+
+- **Goal**: Measure scaling at **~2.07× `v3` clean data** (`5.86M` clean rows) with the first `3.94M` rows from the calibrated 100k Gold Superset opening pool (`65% balanced / 25% mild / 10% extreme`, `mean_wr = 0.498`, zero leakage from `stc_tune_256.json` and `ltc_validate_256.json`).
+- **Dataset (`cleaned_v4`, streamed low-RAM `clean_npz.py`, `275.1 s`)**:
+  - `8,134,770` raw train (`v1` 2.34M + `v2` 1.96M + `Gold Superset` 3.84M) → dropped `63` invalid → D4 dedup merged `1,322,441` dups across `750,757` groups → `6,812,266` unique → late-game filter dropped `9,290` → draw rebalance (`52.7% → 45.3%`, down from `55.8%` in `v3`) → **`5,856,314` clean train rows** (118 shards, `W=0.294, L=0.267, D=0.439`) + strictly held-out Gold `vdata` **`82,490` clean val rows** (2 shards, `W=0.298, L=0.272, D=0.430`).
+- **Training (RTX 5090D v2, BF16, `1h 33m` total, via `canhazgpu` preemption)**:
+  - Stage 1 (`Mix9s`, 36k steps @ BS=2048, `Inductor max-autotune`, `AdamW`, `Cosine`, `shuffle_window=524288`, `48.27 min`, `13.49 it/s` = `27.6k samples/s`): Gold Val Loss monotonically dropped `0.8688 → 0.7777` (`v=0.1839, p=1.2085`, Train `0.8257`, zero overfitting).
+  - Stage 2 (`Mix9sVQ`, 14k steps @ BS=2048, `Inductor default`, `rotation_trick=true`, `kmeans_sample_multiplier=4`, `Cosine`, `44.49 min`): Gold Val Loss **`0.7848`** (`v=0.1827, p=1.2055` — **improved over Stage 1 on both value and policy, zero VQ degradation!**).
+  - Export: `10.92 MB` (`11,451,217` bytes, `ArchHashBase = 0x84a071fe`, `SHA256 = 35c6ed97...`), active codebook utilization rose to **`96.6%` (`mapping 1`, 2,260 unused) / `91.8%` (`mapping 2`, 5,385 unused)** (vs `v3` `96.2% / 90.1%`).
+- **L1 Oracle Benchmark (`1,600` positions, KataGomo `b24c256` @ 1,600 visits, zero noise, 8-sym)**:
+
+| Bucket | Weight | `WDL_KL` ↓ | `WR_MSE` ↓ | `Val AUC` ↑ | `Slope` | `Pol_KL` ↓ | `Top-1` ↑ | `Top-3` ↑ | `Top-5` ↑ | `Only@3` ↑ | `Only@5` ↑ |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Overall (1,600)** | Official `Mix9sVQ` | **0.138** | **0.0483** | **0.9317** | 39.4 | **0.947** | **51.9%** | **77.0%** | **85.6%** | **87.1%** | **92.8%** |
+| | Self `v2` (1.51M clean) | 0.187 | 0.0672 | 0.8744 | 34.6 | 1.049 | 48.8% | 73.0% | 82.8% | 82.7% | 90.9% |
+| | Self `v3` (2.83M clean) | 0.189 | 0.0675 | 0.8702 | 31.9 | 1.037 | 50.0% | 73.5% | 83.0% | 82.7% | 90.4% |
+| | **Self `v4` (5.86M clean+Gold)** | **0.183** | **0.0656** | **0.8751** | 31.8 | **1.029** | **50.6%** | **74.1%** | **84.3%** | **83.9%** | **91.8%** |
+| Opening 5–12 (500) | Official / `v3` / **`v4`** | 0.048 / 0.064 / **0.055** | 0.0215 / 0.0267 / **0.0237** | — | — | 1.073 / 1.281 / **1.262** | 54.2 / 49.2 / **50.4%** | 84.2 / 77.0 / **79.4%** | — | 86.9 / 79.5 / **83.1%** | — |
+| Midgame 13–45 (800) | Official / `v3` / **`v4`** | 0.204 / 0.281 / **0.277** | 0.0710 / 0.1011 / **0.0996** | 0.9072 / 0.8177 / **0.8236** | — | 0.958 / 1.008 / **1.007** | 50.1 / 49.8 / 49.5% | 74.4 / 72.5 / 72.2% | — | 86.3 / 82.5 / 82.5% | — |
+| Endgame 46+ (300) | Official / `v3` / **`v4`** | 0.110 / 0.150 / **0.148** | 0.0324 / 0.0458 / **0.0448** | 0.9916 / 0.9767 / **0.9818** | — | 0.705 / 0.709 / **0.699** | 53.0 / 52.0 / **54.0%** | 72.0 / 70.3 / 70.0% | — | 89.8 / 91.8 / 89.8% | — |
+
+- **L2 Momoku Match Results (`100ms/move`, 10 workers, `stc_tune_256.json`, `verify-games` PASS)**:
+
+| Match (Cand vs Base) | Games | W / D / L | Score | Pentanomial `[LL,LD,WL/DD,WD,WW]` | Elo (95% CI) |
+|---|---:|---|---:|---|---:|
+| **`v4` vs `v3`** | 128 | `63 / 26 / 39` | **59.38%** | `[5, 7, 24, 15, 13]` | **`+65.9 ± 51.2`** (`LOS 99.5%`) |
+| **`v4` vs Official `Mix9sVQ`** | 192 | `36 / 17 / 139` | **23.18%** | `[49, 12, 30, 3, 2]` | **`-208.2 ± 52.6`** (was `-360.9` in v1, `-338.0` in v2, `-243.1` in v3!) |
+
+- **Diagnostic Takeaways**:
+  1. **Calibrated Gold Superset healed opening bias immediately**: `opening_5_12` `WDL_KL` dropped `0.064 → 0.055`, `Top-3` jumped `+2.4%` (`77.0% → 79.4%`), and `Only@3` jumped **`+3.6%`** (`79.5% → 83.1%`). Endgame policy (`Pol_KL 0.699`, `Top-1 54.0%`) now surpasses Official `Mix9sVQ` (`0.705`, `53.0%`).
+  2. **Zero `blunder_to_mate`** for `v4` against Official (`cand: 0, base: 1`), and `deep_blunder_to_mate` dropped to `1` (`9 → 2 → 1`).
+  3. **Clear bottleneck for the remaining `-208 Elo` gap**: Overall Policy is already close to Official (`Top-1 50.6% vs 51.9%`, `Only@5 91.8% vs 92.8%`), whereas **Midgame Value (`WDL_KL 0.277 vs 0.204`, `AUC 0.8236 vs 0.9072`, `Slope 31.8 vs 39.4`)** improved only slightly (`0.281 → 0.277`) under direct `400v` MCTS+outcome supervision. This strongly motivates **Stage B: 10-block ResNet Teacher Knowledge Distillation (`kd_alpha = 0.8`) + Alpha-Beta tactical hard-example mining + scaling to 15M–30M rows**, before moving to `Mix10VQ`.
+
+
 
