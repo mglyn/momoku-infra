@@ -142,5 +142,42 @@ All Momoku matches use `bench/openings/stc_tune_256.json` (`ltc_validate_256.jso
   2. **Zero `blunder_to_mate`** for `v4` against Official (`cand: 0, base: 1`), and `deep_blunder_to_mate` dropped to `1` (`9 → 2 → 1`).
   3. **Clear bottleneck for the remaining `-208 Elo` gap**: Overall Policy is already close to Official (`Top-1 50.6% vs 51.9%`, `Only@5 91.8% vs 92.8%`), whereas **Midgame Value (`WDL_KL 0.277 vs 0.204`, `AUC 0.8236 vs 0.9072`, `Slope 31.8 vs 39.4`)** improved only slightly (`0.281 → 0.277`) under direct `400v` MCTS+outcome supervision. This strongly motivates **Stage B: 10-block ResNet Teacher Knowledge Distillation (`kd_alpha = 0.8`) + Alpha-Beta tactical hard-example mining + scaling to 15M–30M rows**, before moving to `Mix10VQ`.
 
+---
+
+## v5 — Alpha-Beta Distribution Injection (`5.56M MCTS + 0.97M 100v Momoku AB`, `momoku_mix9svq_v5.bin.lz4`)
+
+- **Goal**: Directly test the cross-paradigm distribution shift diagnosis from `v4` (where `4×` pure MCTS data left Alpha-Beta midgame `AUC` stalled at `0.824` while matching Official on KataGomo's own midgame) by injecting **`972k` unique Momoku Alpha-Beta positions** (`50k` nodes/move, median depth 24, `55% Official vs Official + 35% Official vs v4 + 10% v4 vs v4`, `10%` top-K policy perturbation) relabeled at **`100 visits`** with `b24c256` (fusing MCTS policy/WDL with Momoku's deep 50k AB value & exact forced mates), plus lowering MCTS draw cap (`--max-draw-frac 0.35`) and scaling training to `50k + 18k` steps.
+- **Dataset (`cleaned_v5`, `6,532,683` total clean rows)**:
+  - **MCTS (`tdata_mcts`, `247.5 s`)**: `9,076,462` raw (`v1` + `v2` + `Gold Superset 4.82M`) → D4 dedup merged `1,488,699` dups → draw rebalance (`52.3% → 35.8%`) → **`5,560,472` clean rows** (112 shards, `W=0.332, L=0.296, D=0.372`).
+  - **Momoku AB (`tdata_ab`, `100v` GPU relabel in `77.2 min` @ `210 pos/s`)**: `21,750` depth-24 games (`145` shards from 62-core EPYC `AVX512VNNI` @ `1.80M plies/h`) → excluded `12,994` held-out D4 keys (`stc_tune_256` + `ltc_validate_256`) → **`972,211` unique relabeled AB rows** (20 shards, `14.9%` of mix, `W=0.386, L=0.364, D=0.250` — nearly identical to Official's midgame WDL balance!).
+- **Training (RTX 5090D v2, BF16, `2h 54m` total, via `canhazgpu`)**:
+  - Stage 1 (`Mix9s`, 50k steps @ BS=2048, `Inductor max-autotune`, `AdamW`, `Cosine`, `1.61 h`): Train `0.8095` (`v=0.1976, p=1.2335`), Gold Val `0.7835` (`v=0.1876, p=1.2081`).
+  - Stage 2 (`Mix9sVQ`, 18k steps @ BS=2048, `Inductor default`, `rotation_trick=true`, `kmeans_sample_multiplier=4`, `Cosine`, `1.27 h`): Train `0.7987` (`v=0.1925, p=1.1988`), Gold Val **`0.7934`** (`v=0.1876, p=1.2052` — zero value degradation & improved policy vs Stage 1!).
+  - Export: `10.97 MB` (`11,506,207` bytes, `ArchHashBase = 0x84a071fe`, `SHA256 = 7fbad3cb...`), active codebook utilization hit a new record **`97.0%` (`mapping 1`, 1,953 unused) / `92.5%` (`mapping 2`, 4,888 unused)**.
+- **L1 Oracle Benchmark (`1,600` positions, KataGomo `b24c256` @ 1,600 visits, zero noise, 8-sym)**:
+
+| Bucket | Weight | `WDL_KL` ↓ | `WR_MSE` ↓ | `Val AUC` ↑ | `Val_r` ↑ | `Slope` | `Pol_KL` ↓ | `Top-1` ↑ | `Top-3` ↑ | `Only@3` ↑ |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Overall (1,600)** | Official `Mix9sVQ` | **0.138** | **0.0483** | **0.9317** | **0.364** | 39.4 | **0.947** | **51.9%** | **77.0%** | **87.1%** |
+| | Self `v3` (2.83M MCTS) | 0.189 | 0.0675 | 0.8702 | 0.281 | 31.9 | 1.037 | 50.0% | 73.5% | 82.7% |
+| | Self `v4` (5.86M MCTS) | 0.183 | 0.0656 | 0.8751 | 0.293 | 31.8 | 1.029 | **50.6%** | **74.1%** | **83.9%** |
+| | **Self `v5` (+0.97M 100v AB)** | **0.162** | **0.0576** | **0.9060** | **0.362** | 44.3 | **1.003** | 48.6% | 72.8% | 83.3% |
+| Midgame 13–45 (800) | Official / `v4` / **`v5`** | 0.204 / 0.277 / **0.246** | 0.071 / 0.100 / **0.087** | 0.907 / 0.824 / **0.864** | — | — | 0.958 / 1.007 / **0.980** | 50.1 / 49.5 / 48.5% | 74.4 / 72.2 / 71.6% | 86.3 / 82.5 / 81.8% |
+| Endgame 46+ (300) | Official / `v4` / **`v5`** | 0.110 / 0.148 / **0.112** | 0.032 / 0.045 / **0.034** | 0.992 / 0.982 / **0.989** | — | — | 0.705 / 0.699 / **0.669** | 53.0 / 54.0 / 51.0% | 72.0 / 70.0 / 67.0% | 89.8 / 89.8 / **91.8%** |
+| Opening 5–12 (500) | Official / `v4` / **`v5`** | 0.048 / **0.055** / 0.058 | 0.022 / **0.024** / 0.025 | — | — | — | 1.073 / 1.262 / **1.241** | 54.2 / **50.4%** / 47.4% | 84.2 / **79.4%** / 78.2% | 86.9 / **83.1%** / 81.8% |
+
+- **L2 Momoku Match Results (`100ms/move`, 10 workers, `stc_tune_256.json`, `verify-games` PASS)**:
+
+| Match (Cand vs Base) | Games | W / D / L | Score | Pentanomial `[LL,LD,WL/DD,WD,WW]` | Elo (95% CI) |
+|---|---:|---|---:|---|---:|
+| **`v5` vs `v4`** | 128 | `54 / 42 / 32` | **58.59%** | `[1, 14, 23, 14, 12]` | **`+60.3 ± 47.0`** (`LOS 99.5%`) |
+| **`v5` vs Official `Mix9sVQ`** | 192 | `39 / 32 / 121` | **28.65%** | `[36, 21, 30, 7, 2]` | **`-158.5 ± 45.9`** (was `-360.9 → -338.0 → -243.1 → -208.2`!) |
+
+- **Key Takeaways**:
+  1. **Hypothesis decisively confirmed**: Adding just `15%` (`972k`) Momoku Alpha-Beta positions shattered the `v2→v3→v4` midgame plateau in a single iteration—Overall `AUC 0.875 → 0.906` (+55% of remaining gap), `Val_r 0.293 → 0.362` (matching Official `0.364`!), Midgame `AUC 0.824 → 0.864`, Midgame sign accuracy `74.8% → 79.3%`, Midgame mean draw `0.265` (matching Official `0.264`), Endgame `WDL_KL 0.148 → 0.112` (matching Official `0.110`), and Endgame `Pol_KL 0.669` crushing Official `0.705`!
+  2. **Practical strength jumped another `+60.3 Elo`** (`+202.4 Elo` cumulative from `v1`), slashing `LL` double-losses vs Official from `49/96 → 36/96` with **zero `blunder_to_mate`** (`cand: 0, base: 1`).
+  3. **Clear lever for `v6` (closing the final `-158 Elo`)**: `v5` only had `15%` (`0.97M`) AB data relabeled at `100v` (slightly softening Policy `Top-1` `50.6% → 48.6%` despite improving `Pol_KL` `1.029 → 1.003`) and still no ResNet KD teacher. Next step: scale Momoku AB data to **4M–6M** (40–50% of mix, `200v+` or **10-block ResNet Teacher KD `kd_alpha=0.8`** trained on 15M+ mixed MCTS+AB) → match/surpass Official `Mix9sVQ`, then distill into **`Mix10VQ`**.
+
+
 
 
