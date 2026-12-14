@@ -43,58 +43,79 @@ def _build_d4_tables():
     return perms, inv_perms
 
 
-def d4_canonical_key_and_sym(own: np.ndarray, opp: np.ndarray):
-    """Return (canonical_u64_hash, winning_sym_idx) for each board in (N, 225) uint8."""
-    n = own.shape[0]
+def d4_canonical_key_and_sym_from_packed(bin_arr: np.ndarray, chunk_size: int = 200000):
+    """Return (stones_u16, canonical_u64_hash, winning_sym_idx) from packed (N, 3, 29) uint8.
+
+    Processed in chunks so peak RAM stays <1 GB even on 10M-30M rows.
+    """
+    n = bin_arr.shape[0]
     rng = np.random.default_rng(0x5EED123456789ABC)
     w_own = rng.integers(1, (1 << 63) - 1, size=(15, 15), dtype=np.uint64)
     w_opp = rng.integers(1, (1 << 63) - 1, size=(15, 15), dtype=np.uint64)
 
-    own_u = own.astype(np.uint64)
-    opp_u = opp.astype(np.uint64)
-
-    best_h = np.full(n, np.uint64((1 << 64) - 1), dtype=np.uint64)
-    best_sym = np.zeros(n, dtype=np.uint8)
-
-    sym_idx = 0
+    sym_weights = []
     for k in range(4):
         ro = np.rot90(w_own, k)
         rp = np.rot90(w_opp, k)
         for wo_m, wp_m in ((ro, rp), (np.fliplr(ro), np.fliplr(rp))):
-            h = (own_u @ wo_m.reshape(-1)) ^ ((opp_u @ wp_m.reshape(-1)) * np.uint64(0x9E3779B97F4A7C15))
-            better = h < best_h
-            best_h = np.where(better, h, best_h)
-            best_sym = np.where(better, np.uint8(sym_idx), best_sym)
-            sym_idx += 1
+            sym_weights.append((wo_m.reshape(-1).copy(), wp_m.reshape(-1).copy()))
 
-    return best_h, best_sym
+    stones = np.empty(n, dtype=np.uint16)
+    best_h = np.empty(n, dtype=np.uint64)
+    best_sym = np.empty(n, dtype=np.uint8)
+
+    for s in range(0, n, chunk_size):
+        e = min(n, s + chunk_size)
+        unpacked = np.unpackbits(bin_arr[s:e], axis=2, count=225, bitorder="big")
+        own = unpacked[:, 1, :]
+        opp = unpacked[:, 2, :]
+        stones[s:e] = own.sum(axis=1, dtype=np.uint16) + opp.sum(axis=1, dtype=np.uint16)
+
+        own_u = own.astype(np.uint64)
+        opp_u = opp.astype(np.uint64)
+        ch_h = np.full(e - s, np.uint64((1 << 64) - 1), dtype=np.uint64)
+        ch_sym = np.zeros(e - s, dtype=np.uint8)
+
+        for sym_idx, (wo_flat, wp_flat) in enumerate(sym_weights):
+            h = (own_u @ wo_flat) ^ ((opp_u @ wp_flat) * np.uint64(0x9E3779B97F4A7C15))
+            better = h < ch_h
+            ch_h = np.where(better, h, ch_h)
+            ch_sym = np.where(better, np.uint8(sym_idx), ch_sym)
+
+        best_h[s:e] = ch_h
+        best_sym[s:e] = ch_sym
+
+    return stones, best_h, best_sym
 
 
-def clean_policy_batch(pt_float: np.ndarray, min_prob: float, temp: float) -> np.ndarray:
+def clean_policy_batch(pt_float: np.ndarray, min_prob: float, temp: float, chunk_size: int = 200000) -> np.ndarray:
     """Prune low-visit noise tail and apply optional temperature scaling, return int16 (sum~10000)."""
-    # pt_float: (N, 225) normalized probability distribution
-    if min_prob > 0.0:
-        top1_idx = np.argmax(pt_float, axis=1)
-        keep = pt_float >= min_prob
-        keep[np.arange(len(pt_float)), top1_idx] = True
-        pt_float = np.where(keep, pt_float, 0.0)
-        s = pt_float.sum(axis=1, keepdims=True)
-        pt_float = np.divide(pt_float, s, out=np.zeros_like(pt_float), where=s > 0)
+    n = len(pt_float)
+    out = np.empty((n, 225), dtype=np.int16)
+    for s in range(0, n, chunk_size):
+        e = min(n, s + chunk_size)
+        blk = pt_float[s:e].copy()
+        if min_prob > 0.0:
+            top1_idx = np.argmax(blk, axis=1)
+            keep = blk >= min_prob
+            keep[np.arange(len(blk)), top1_idx] = True
+            blk = np.where(keep, blk, 0.0)
+            bs = blk.sum(axis=1, keepdims=True)
+            blk = np.divide(blk, bs, out=np.zeros_like(blk), where=bs > 0)
 
-    if abs(temp - 1.0) > 1e-4:
-        # p' ~ p^(1/temp) on positive support
-        inv_t = 1.0 / temp
-        pt_float = np.where(pt_float > 0.0, np.power(np.maximum(pt_float, 1e-12), inv_t), 0.0)
-        s = pt_float.sum(axis=1, keepdims=True)
-        pt_float = np.divide(pt_float, s, out=np.zeros_like(pt_float), where=s > 0)
+        if abs(temp - 1.0) > 1e-4:
+            inv_t = 1.0 / temp
+            blk = np.where(blk > 0.0, np.power(np.maximum(blk, 1e-12), inv_t), 0.0)
+            bs = blk.sum(axis=1, keepdims=True)
+            blk = np.divide(blk, bs, out=np.zeros_like(blk), where=bs > 0)
 
-    # Quantize to int16 with scale 10000 (preserving >=1 on top1)
-    q = np.rint(pt_float * 10000.0).astype(np.int16)
-    zero_rows = q.sum(axis=1) <= 0
-    if np.any(zero_rows):
-        top1 = np.argmax(pt_float[zero_rows], axis=1)
-        q[zero_rows, top1] = 10000
-    return q
+        q = np.rint(blk * 10000.0).astype(np.int16)
+        zero_rows = q.sum(axis=1) <= 0
+        if np.any(zero_rows):
+            top1 = np.argmax(blk[zero_rows], axis=1)
+            q[zero_rows, top1] = 10000
+        out[s:e] = q
+    return out
 
 
 def main():
@@ -111,14 +132,27 @@ def main():
     ap.add_argument("--policy-temp", type=float, default=1.0, help="Policy temperature scaling (<1 sharpens)")
     ap.add_argument("--value-alpha-mcts", type=float, default=0.85,
                     help="Blend weight on td_level=4 MCTS root value vs td_level=0 outcome (written to cols 16..18)")
+    ap.add_argument("--recursive", action="store_true", default=True, help="Search input dirs recursively for .npz")
+    ap.add_argument("--exclude-files", nargs="*", default=[], help="Basenames or paths of .npz files to exclude")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
     t0 = time.time()
     rng = np.random.default_rng(args.seed)
+    excl = set(args.exclude_files)
+    excl_base = set(os.path.basename(x) for x in args.exclude_files)
     files = []
     for d in args.input_dirs:
-        files.extend(sorted(glob.glob(os.path.join(d, "*.npz"))))
+        if os.path.isfile(d):
+            found = [d]
+        elif args.recursive:
+            found = sorted(glob.glob(os.path.join(d, "**", "*.npz"), recursive=True))
+        else:
+            found = sorted(glob.glob(os.path.join(d, "*.npz")))
+        for f in found:
+            if f in excl or os.path.basename(f) in excl_base:
+                continue
+            files.append(f)
     assert files, f"No .npz files found in {args.input_dirs}"
     os.makedirs(args.output_dir, exist_ok=True)
 
@@ -155,16 +189,20 @@ def main():
     n0 = len(gt_arr)
     print(f"Loaded {len(files)} files: raw={raw_total:,}, dropped_invalid={dropped_invalid:,}, valid={n0:,} ({time.time()-t0:.1f}s)")
 
-    # Unpack own/opp stones for filtering & canonical dedup
-    unpacked = np.unpackbits(bin_arr, axis=2, count=225, bitorder="big")
-    own = unpacked[:, 1, :]
-    opp = unpacked[:, 2, :]
-    stones = (own + opp).sum(axis=1)
+    # Compute stones + D4 canonical hashes in bounded-RAM chunks
+    t_h = time.time()
+    stones, hashes, syms = d4_canonical_key_and_sym_from_packed(bin_arr)
+    print(f"Computed stone counts & D4 hashes for {n0:,} rows in {time.time()-t_h:.1f}s")
 
-    # Normalize policy to float32 probability for merging/cleaning
-    pt_f = pt_arr[:, 0, :225].astype(np.float32)
-    pt_sum = pt_f.sum(axis=1, keepdims=True)
-    pt_f = np.divide(pt_f, pt_sum, out=np.zeros_like(pt_f), where=pt_sum > 0)
+    # Normalize policy to float32 probability in-place per chunk (avoids holding pt_arr + pt_f simultaneously)
+    pt_f = np.empty((n0, 225), dtype=np.float32)
+    for s in range(0, n0, 200000):
+        e = min(n0, s + 200000)
+        blk = pt_arr[s:e, 0, :225].astype(np.float32)
+        bs = blk.sum(axis=1, keepdims=True)
+        np.divide(blk, bs, out=blk, where=bs > 0)
+        pt_f[s:e] = blk
+    del pt_arr
 
     # Step 1: Blend value target (alpha * td4 MCTS + (1-alpha) * td0 outcome)
     alpha = float(args.value_alpha_mcts)
@@ -172,13 +210,14 @@ def main():
     vt_blend_sum = vt_blend.sum(axis=1, keepdims=True)
     vt_blend = np.divide(vt_blend, vt_blend_sum, out=vt_blend, where=vt_blend_sum > 0)
     gt_arr[:, 16:19] = vt_blend
+    del vt_blend, vt_blend_sum
 
     # Step 2: D4 canonical dedup + target averaging (canonicalizes duplicate policies into rep's frame!)
     if args.dedup:
         t1 = time.time()
-        hashes, syms = d4_canonical_key_and_sym(own, opp)
         order = np.argsort(hashes, kind="mergesort")
         h_sorted = hashes[order]
+        del hashes
         # Find group boundaries
         is_new = np.empty(len(h_sorted), dtype=bool)
         is_new[0] = True
@@ -256,26 +295,18 @@ def main():
     pt_out[:, 0, :225] = clean_policy_batch(pt_f, args.policy_min_prob, args.policy_temp)
     del pt_f
 
-    # Step 6: Global shuffle & write 50k-row shards (keep full 22 packed planes? raw_npz.py only checks packed[:, :3]!)
-    # Wait: verify raw_npz.py checks binaryInputNCHWPacked.shape[1] >= 3 (not == 22).
-    # Keeping shape (N, 3, 29) satisfies `packed.shape[1] >= 3` and is 7x smaller!
+    # Step 6: Global shuffle & write 50k-row shards via index slicing (avoids doubling RAM!)
     perm = rng.permutation(n_final)
-    bin_arr = bin_arr[perm]
-    gi_arr = gi_arr[perm]
-    gt_arr = gt_arr[perm]
-    pt_out = pt_out[perm]
-
     n_shards = (n_final + args.shard_size - 1) // args.shard_size
     for i in range(n_shards):
-        s = i * args.shard_size
-        e = min(n_final, s + args.shard_size)
+        idx = perm[i * args.shard_size : min(n_final, (i + 1) * args.shard_size)]
         out_path = os.path.join(args.output_dir, f"clean_{i:04d}.npz")
         np.savez_compressed(
             out_path,
-            binaryInputNCHWPacked=bin_arr[s:e],
-            globalInputNC=gi_arr[s:e],
-            globalTargetsNC=gt_arr[s:e],
-            policyTargetsNCMove=pt_out[s:e],
+            binaryInputNCHWPacked=bin_arr[idx],
+            globalInputNC=gi_arr[idx],
+            globalTargetsNC=gt_arr[idx],
+            policyTargetsNCMove=pt_out[idx],
         )
 
     print(
