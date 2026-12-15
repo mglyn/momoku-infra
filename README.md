@@ -7,27 +7,49 @@ This repository intentionally contains **only our patches, configs, cleaning/eva
 ## Pipeline Overview
 
 ```
-FlashKataGomo Selfplay (SM120 5090D v2 / SM80 A100)
-        │  raw KataGomo .npz (400v/100v)
+FlashKataGomo MCTS Selfplay (SM120 5090D v2 / SM80 A100)
+        │  raw KataGomo .npz (400v/100v, calibrated Gold Superset openings)
         ▼
-Offline Data Cleaning & Audit (katagomo/scripts/audit_npz.py, clean_npz.py)
-        │  D4 canonical dedup · draw rebalancing · MCTS soft value (td_level=4) · policy tail pruning
+Offline MCTS Cleaning & Audit (katagomo/scripts/audit_npz.py, clean_npz.py)
+        │  D4 canonical dedup · draw cap (≤35%) · MCTS soft value (td_level=4) · policy tail pruning
+        │
+        │   ┌─── Momoku Alpha-Beta Selfplay (datagen/momoku_ab_datagen.py, 50k nodes, 32C EPYC AVX512VNNI)
+        │   ▼
+        │   Multi-GPU KataGomo Relabeler (datagen/relabel_ab_to_npz.py, 4×RTX 4090 @ 128v)
+        │       calibrated Value (T_cp=260, 0.65 MCTS + 0.25 AB + 0.10 out) + adaptive Policy fusion
         ▼
-Two-Stage NNUE Training (training/scripts/train_mix9svq.sh)
-        │  Stage 1: Mix9s (continuous) ──► Stage 2: Mix9sVQ (65,536 codebook) ──► export.py bin-lz4
+Two-Stage NNUE Training (training/scripts/train_mix9svq.sh, 1×5090D v2 or 4×4090 DDP BF16)
+        │  Stage 1: Mix9s (continuous) ──► Stage 2: Mix9sVQ (65,536 codebook, rotation_trick) ──► export.py bin-lz4
         ▼
-3-Tier Evaluation Funnel (eval/nnue_bench.py)
-        │  L1: Search-independent Oracle benchmark (.bin.lz4 via Momoku eval+policy)
-        │  L2: Momoku fixed-node / movetime Value & Policy 2x2 ablation
-        │  L3: Momoku SPRT + NNUE interface param recalibration
+3-Tier Evaluation Funnel (eval/nnue_bench.py + Momoku verify-games)
+        │  L1: Search-independent Oracle benchmark (1,600 pos @ 1,600v, zero noise, 8-sym)
+        │  L2: Momoku 100ms/move matches on stc_tune_256.json (vs prev & vs Official Mix9sVQ)
+        │  L3: Momoku SPRT + NNUE interface param recalibration on held-out ltc_validate_256.json
 ```
+
+## Version Progression (`v1 → v6`)
+
+| Version | Clean Data (AB / MCTS) | L1 `WDL_KL` ↓ | L1 `Val AUC` (Mid) ↑ | L1 `Pol_KL` ↓ / `Top-1` ↑ | L2 Elo vs Official `Mix9sVQ` |
+|---|---|---:|---:|---|---:|
+| **Official `Mix9sVQ`** | Reference | **0.138** | **0.9317** (**0.907**) | **0.947** / **51.9%** | `0.0` |
+| **`v1`** (raw `td0`) | `2.30M` (`0% / 100%`) | 0.203 | 0.8407 (0.776) | 1.071 / 48.5% | `-360.9 ± 68.9` |
+| **`v2`** (clean + `td4`) | `1.51M` (`0% / 100%`) | 0.187 | 0.8744 (0.825) | 1.049 / 48.8% | `-338.0 ± 69.2` |
+| **`v3`** (+Swap1 + `rotation_trick`) | `2.83M` (`0% / 100%`) | 0.189 | 0.8702 (0.818) | 1.037 / 50.0% | `-243.1 ± 64.7` |
+| **`v4`** (+Gold Superset 100k) | `5.86M` (`0% / 100%`) | 0.183 | 0.8751 (0.824) | 1.029 / **50.6%** | `-208.2 ± 52.6` |
+| **`v5`** (+0.97M `100v` Momoku AB) | `6.53M` (`15% / 85%`) | **0.162** | **0.9060** (**0.864**) | **1.003** / 48.6% | **`-158.5 ± 45.9`** |
+| **`v6`** *(in progress)* | **`~11.5M` (`~41% / ~59%`)** | *TBD* | *TBD* | *TBD* | *TBD* |
+
+Full recipes, losses, codebook stats, and per-bucket breakdowns live in [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).
 
 ## Directory Layout
 
 - `docs/`
-  - [`PITFALLS.md`](docs/PITFALLS.md): Verified hardware, CUDA, PyKeOps, VQ trainer, data-label, and ops pitfalls.
+  - [`PITFALLS.md`](docs/PITFALLS.md): Verified hardware, CUDA, PyKeOps, VQ trainer, cross-paradigm data-label, and ops pitfalls.
   - [`BENCHMARKS.md`](docs/BENCHMARKS.md): FlashKataGomo SM 12.0 (RTX 5090D v2) & SM 8.0 (2× A100) throughput and quantization accuracy records.
-  - [`EXPERIMENTS.md`](docs/EXPERIMENTS.md): Versioned NNUE training ledger (losses, codebook utilization, L1 Oracle & L2 Elo ablations).
+  - [`EXPERIMENTS.md`](docs/EXPERIMENTS.md): Versioned `v1–v6` NNUE training ledger (recipes, losses, codebook utilization, L1 Oracle & L2 Elo ablations).
+- `datagen/`
+  - `momoku_ab_datagen.py`: Multi-worker persistent-UCI Momoku Alpha-Beta selfplay generator with KataGomo SGF openings, top-K perturbation, and tightened early-draw cutoffs.
+  - `relabel_ab_to_npz.py`: Multi-GPU KataGomo `analysis` relabeler with D4 dedup, held-out opening exclusion, calibrated AB+MCTS value fusion, and adaptive MCTS+raw-NN policy fusion.
 - `patches/`
   - `katagomo-sm120-fastcuda.patch`: FlashKataGomo SM 12.0 `int8` + 170-SM `microB=85` wave-alignment + kernel optimizations (base: `hzyhhzy/KataGomo@4f4b7dad`).
   - `katagomo-sm80-a100.patch`: A100 SM 8.0 guard (`__CUDA_ARCH__ >= 890`) + 108-SM `microB=54` wave alignment.

@@ -66,6 +66,10 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
 - **Root cause**: `utils/training_utils.py` defaults `muon_args.clip_gradients = False`, and Muon's orthogonalized step size is much larger than AdamW at `lr=0.002` against `Mix9s`'s clamped fake-quantization boundaries.
 - **Solution**: Use `optim_type: adamw` (`lr=0.002`, `cosine`, `clip_grad_norm=1.0`) for rock-solid zero-spike convergence (or if experimenting with `muon-adamw`, explicitly enable `clip_gradients: true` and lower `lr`).
 
+### 2.8 `batched_katago_numpy` Rejects Duplicate `file_sha256` Across `train_datas`
+- **Symptom**: Attempting to oversample an AB shard folder by symlinking/hardlinking a second directory (`tdata_ab_x2`) crashes `batched_katago_numpy` dataset planning on duplicate `file_sha256`.
+- **Solution**: Never duplicate `.npz` files via links/copies to change mix weights. Instead scale the underlying unique data (or split/balance shard counts naturally) so every shard has a unique SHA256.
+
 ---
 
 ## 3. Data & Target Label Pitfalls (Highest Elo Impact!)
@@ -94,6 +98,21 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
 - **Symptom**: `ERROR: game loop thread failed: Recording full data currently incompatible with resignation`.
 - **Solution**: Always set **`allowResignation = false`** in selfplay configs that write `.npz` training data (even when tuning early-draw settings).
 
+### 3.5 Cross-Paradigm Distribution Shift (Pure MCTS Data Plateaus on Alpha-Beta Midgames)
+- **Symptom**: Scaling pure KataGomo MCTS data **4×** (`v2` 1.51M → `v3` 2.83M → `v4` 5.86M) improved opening policy and Elo, yet **left real Momoku Alpha-Beta midgame Value AUC completely flat (`0.825 → 0.818 → 0.824` vs Official `0.907`)**—even though `v4` ALREADY matched Official on held-out KataGomo MCTS midgame (`WDL_KL 0.2520 vs 0.2524`).
+- **Root cause**: MCTS selfplay stays on balanced, globally-evaluated trajectories, whereas Alpha-Beta search explores sharp tactical midgames (`ply 15–39`) with asymmetric forcing threats that rarely appear in pure MCTS games.
+- **Solution**: Inject Momoku Alpha-Beta selfplay positions (`datagen/momoku_ab_datagen.py`, `50k` nodes/move, `10%` top-K policy perturbation) relabeled by KataGomo (`datagen/relabel_ab_to_npz.py`). Adding just `14.9%` (`972k`) AB data in `v5` shattered the plateau in one shot (`Midgame AUC 0.824 → 0.864`, `Overall AUC 0.875 → 0.906`, `+60.3 Elo`).
+
+### 3.6 AB Relabel Calibration (`Slope` Overshoot & `100v` Policy Noise)
+- **Symptom**: `v5` (`100v` relabel, `T_cp=200`, `0.55 MCTS + 0.35 AB + 0.10 outcome`, pure MCTS visit policy) overshot Value calibration `Slope` (`31.8 → 44.3` vs Official `39.4`) and dipped Policy `Top-1` (`50.6% → 48.6%`) even while improving `Pol_KL` (`1.029 → 1.003`).
+- **Root cause**: 50k-node AB search amplifies leaf centipawn evaluations relative to single-ply NNUE `200 * ln(r/(1-r))`, making `T_cp=200` with `0.35` AB weight overly sharp; meanwhile `100v` MCTS visit counts add sampling variance on flat/multi-move positions.
+- **Solution (`v6`)**: Raise relabel visits to **`128v`**, soften AB cp temperature to **`T_cp=260.0`** with **`0.65 MCTS + 0.25 AB + 0.10 outcome`**, and use **adaptive policy fusion** (`0.80 MCTS + 0.20 raw_NN` when `top1_mcts < 0.85`, pure `100% MCTS` on clear forced moves) with `policy_temp=0.88`.
+
+### 3.7 KataGomo `analysis` JSON Has No `drawrate` in `rootInfo`
+- **Symptom**: Reading `r["rootInfo"].get("drawrate", 0.0)` from KataGomo `analysis` mode always returns `0.0`, silently corrupting W/L/D decomposition.
+- **Root cause**: In `KataGomo/cpp/search/searchresults.cpp`, `rootInfo` only outputs `winrate` (`W + 0.5*D`); `drawrate` is emitted per-move inside `moveInfos[i]["drawrate"]`.
+- **Solution**: Compute `root_draw = sum(m["visits"] * m["drawrate"]) / sum(m["visits"])` across `moveInfos`, then derive `W = clip(winrate - 0.5 * draw, 0, 1)` and `L = clip(1 - W - draw, 0, 1)`.
+
 ---
 
 ## 4. Infrastructure & Ops Pitfalls
@@ -106,3 +125,7 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
 ### 4.2 Shared Cluster Hygiene (`canhazgpu`)
 - Always launch jobs through `gpu run --gpus N --timeout ...` so GPUs are cleanly reserved and automatically released when the time budget ends.
 - Check `pkill -f <pattern>` carefully: never put `<pattern>` in the same wrapper script command line or it kills itself; match exact binary paths (`pgrep -x katago`).
+
+### 4.3 Cloud Spot-Instance Reclaim Pattern on 64-vCPU (32 Physical Core) EPYC Hosts
+- **Symptom**: Running `62` Momoku AB workers (`97–100%` vCPU saturation across 32 physical Zen 4 cores with AVX-512) caused 4 consecutive Aliyun spot instances to be reclaimed within 15–57 minutes.
+- **Solution**: Cap workers at **1 per physical core (`--workers 32`, `~50%` vCPU load)**, which eliminates SMT AVX-512 execution-port contention, retains ~85–90% of game throughput (`1.63M plies/h`, `31.6k games/h`), and ran `3h 05m` nonstop to `5,008,299` plies with `0` errors—paired with a 20-minute incremental shard sync cron for spot resilience.
