@@ -733,6 +733,26 @@ class TestTeacherCacheHardened(unittest.TestCase):
             with open(target_shard, "rb") as ef:
                 self.assertEqual(ef.read(), external_bytes)
 
+            # 4. Glob metacharacters in dir name (e.g. `v8[1]` next to sibling `v81`) MUST NOT bypass SHA256 check or touch sibling!
+            bracket_dir = os.path.join(td, "v8[1]")
+            sibling_dir = os.path.join(td, "v81")
+            os.makedirs(sibling_dir)
+            argv4 = ["blend", "--search-dir", s_dir, "--teacher-cache-dir", c_dir, "--output-dir", bracket_dir]
+            with mock.patch.object(sys, "argv", argv4):
+                blend_teacher.main()
+            b_shard = os.path.join(bracket_dir, "clean_0000.npz")
+            s_shard = os.path.join(sibling_dir, "clean_0000.npz")
+            with open(b_shard, "rb") as bf, open(s_shard, "wb") as sf:
+                sf.write(bf.read())
+            with open(b_shard, "wb") as bf:
+                bf.write(external_bytes)
+            with mock.patch.object(sys, "argv", argv4 + ["--overwrite"]):
+                with self.assertRaises(FileExistsError):
+                    blend_teacher.main()
+            with open(b_shard, "rb") as bf:
+                self.assertEqual(bf.read(), external_bytes)
+            self.assertTrue(os.path.isfile(s_shard))
+
     def test_teacher_index_order_independent_nan_and_low_mass_conflict_and_blend_alphas(self):
         """Closes Round 4 P0-3.2 & P0-3.3 + restores blend alpha/30000 quantization coverage."""
         own0, opp0 = self._make_board([(3, 4), (5, 8)], [(4, 4), (6, 5)])

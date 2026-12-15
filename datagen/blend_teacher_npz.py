@@ -51,6 +51,19 @@ from clean_npz import (  # noqa: E402
 )
 
 
+def _list_npz_files_literal(directory: str) -> list[str]:
+    """List `.npz` files in `directory` literally via `os.scandir` (immune to glob metacharacters like `[1]`)."""
+    if not os.path.isdir(directory):
+        return []
+    out = []
+    with os.scandir(directory) as it:
+        for entry in it:
+            if entry.is_file() and entry.name.endswith(".npz"):
+                out.append(entry.path)
+    out.sort()
+    return out
+
+
 def file_sha256(path: str | os.PathLike) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -642,7 +655,7 @@ def main():
     _check_no_dir_overlap(protected_paths, args.output_dir)
 
     os.makedirs(args.output_dir, exist_ok=True)
-    existing = sorted(glob.glob(os.path.join(args.output_dir, "*.npz")))
+    existing = _list_npz_files_literal(args.output_dir)
     prev_owned_sha: dict[str, str] = {}
     prev_manifest_path = os.path.join(args.output_dir, "blend_manifest.json")
     if existing:
@@ -680,8 +693,8 @@ def main():
     perms, inv_perms = _build_d4_tables()
     t0 = time.time()
 
-    search_files = sorted(glob.glob(os.path.join(args.search_dir, "*.npz")))
-    cache_files = sorted(glob.glob(os.path.join(args.teacher_cache_dir, "*.npz")))
+    search_files = _list_npz_files_literal(args.search_dir)
+    cache_files = _list_npz_files_literal(args.teacher_cache_dir)
     assert search_files, f"No search .npz files in {args.search_dir}"
     assert cache_files, f"No teacher cache .npz files in {args.teacher_cache_dir}"
 
