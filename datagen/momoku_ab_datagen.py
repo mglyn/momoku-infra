@@ -2,33 +2,43 @@
 """High-throughput persistent-process Momoku Alpha-Beta selfplay datagen.
 
 Designed for multi-core CPU servers (e.g., 64-core EPYC AVX512_VNNI).
-Each worker keeps two persistent Momoku UCI processes alive (zero weight reload
-or process-spawn overhead), plays games from a calibrated SGF opening pool with
-optional top-K policy perturbation on non-forced early/mid moves, and emits
-compact gzipped JSONL shards containing full move sequences + per-ply AB search
-scores, depths, and outcomes for downstream GPU MCTS/KD relabeling.
+Each worker keeps persistent Momoku UCI processes alive (zero weight reload
+or process-spawn overhead), verifies NNUE activation on startup via `eval` +
+`policy` probes, plays games from a calibrated SGF opening pool with optional
+top-K policy perturbation, and emits gzipped JSONL v2 shards containing full
+move sequences + exact/bound search metadata.
 """
 
 import argparse
 import glob
 import gzip
+import hashlib
 import json
-import math
 import multiprocessing as mp
 import os
 import random
 import re
 import signal
 import subprocess
-import sys
 import time
 from datetime import datetime
 
 
 BOARD_SIZE = 15
+RECORD_VERSION = 2
 SGF_MOVE_RE = re.compile(r";[BW]\[([a-o])([a-o])\]")
 SGF_SETUP_RE = re.compile(r"\(;AB((?:\[[a-o]{2}\])+)AW((?:\[[a-o]{2}\])+)(?:PL\[([BW])\])?\)")
 SGF_COORD_RE = re.compile(r"\[([a-o])([a-o])\]")
+
+
+def _file_sha256(path: str) -> str:
+    if not path or not os.path.isfile(path):
+        return ""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def load_sgf_openings(openings_dir: str) -> list[list[str]]:
@@ -40,29 +50,35 @@ def load_sgf_openings(openings_dir: str) -> list[list[str]]:
     for path in files:
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
             txt = f.read()
+        file_openings = []
         # 1. KataGomo multi-branch setup format: (;AB[lh][ni][gd]AW[nh][mj]PL[W])
-        for ab_s, aw_s, _pl in SGF_SETUP_RE.findall(txt):
+        for ab_s, aw_s, pl in SGF_SETUP_RE.findall(txt):
             blacks = [f"{ord(x) - ord('a')},{ord(y) - ord('a')}" for x, y in SGF_COORD_RE.findall(ab_s)]
             whites = [f"{ord(x) - ord('a')},{ord(y) - ord('a')}" for x, y in SGF_COORD_RE.findall(aw_s)]
             if len(blacks) == len(whites) + 1:
+                if pl == "B":
+                    continue  # parity conflict with alternating play
                 seq = []
                 for b, w in zip(blacks, whites):
                     seq.append(b)
                     seq.append(w)
                 seq.append(blacks[-1])
-                openings.append(seq)
+                file_openings.append(seq)
             elif len(blacks) == len(whites):
+                if pl == "W":
+                    continue  # parity conflict with alternating play
                 seq = []
                 for b, w in zip(blacks, whites):
                     seq.append(b)
                     seq.append(w)
-                openings.append(seq)
-        # 2. Fallback: line-by-line ;B[..];W[..]
-        if not openings:
+                file_openings.append(seq)
+        # 2. Per-file fallback: line-by-line ;B[..];W[..]
+        if not file_openings:
             for line in txt.splitlines():
                 mvs = SGF_MOVE_RE.findall(line)
                 if mvs:
-                    openings.append([f"{ord(x) - ord('a')},{ord(y) - ord('a')}" for x, y in mvs])
+                    file_openings.append([f"{ord(x) - ord('a')},{ord(y) - ord('a')}" for x, y in mvs])
+        openings.extend(file_openings)
     if not openings:
         raise RuntimeError(f"Loaded 0 openings from {openings_dir}")
     return openings
@@ -83,18 +99,41 @@ def check_five(board: list[int], x: int, y: int, color: int) -> bool:
 
 
 def parse_uci_info_line(line: str) -> dict | None:
-    """Parse a UCI `info` line, preserving score bound (`lowerbound`/`upperbound`),
-    depth, seldepth, and first PV move so aspiration bounds are never mistaken for exact scores."""
+    """Parse a UCI search `info` line, ignoring `info string` and `multipv > 1`.
+
+    Preserves score type (`cp` vs `mate`), raw mate plies/moves, bound
+    (`lowerbound`/`upperbound`/None), depth, seldepth, and first PV move.
+    """
     s = line.strip()
     if not s.startswith("info "):
         return None
     toks = s.split()
-    out: dict = {"depth": None, "seldepth": None, "score": None, "bound": None, "pv_first": None}
+    if len(toks) < 2 or toks[1] in ("string", "eval", "policy"):
+        return None
+
+    out: dict = {
+        "depth": None,
+        "seldepth": None,
+        "multipv": 1,
+        "score": None,
+        "score_kind": None,
+        "raw_mate": None,
+        "bound": None,
+        "pv_first": None,
+    }
     i = 1
     n = len(toks)
     while i < n:
         tok = toks[i]
-        if tok == "depth" and i + 1 < n:
+        if tok == "string":
+            return None
+        if tok == "multipv" and i + 1 < n:
+            try:
+                out["multipv"] = int(toks[i + 1])
+            except ValueError:
+                pass
+            i += 2
+        elif tok == "depth" and i + 1 < n:
             try:
                 out["depth"] = int(toks[i + 1])
             except ValueError:
@@ -112,8 +151,17 @@ def parse_uci_info_line(line: str) -> dict | None:
                 val = int(toks[i + 2])
                 if kind == "cp":
                     out["score"] = val
+                    out["score_kind"] = "cp"
                 elif kind == "mate":
-                    out["score"] = (32000 - abs(val)) if val > 0 else -(32000 - abs(val))
+                    out["score_kind"] = "mate"
+                    out["raw_mate"] = val
+                    if val > 0:
+                        out["score"] = 32000 - abs(val)
+                    elif val < 0:
+                        out["score"] = -(32000 - abs(val))
+                    else:
+                        # mate 0 is terminal/degenerate: do not fabricate a signed winning/losing score
+                        out["score"] = None
             except ValueError:
                 pass
             if i + 3 < n and toks[i + 3] in ("lowerbound", "upperbound"):
@@ -126,20 +174,28 @@ def parse_uci_info_line(line: str) -> dict | None:
             break
         else:
             i += 1
+
+    if out["multipv"] != 1:
+        return None
     return out
 
 
 class PersistentMomoku:
     """Thin persistent UCI wrapper around a single Momoku process."""
 
-    def __init__(self, engine_bin: str, nnue_path: str, hash_mb: int = 32):
+    def __init__(self, engine_bin: str, nnue_path: str, hash_mb: int = 32, verify_nnue: bool = True):
         self.engine_bin = engine_bin
         self.nnue_path = nnue_path
         self.hash_mb = hash_mb
+        self.verify_nnue = verify_nnue
         self.proc = None
+        self.startup_probe: dict = {}
         self._start()
 
     def _start(self):
+        if self.nnue_path and self.nnue_path != "<internal>" and not os.path.isfile(self.nnue_path):
+            raise FileNotFoundError(f"NNUE weight file not found: {self.nnue_path}")
+
         self.proc = subprocess.Popen(
             [self.engine_bin],
             stdin=subprocess.PIPE,
@@ -155,19 +211,51 @@ class PersistentMomoku:
         if self.nnue_path:
             self._send(f"setoption name NNUEFile value {self.nnue_path}")
         self._send("isready")
-        self._read_until("readyok")
+        init_lines = self._read_until("readyok")
+
+        if self.verify_nnue and self.nnue_path and self.nnue_path != "<internal>":
+            self.startup_probe = self._verify_nnue_active(init_lines)
+
+    def _verify_nnue_active(self, init_lines: list[str] | None = None) -> dict:
+        """Probe `eval` and `policy` on a known board and assert `nnue 1` on both."""
+        self._send("position startpos moves 7,7")
+        self._send("eval")
+        self._send("policy")
+        self._send("isready")
+        lines = self._read_until("readyok")
+
+        eval_line = next((l for l in lines if l.startswith("info eval ")), "")
+        pol_line = next((l for l in lines if l.startswith("info policy ")), "")
+
+        def _has_nnue_1(s: str) -> bool:
+            toks = s.split()
+            for idx, tok in enumerate(toks[:-1]):
+                if tok == "nnue" and toks[idx + 1] == "1":
+                    return True
+            return False
+
+        if not eval_line or not _has_nnue_1(eval_line) or not pol_line or not _has_nnue_1(pol_line):
+            self.close()
+            raise RuntimeError(
+                f"NNUE startup probe failed for weight={self.nnue_path!r}: "
+                f"eval={eval_line!r}, policy={pol_line!r}, init={init_lines!r}"
+            )
+        return {"eval_line": eval_line, "policy_line": pol_line[:160]}
 
     def _send(self, cmd: str):
         self.proc.stdin.write(cmd + "\n")
         self.proc.stdin.flush()
 
-    def _read_until(self, token: str):
+    def _read_until(self, token: str) -> list[str]:
+        collected = []
         while True:
             line = self.proc.stdout.readline()
             if not line:
                 raise RuntimeError("Momoku process exited unexpectedly")
-            if line.strip() == token:
-                return
+            s = line.strip()
+            if s == token:
+                return collected
+            collected.append(s)
 
     def new_game(self):
         self._send("ucinewgame")
@@ -193,24 +281,26 @@ class PersistentMomoku:
                 return out
 
     def search_nodes(self, moves: list[str], nodes: int) -> dict:
-        """Run a fixed-node search and return exact-vs-bound score metadata.
+        """Run a fixed-node search and return atomic exact-vs-bound score metadata.
 
-        When aspiration search finishes on a `lowerbound` or `upperbound`, prefer the latest
-        unbounded (exact) score whose PV starts with `bestmove` (recorded with `bound="exact_prev"`);
-        otherwise preserve the raw bound (`"lowerbound"` / `"upperbound"`) explicitly so downstream
-        draw adjudication and relabelers never treat an aspiration bound as an exact centipawn score.
+        Invariants:
+          - If no valid score line is received before `bestmove`, returns `bound="?"`
+            (`UNKNOWN`), `draw_eligible=False`, never fabricating an exact `0 cp`.
+          - Only an unbounded score line whose `pv_first == bestmove` and `depth > 0`
+            produces `bound=""` and `draw_eligible=True`.
+          - If the latest score line is a `lowerbound`/`upperbound` (or mismatched/missing PV),
+            looks up the latest atomic exact record in `exact_by_pv[bestmove]` as diagnostic
+            fallback `bound="E"` with `draw_eligible=False`; otherwise returns `"L"`/`"U"`/`"?"`
+            with `draw_eligible=False`.
+          - Never mixes `depth` from a fallback record with `seldepth` from a later record.
         """
         pos = "position startpos moves " + " ".join(moves) if moves else "position startpos"
         self._send(pos)
         self._send(f"go nodes {nodes}")
-        last_depth = 0
-        last_seldepth = 0
-        last_score = 0
-        last_bound: str | None = None
-        last_pv_first: str | None = None
-        last_exact_depth = 0
-        last_exact_score: int | None = None
-        last_exact_pv_first: str | None = None
+
+        last_record: dict | None = None
+        exact_by_pv: dict[str, dict] = {}
+
         while True:
             line = self.proc.stdout.readline()
             if not line:
@@ -218,41 +308,77 @@ class PersistentMomoku:
             s = line.strip()
             if s.startswith("info "):
                 parsed = parse_uci_info_line(s)
-                if parsed is not None:
-                    if parsed["depth"] is not None:
-                        last_depth = parsed["depth"]
-                    if parsed["seldepth"] is not None:
-                        last_seldepth = parsed["seldepth"]
-                    if parsed["score"] is not None:
-                        last_score = parsed["score"]
-                        last_bound = parsed["bound"]
-                        last_pv_first = parsed["pv_first"]
-                        if parsed["bound"] is None:
-                            last_exact_score = parsed["score"]
-                            last_exact_depth = last_depth
-                            last_exact_pv_first = parsed["pv_first"]
+                if parsed is not None and parsed["score"] is not None:
+                    rec = {
+                        "depth": parsed["depth"] if parsed["depth"] is not None else 0,
+                        "seldepth": parsed["seldepth"] if parsed["seldepth"] is not None else 0,
+                        "score": parsed["score"],
+                        "score_kind": parsed["score_kind"],
+                        "raw_mate": parsed["raw_mate"],
+                        "bound": parsed["bound"],
+                        "pv_first": parsed["pv_first"],
+                    }
+                    last_record = rec
+                    if rec["bound"] is None and rec["pv_first"] is not None and rec["depth"] > 0:
+                        exact_by_pv[rec["pv_first"]] = rec
             elif s.startswith("bestmove "):
                 bm = s.split()[1]
-                if last_bound is None:
-                    eff_score, eff_depth, eff_bound = last_score, last_depth, ""
-                elif (
-                    last_exact_score is not None
-                    and (last_exact_pv_first is None or last_exact_pv_first == bm)
+                if last_record is None:
+                    return {
+                        "move": bm,
+                        "score": 0,
+                        "depth": 0,
+                        "seldepth": 0,
+                        "bound": "?",
+                        "score_kind": "UNKNOWN",
+                        "raw_mate": None,
+                        "raw_score": None,
+                        "raw_bound": None,
+                        "raw_depth": 0,
+                        "pv_first": None,
+                        "draw_eligible": False,
+                    }
+
+                fb = exact_by_pv.get(bm)
+                if (
+                    last_record["bound"] is None
+                    and last_record["pv_first"] == bm
+                    and last_record["depth"] > 0
                 ):
-                    eff_score, eff_depth, eff_bound = last_exact_score, last_exact_depth, "E"
+                    eff = last_record
+                    eff_bound = ""
+                    draw_eligible = True
+                elif fb is not None:
+                    eff = fb
+                    eff_bound = "E"
+                    draw_eligible = False
+                elif last_record["bound"] == "lowerbound":
+                    eff = last_record
+                    eff_bound = "L"
+                    draw_eligible = False
+                elif last_record["bound"] == "upperbound":
+                    eff = last_record
+                    eff_bound = "U"
+                    draw_eligible = False
                 else:
-                    eff_score = last_score
-                    eff_depth = last_depth
-                    eff_bound = "L" if last_bound == "lowerbound" else "U"
+                    # Unbounded line with missing/mismatched PV or depth<=0 and no matching exact fallback
+                    eff = last_record
+                    eff_bound = "?"
+                    draw_eligible = False
+
                 return {
                     "move": bm,
-                    "score": eff_score,
-                    "depth": eff_depth,
-                    "seldepth": last_seldepth,
+                    "score": eff["score"],
+                    "depth": eff["depth"],
+                    "seldepth": eff["seldepth"],
                     "bound": eff_bound,
-                    "raw_score": last_score,
-                    "raw_bound": last_bound,
-                    "pv_first": last_pv_first,
+                    "score_kind": eff["score_kind"] if eff_bound != "?" else "UNKNOWN",
+                    "raw_mate": eff["raw_mate"],
+                    "raw_score": last_record["score"],
+                    "raw_bound": last_record["bound"],
+                    "raw_depth": last_record["depth"],
+                    "pv_first": last_record["pv_first"],
+                    "draw_eligible": draw_eligible,
                 }
 
     def close(self):
@@ -313,12 +439,13 @@ def play_one_game(
         color = 1 if (ply % 2 == 0) else 2
         eng = eng_b if color == 1 else eng_w
 
-        # Optional off-policy top-K policy perturbation on non-forced early/mid moves
         did_perturb = False
         chosen = None
         sc = 0
+        raw_sc: int | None = None
         dp = 0
-        bd = ""
+        bd = "?"
+        draw_eligible = False
 
         if (
             perturb_prob > 0.0
@@ -336,7 +463,6 @@ def play_one_game(
                     if board[py * BOARD_SIZE + px] == 0:
                         cands.append((sq, pr))
                 if len(cands) >= 2:
-                    # Pick from top-K (preferring 2nd..Kth or weighted over top-K)
                     tot = sum(p for _, p in cands)
                     r = rng.random() * tot
                     acc = 0.0
@@ -347,12 +473,17 @@ def play_one_game(
                             break
                     if chosen is None:
                         chosen = cands[-1][0]
-                    # Still evaluate depth-shallow or record sc=0, dp=0 with pt=1
                     did_perturb = True
+                    bd = "P"
 
         if not did_perturb:
             sr = eng.search_nodes(moves, nodes)
-            chosen, sc, dp, bd = sr["move"], sr["score"], sr["depth"], sr["bound"]
+            chosen = sr["move"]
+            sc = sr["score"]
+            raw_sc = sr["raw_score"]
+            dp = sr["depth"]
+            bd = sr["bound"]
+            draw_eligible = bool(sr["draw_eligible"])
 
         x, y = map(int, chosen.split(","))
         if not (0 <= x < BOARD_SIZE and 0 <= y < BOARD_SIZE) or board[y * BOARD_SIZE + x] != 0:
@@ -370,9 +501,10 @@ def play_one_game(
             end_reason = "five"
             break
 
-        # Draw adjudication: only exact scores (never raw lowerbound/upperbound) count toward draw_score
-        is_exact_score = (bd in ("", "E"))
-        if not did_perturb and is_exact_score and len(moves) >= draw_min_ply and abs(sc) <= draw_max_cp:
+        # Strict draw adjudication: ONLY current exact scores (`bd == ""`, `draw_eligible == True`)
+        # advance `consec_draw`. Any unresolved bound ("L"/"U"), shallow fallback ("E"), missing
+        # score ("?"), or perturbed move ("P") immediately resets `consec_draw`.
+        if not did_perturb and draw_eligible and bd == "" and len(moves) >= draw_min_ply and abs(sc) <= draw_max_cp:
             consec_draw += 1
             if consec_draw >= draw_consec:
                 winner = "D"
@@ -382,9 +514,11 @@ def play_one_game(
             consec_draw = 0
 
         if len(moves) >= draw_max_ply:
-            if abs(sc) >= 20000:
+            # Check both effective and raw score so shallow 0 cp fallback never hides a deep mate/decisive bound
+            peak_abs = max(abs(sc), abs(raw_sc) if raw_sc is not None else 0)
+            if peak_abs >= 20000:
                 pass  # play out forced mate
-            elif abs(sc) >= 300 and len(moves) < draw_grace_max_ply:
+            elif peak_abs >= 300 and len(moves) < draw_grace_max_ply:
                 pass  # grace period for decisive eval
             else:
                 winner = "D"
@@ -392,6 +526,7 @@ def play_one_game(
                 break
 
     return {
+        "v": RECORD_VERSION,
         "op": len(opening),
         "w": winner,
         "end": end_reason,
@@ -418,6 +553,8 @@ def worker_loop(
     out_dir = args_dict["output_dir"]
     shard_games = args_dict["shard_games"]
     stop_epoch = args_dict["stop_epoch"]
+    cand_label = args_dict["cand_label"]
+    max_consec_errors = args_dict["max_consec_errors"]
 
     eng_a = PersistentMomoku(args_dict["engine"], w_a, hash_mb=args_dict["hash_mb"])
     eng_b = eng_a if (w_a == w_b) else PersistentMomoku(args_dict["engine"], w_b, hash_mb=args_dict["hash_mb"])
@@ -426,6 +563,7 @@ def worker_loop(
     shard_idx = 0
     total_games = 0
     total_plies = 0
+    consec_errors = 0
     last_report = time.time()
 
     def flush_shard():
@@ -446,8 +584,8 @@ def worker_loop(
             if stop_epoch > 0 and time.time() >= stop_epoch:
                 break
             opening = openings[rng.randrange(len(openings))]
-            # Alternate colors when role is asymmetric (off_vs_v4)
-            swap = (role == "off_vs_v4") and ((total_games % 2) == 1)
+            is_asym = role == f"off_vs_{cand_label}"
+            swap = is_asym and ((total_games % 2) == 1)
             eb, ew = (eng_b, eng_a) if swap else (eng_a, eng_b)
             try:
                 rec = play_one_game(
@@ -466,19 +604,22 @@ def worker_loop(
                     draw_max_ply=args_dict["draw_max_ply"],
                     draw_grace_max_ply=args_dict["draw_grace_max_ply"],
                 )
+                consec_errors = 0
             except Exception as e:
-                # Restart engine processes on unexpected error and continue
+                consec_errors += 1
+                stats_queue.put(("err", wid, str(e)))
+                if consec_errors >= max_consec_errors:
+                    raise RuntimeError(f"Worker {wid} hit {consec_errors} consecutive errors: {e}") from e
                 eng_a.close()
                 if eng_b is not eng_a:
                     eng_b.close()
                 eng_a = PersistentMomoku(args_dict["engine"], w_a, hash_mb=args_dict["hash_mb"])
                 eng_b = eng_a if (w_a == w_b) else PersistentMomoku(args_dict["engine"], w_b, hash_mb=args_dict["hash_mb"])
-                stats_queue.put(("err", wid, str(e)))
                 continue
 
             if rec is None:
                 continue
-            rec["m"] = ("v4_vs_off" if swap else "off_vs_v4") if role == "off_vs_v4" else role
+            rec["m"] = (f"{cand_label}_vs_off" if swap else f"off_vs_{cand_label}") if is_asym else role
             buf.append(rec)
             total_games += 1
             total_plies += len(rec["sc"])
@@ -504,7 +645,9 @@ def main():
     ap.add_argument("--openings-dir", required=True)
     ap.add_argument("--official-weight", required=True)
     ap.add_argument("--cand-weight", default="")
+    ap.add_argument("--cand-label", default="cand", help="Label for candidate weight in matchup metadata")
     ap.add_argument("--output-dir", required=True)
+    ap.add_argument("--overwrite", action="store_true", default=False, help="Allow writing into non-empty output-dir")
     ap.add_argument("--workers", type=int, default=60)
     ap.add_argument("--frac-off-vs-off", type=float, default=0.55)
     ap.add_argument("--frac-off-vs-cand", type=float, default=0.35)
@@ -520,17 +663,35 @@ def main():
     ap.add_argument("--draw-max-ply", type=int, default=95)
     ap.add_argument("--draw-grace-max-ply", type=int, default=125)
     ap.add_argument("--shard-games", type=int, default=500)
+    ap.add_argument("--max-consec-errors", type=int, default=5)
     ap.add_argument("--stop-epoch", type=float, default=0.0, help="Unix timestamp to stop cleanly (0=run forever)")
     ap.add_argument("--max-plies", type=int, default=0, help="Optional global search-ply cap (0=unlimited)")
     ap.add_argument("--seed", type=int, default=20261215)
     args = ap.parse_args()
 
     os.makedirs(args.output_dir, exist_ok=True)
+    existing = sorted(glob.glob(os.path.join(args.output_dir, "w*_s*.jsonl.gz")))
+    if existing and not args.overwrite:
+        raise FileExistsError(
+            f"Output directory {args.output_dir} already contains {len(existing)} shard(s). "
+            f"Pass --overwrite or use a fresh output directory."
+        )
+
+    # Pre-flight NNUE verification before launching workers
+    probe_results = {}
+    for name, wpath in [("official", args.official_weight)] + ([("cand", args.cand_weight)] if args.cand_weight else []):
+        eng = PersistentMomoku(args.engine, wpath, hash_mb=args.hash_mb, verify_nnue=True)
+        probe_results[name] = {
+            "weight_path": wpath,
+            "weight_sha256": _file_sha256(wpath),
+            "probe": eng.startup_probe,
+        }
+        eng.close()
+
     openings = load_sgf_openings(args.openings_dir)
     print(f"[{datetime.now().strftime('%F %T')}] Loaded {len(openings):,} openings from {args.openings_dir}", flush=True)
 
-    # Assign fixed roles across workers so engines NEVER reload weights
-    roles = []
+    cl = args.cand_label
     if not args.cand_weight:
         roles = [("off_vs_off", args.official_weight, args.official_weight)] * args.workers
     else:
@@ -539,8 +700,8 @@ def main():
         n_cc = max(0, args.workers - n_oo - n_oc)
         roles = (
             [("off_vs_off", args.official_weight, args.official_weight)] * n_oo
-            + [("off_vs_v4", args.official_weight, args.cand_weight)] * n_oc
-            + [("v4_vs_v4", args.cand_weight, args.cand_weight)] * n_cc
+            + [(f"off_vs_{cl}", args.official_weight, args.cand_weight)] * n_oc
+            + [(f"{cl}_vs_{cl}", args.cand_weight, args.cand_weight)] * n_cc
         )
 
     role_counts = {}
@@ -597,7 +758,7 @@ def main():
             elif kind == "err":
                 _, wid, emsg = msg
                 err_cnt += 1
-                print(f"[{datetime.now().strftime('%F %T')}] WARN worker {wid} restarted: {emsg}", flush=True)
+                print(f"[{datetime.now().strftime('%F %T')}] WARN worker {wid} error: {emsg}", flush=True)
         except Exception:
             pass
 
@@ -620,15 +781,21 @@ def main():
         if all(not p.is_alive() for p in procs) and stats_queue.empty():
             break
 
-    for p in procs:
+    failed_workers = []
+    for wid, p in enumerate(procs):
         p.join(timeout=15)
+        if p.exitcode not in (0, None):
+            failed_workers.append((wid, p.exitcode))
 
     dt = max(1e-6, time.time() - t0)
     tot_g = sum(w_games)
     tot_p = sum(w_plies)
     summary = {
+        "record_version": RECORD_VERSION,
         "finished_at": datetime.now().strftime("%F %T"),
         "elapsed_s": round(dt, 1),
+        "engine_sha256": _file_sha256(args.engine),
+        "weights": probe_results,
         "workers": args.workers,
         "nodes": args.nodes,
         "roles": role_counts,
@@ -636,10 +803,13 @@ def main():
         "total_search_plies": tot_p,
         "plies_per_hour": round(tot_p / (dt / 3600.0), 1),
         "errors": err_cnt,
+        "failed_workers": failed_workers,
     }
     with open(os.path.join(args.output_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
     print(f"[{datetime.now().strftime('%F %T')}] DATAGEN_ALL_DONE: {json.dumps(summary)}", flush=True)
+    if failed_workers:
+        raise RuntimeError(f"Some datagen workers failed: {failed_workers}")
 
 
 if __name__ == "__main__":

@@ -7,16 +7,15 @@ high-visit KataGomo Oracle benchmark (`oracle_bench.jsonl`).
 
 Metrics reported overall and per bucket (opening / midgame / endgame / only-move):
   Value (search-param decoupled):
-    - WDL KL(Oracle || NNUE)
-    - Winrate MSE & MAE  (winrate = W + 0.5*D)
-    - Pairwise Ranking AUC (scale-invariant accuracy on decisive pairs!)
-    - Calibration Slope k (nnue_cp ~ k * oracle_cp; shows exact NNUEValueScale ratio)
-    - Draw Accuracy
+    - Binary Winrate KL(o_wr || p_wr) (`wr_kl` / legacy `wdl_kl`)
+    - Full 3-class WLD KL(o_wdl || p_wdl) (`wld_kl_3class`)
+    - Winrate MSE & MAE (`wr_mse`, `wr_mae`), Draw MAE & mean predicted Draw
+    - Pairwise Ranking AUC & Calibration Slope k
   Policy (search-param decoupled):
     - Policy KL(Oracle || NNUE)
     - Top-1 / Top-3 / Top-5 agreement with Oracle MCTS best move
-    - Only-Move Recall@1 / @3 / @5 (predicts Policy-LMR blunder_to_mate risk!)
-    - Top-1 Sharpness & Entropy (shows PolicyLmrBias/Scale calibration vs Official Mix9)
+    - Only-Move Recall@1 / @3 / @5
+    - Top-1 Sharpness & Entropy
 """
 
 import argparse
@@ -27,8 +26,19 @@ import statistics
 import subprocess
 
 
+def _has_nnue_1(line: str) -> bool:
+    toks = line.split()
+    for i in range(len(toks) - 1):
+        if toks[i] == "nnue" and toks[i + 1] == "1":
+            return True
+    return False
+
+
 def probe_momoku_weight(engine_bin: str, nnue_path: str, positions: list[dict]) -> list[dict]:
     """Run Momoku UCI `eval` and `policy` across all positions in a single subprocess."""
+    if nnue_path and nnue_path != "<internal>" and not os.path.isfile(nnue_path):
+        raise FileNotFoundError(f"NNUE weight file not found: {nnue_path}")
+
     cmds = ["uci", f"setoption name NNUEFile value {nnue_path}", "isready"]
     for p in positions:
         mstr = " ".join(p["moves"])
@@ -52,6 +62,13 @@ def probe_momoku_weight(engine_bin: str, nnue_path: str, positions: list[dict]) 
             f"got {len(eval_lines)} eval and {len(pol_lines)} policy. "
             f"Ensure Momoku binary is built with UCI `eval` and `policy` commands."
         )
+
+    if nnue_path and nnue_path != "<internal>" and eval_lines:
+        if not _has_nnue_1(eval_lines[0]) or not _has_nnue_1(pol_lines[0]):
+            raise RuntimeError(
+                f"Weight {nnue_path!r} failed to activate NNUE in Momoku: "
+                f"eval={eval_lines[0]!r}, policy={pol_lines[0][:120]!r}"
+            )
 
     out = []
     for ev_l, pol_l in zip(eval_lines, pol_lines):
@@ -91,7 +108,7 @@ def compute_auc(scores: list[float], labels: list[int]) -> float:
 
 def score_subset(oracle_rows: list[dict], preds: list[dict]) -> dict:
     eps = 1e-4
-    wdl_kls, wr_mses, wr_maes = [], [], []
+    wr_kls, wld_kls_3class, wr_mses, wr_maes, draw_maes, pred_draws = [], [], [], [], [], []
     auc_scores, auc_labels = [], []
     draw_correct = 0
     cal_x, cal_y = [], []
@@ -105,38 +122,48 @@ def score_subset(oracle_rows: list[dict], preds: list[dict]) -> dict:
         pw, pd, pl = pr["wdl"]
         o_wr = ow + 0.5 * od
         p_wr = pw + 0.5 * pd
-        # Binary winrate KL(o_wr || p_wr) - exact with KataGomo analysis winrate!
-        kl_v = 0.0
+
+        # Binary winrate KL(o_wr || p_wr)
+        kl_wr = 0.0
         for a, b in ((o_wr, p_wr), (1.0 - o_wr, 1.0 - p_wr)):
             if a > 1e-6:
-                kl_v += a * math.log(a / max(b, eps))
-        wdl_kls.append(kl_v)
+                kl_wr += a * math.log(a / max(b, eps))
+        wr_kls.append(kl_wr)
+
+        # Full 3-class WLD KL(o_wdl || p_wdl)
+        kl_3 = 0.0
+        for a, b in ((ow, pw), (od, pd), (ol, pl)):
+            if a > 1e-6:
+                kl_3 += a * math.log(a / max(b, eps))
+        wld_kls_3class.append(kl_3)
 
         wr_mses.append((p_wr - o_wr) ** 2)
         wr_maes.append(abs(p_wr - o_wr))
+        draw_maes.append(abs(pd - od))
+        pred_draws.append(pd)
 
         if o_wr >= 0.65:
-            auc_scores.append(p_wr); auc_labels.append(1)
+            auc_scores.append(p_wr)
+            auc_labels.append(1)
         elif o_wr <= 0.35:
-            auc_scores.append(p_wr); auc_labels.append(0)
+            auc_scores.append(p_wr)
+            auc_labels.append(0)
 
         o_is_draw = od >= max(ow, ol)
         p_is_draw = pd >= max(pw, pl)
         if o_is_draw == p_is_draw:
             draw_correct += 1
 
-        # Logit calibration on non-extreme positions
         if 0.02 < o_wr < 0.98 and abs(pr["cp"]) < 10000:
             o_logit = math.log(o_wr / (1.0 - o_wr))
             cal_x.append(o_logit)
             cal_y.append(float(pr["cp"]))
 
-        # Policy metrics vs Oracle MCTS policy
         om = o["oracle_mcts_policy"]
         if om:
             best_sq = om[0][0]
             pred_sqs = [sq for sq, _ in pr["policy"]]
-            hit1 = (len(pred_sqs) >= 1 and pred_sqs[0] == best_sq)
+            hit1 = len(pred_sqs) >= 1 and pred_sqs[0] == best_sq
             hit3 = best_sq in pred_sqs[:3]
             hit5 = best_sq in pred_sqs[:5]
             top1_hits += int(hit1)
@@ -161,7 +188,6 @@ def score_subset(oracle_rows: list[dict], preds: list[dict]) -> dict:
                 p_ents.append(ent)
 
     n = len(oracle_rows)
-    # Fit nnue_cp = slope * oracle_logit + intercept
     slope, corr = float("nan"), float("nan")
     if len(cal_x) >= 10:
         mx, my = statistics.mean(cal_x), statistics.mean(cal_y)
@@ -175,9 +201,13 @@ def score_subset(oracle_rows: list[dict], preds: list[dict]) -> dict:
 
     return {
         "n": n,
-        "wdl_kl": statistics.mean(wdl_kls),
+        "wdl_kl": statistics.mean(wr_kls),  # legacy alias for binary WR KL
+        "wr_kl": statistics.mean(wr_kls),
+        "wld_kl_3class": statistics.mean(wld_kls_3class),
         "wr_mse": statistics.mean(wr_mses),
         "wr_mae": statistics.mean(wr_maes),
+        "draw_mae": statistics.mean(draw_maes),
+        "mean_pred_draw": statistics.mean(pred_draws),
         "val_auc": compute_auc(auc_scores, auc_labels),
         "val_r": corr,
         "cal_slope": slope,
@@ -221,20 +251,20 @@ def main():
             rep["buckets"][b] = score_subset([oracle_rows[i] for i in idx], [preds[i] for i in idx])
         all_reports[label] = rep
 
-    # Print crisp overall comparison table
     print("\n=== L1 Overall NNUE Benchmark (vs High-Visit Zero-Noise KataGomo Oracle) ===")
     hdr = (
-        f"{'Weight':22s} | {'WDL_KL':>6s} {'WR_MSE':>6s} {'AUC':>6s} {'Val_r':>6s} {'Slope':>6s} | "
-        f"{'Pol_KL':>6s} {'Top1':>6s} {'Top3':>6s} {'Top5':>6s} | {'Only@1':>6s} {'Only@3':>6s} {'Only@5':>6s} | {'P1':>5s} {'Ent':>5s}"
+        f"{'Weight':22s} | {'WR_KL':>6s} {'WLD3KL':>6s} {'WR_MSE':>6s} {'AUC':>6s} {'Slope':>6s} {'D_MAE':>5s} | "
+        f"{'Pol_KL':>6s} {'Top1':>6s} {'Top3':>6s} {'Top5':>6s} | {'Only@1':>6s} {'Only@3':>6s} | {'P1':>5s} {'Ent':>5s}"
     )
     print(hdr)
     print("-" * len(hdr))
     for label, rep in all_reports.items():
         m = rep["overall"]
         print(
-            f"{label:22s} | {m['wdl_kl']:6.3f} {m['wr_mse']:6.4f} {m['val_auc']:6.4f} {m['val_r']:6.3f} {m['cal_slope']:6.1f} | "
+            f"{label:22s} | {m['wr_kl']:6.3f} {m['wld_kl_3class']:6.3f} {m['wr_mse']:6.4f} {m['val_auc']:6.4f} "
+            f"{m['cal_slope']:6.1f} {m['draw_mae']:5.3f} | "
             f"{m['pol_kl']:6.3f} {100*m['pol_top1']:5.1f}% {100*m['pol_top3']:5.1f}% {100*m['pol_top5']:5.1f}% | "
-            f"{100*m['only_r1']:5.1f}% {100*m['only_r3']:5.1f}% {100*m['only_r5']:5.1f}% | "
+            f"{100*m['only_r1']:5.1f}% {100*m['only_r3']:5.1f}% | "
             f"{m['pol_p1_sharp']:5.3f} {m['pol_entropy']:5.2f}"
         )
 
@@ -243,7 +273,8 @@ def main():
         for label, rep in all_reports.items():
             m = rep["buckets"][b]
             print(
-                f"  {label:20s} (n={m['n']:4d}) | WDL_KL={m['wdl_kl']:.3f} WR_MSE={m['wr_mse']:.4f} AUC={m['val_auc']:.4f} | "
+                f"  {label:20s} (n={m['n']:4d}) | WR_KL={m['wr_kl']:.3f} WLD3KL={m['wld_kl_3class']:.3f} "
+                f"WR_MSE={m['wr_mse']:.4f} AUC={m['val_auc']:.4f} | "
                 f"Pol_KL={m['pol_kl']:.3f} Top1={100*m['pol_top1']:5.1f}% Top3={100*m['pol_top3']:5.1f}% "
                 f"Only@3={100*m['only_r3']:5.1f}%"
             )

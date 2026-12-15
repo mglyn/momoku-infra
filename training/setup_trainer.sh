@@ -21,12 +21,16 @@ cd "$TRAINER_DIR"
 git fetch origin || true
 git checkout "$TRAINER_COMMIT"
 
-if git apply --ignore-whitespace --check "$REPO_ROOT/patches/trainer-vq-kmeans-schema.patch" 2>/dev/null; then
-  git apply --ignore-whitespace "$REPO_ROOT/patches/trainer-vq-kmeans-schema.patch"
-  echo "Applied patches/trainer-vq-kmeans-schema.patch"
-else
-  echo "Trainer VQ patch already applied or skipped."
-fi
+for patch_file in \
+  "$REPO_ROOT/patches/trainer-vq-kmeans-schema.patch" \
+  "$REPO_ROOT/patches/trainer-d4-hard-symmetry.patch"; do
+  if git apply --ignore-whitespace --check "$patch_file" 2>/dev/null; then
+    git apply --ignore-whitespace "$patch_file"
+    echo "Applied $(basename "$patch_file")"
+  else
+    echo "Patch $(basename "$patch_file") already applied or skipped."
+  fi
+done
 
 if [ ! -d ".venv" ]; then
   "$PYTHON_BIN" -m venv .venv

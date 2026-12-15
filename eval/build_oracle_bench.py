@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
 """Build a frozen, search-independent Freestyle 15x15 Oracle benchmark using KataGomo `analysis`.
 
-Takes a JSONL of positions (each `{"id": ..., "bucket": ..., "moves": ["7,7", "7,8", ...]}`),
-queries KataGomo `analysis` at high visit count with zero exploration noise and full symmetry
-averaging, and writes `oracle_bench.jsonl` containing exact Oracle WDL and Policy distributions.
-
-Note: KataGomo GTP coordinates use columns A-O (skipping I? Wait: KataGo/KataGomo skips 'I'
-in standard Go GTP A..H,J..P; row 1..15 from bottom). This script converts Momoku 0-indexed
-`x,y` coordinates cleanly to KataGomo GTP coordinates and back, and verifies board consistency.
+Hardened v8 checks:
+  - Rejects duplicate input position IDs (fails loudly instead of silently overwriting).
+  - Asserts `rootInfo.currentPlayer` matches move-count parity (`B` on even ply, `W` on odd ply).
+  - Explicitly distinguishes observed `rootInfo.drawrate`, `rootInfo.noResult`, and visit-weighted
+    `moveInfos[*].drawrate`, recording `drawrate_source`, `drawrate_missing_moves`, and `draw_clamped`
+    diagnostics rather than silently masquerading missing drawrates as 0.0.
 """
 
 import argparse
 import json
 import math
+import os
 import subprocess
 import sys
 import tempfile
-import os
 import time
 
 GTP_COLS = "ABCDEFGHJKLMNOP"  # 15 columns (skips 'I')
@@ -38,6 +37,139 @@ def gtp_to_xy(gtp: str, board_size: int = 15) -> str | None:
     if 0 <= col < board_size and 0 <= y < board_size:
         return f"{col},{y}"
     return None
+
+
+def load_unique_positions(path: str) -> tuple[list[dict], dict[str, dict]]:
+    """Load positions JSONL and reject duplicate IDs."""
+    positions = []
+    pos_by_id: dict[str, dict] = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for lineno, line in enumerate(f, start=1):
+            if not line.strip():
+                continue
+            p = json.loads(line)
+            pid = p.get("id")
+            if pid is None or pid == "":
+                raise ValueError(f"Missing position id at line {lineno} of {path}")
+            if pid in pos_by_id:
+                raise ValueError(f"Duplicate Oracle position id={pid!r} at line {lineno} of {path}")
+            positions.append(p)
+            pos_by_id[pid] = p
+    return positions, pos_by_id
+
+
+def parse_oracle_response(src: dict, resp: dict, top_k_policy: int = 24, default_visits: int = 1600) -> dict:
+    """Validate and parse a single KataGomo analysis response against its input position."""
+    if "error" in resp:
+        raise RuntimeError(f"KataGomo error on {resp.get('id')}: {resp['error']}")
+    pid = resp["id"]
+    if pid != src["id"]:
+        raise RuntimeError(f"Response id mismatch: expected {src['id']!r}, got {pid!r}")
+
+    ri = resp["rootInfo"]
+    expected_stm = "B" if (len(src["moves"]) % 2 == 0) else "W"
+    got_stm = ri.get("currentPlayer")
+    if got_stm is not None and got_stm != expected_stm:
+        raise RuntimeError(
+            f"Oracle STM mismatch on id={pid!r}: len(moves)={len(src['moves'])} expects {expected_stm}, got {got_stm}"
+        )
+    stm = expected_stm
+
+    if "winrate" not in ri:
+        raise ValueError(f"Oracle response id={pid!r} missing rootInfo.winrate")
+    stm_wr = float(ri["winrate"])
+    if not math.isfinite(stm_wr):
+        raise ValueError(f"Oracle response id={pid!r} has non-finite winrate={stm_wr}")
+    stm_wr = max(0.0, min(1.0, stm_wr))
+
+    move_infos = resp.get("moveInfos", [])
+    total_v = sum(int(m.get("visits", 0)) for m in move_infos)
+
+    missing_dr_moves = 0
+    if "drawrate" in ri:
+        raw_draw = float(ri["drawrate"])
+        draw_source = "root_drawrate"
+    elif "noResult" in ri:
+        raw_draw = float(ri["noResult"])
+        draw_source = "root_noResult"
+    elif total_v > 0:
+        acc_d = 0.0
+        v_with_dr = 0
+        for m in move_infos:
+            v = int(m.get("visits", 0))
+            if v <= 0:
+                continue
+            if "drawrate" in m:
+                acc_d += v * float(m["drawrate"])
+                v_with_dr += v
+            else:
+                missing_dr_moves += 1
+        if v_with_dr == 0:
+            raw_draw = 0.0
+            draw_source = "missing_all_move_drawrate"
+        elif missing_dr_moves > 0:
+            raw_draw = acc_d / float(v_with_dr)
+            draw_source = "moveInfos_partial_drawrate"
+        else:
+            raw_draw = acc_d / float(total_v)
+            draw_source = "moveInfos_weighted_drawrate"
+    else:
+        raw_draw = 0.0
+        draw_source = "missing_zero_visits"
+
+    if not math.isfinite(raw_draw):
+        raise ValueError(f"Oracle response id={pid!r} has non-finite drawrate={raw_draw}")
+
+    max_feasible_draw = 2.0 * min(stm_wr, 1.0 - stm_wr)
+    clamped_draw = max(0.0, min(max_feasible_draw, raw_draw))
+    draw_clamped = abs(clamped_draw - raw_draw) > 1e-7
+
+    stm_w = stm_wr - 0.5 * clamped_draw
+    stm_l = 1.0 - stm_wr - 0.5 * clamped_draw
+    stm_wdl = [stm_w, clamped_draw, stm_l]
+
+    pol_visits = []
+    if total_v > 0:
+        for m in move_infos:
+            v = int(m.get("visits", 0))
+            xy = gtp_to_xy(m["move"])
+            if xy is not None and v > 0:
+                pol_visits.append((xy, v / float(total_v)))
+        pol_visits.sort(key=lambda t: t[1], reverse=True)
+        pol_visits = pol_visits[:top_k_policy]
+
+    raw_pol = []
+    if "policy" in resp and len(resp["policy"]) >= 225:
+        arr = resp["policy"][:225]
+        pairs = []
+        for idx_cell, pr in enumerate(arr):
+            if pr > 0:
+                y_c, x_c = divmod(idx_cell, 15)
+                pairs.append((f"{x_c},{y_c}", float(pr)))
+        pairs.sort(key=lambda t: t[1], reverse=True)
+        raw_pol = pairs[:top_k_policy]
+
+    top1_p = pol_visits[0][1] if pol_visits else 0.0
+    top2_p = pol_visits[1][1] if len(pol_visits) > 1 else 0.0
+    is_only_move = bool(top1_p >= 0.70 and (top2_p <= 0.0 or top1_p / top2_p >= 4.0))
+
+    return {
+        "id": pid,
+        "bucket": src["bucket"],
+        "moves": src["moves"],
+        "stm": stm,
+        "oracle_visits": int(ri.get("visits", default_visits)),
+        "oracle_wdl_stm": [round(x, 6) for x in stm_wdl],
+        "oracle_mcts_policy": [[sq, round(pr, 6)] for sq, pr in pol_visits],
+        "oracle_raw_policy": [[sq, round(pr, 6)] for sq, pr in raw_pol],
+        "is_only_move": is_only_move,
+        "draw_diag": {
+            "source": draw_source,
+            "missing_moves": missing_dr_moves,
+            "clamped": draw_clamped,
+            "raw_draw": round(raw_draw, 6),
+        },
+    }
 
 
 ANALYSIS_CFG_TEMPLATE = """
@@ -79,9 +211,8 @@ def main():
     ap.add_argument("--top-k-policy", type=int, default=24, help="Keep top-K policy moves per position")
     args = ap.parse_args()
 
-    positions = [json.loads(line) for line in open(args.positions, encoding="utf-8") if line.strip()]
-    pos_by_id = {p["id"]: p for p in positions}
-    print(f"Loaded {len(positions)} positions from {args.positions}. Labeling @ {args.visits} visits...", flush=True)
+    positions, pos_by_id = load_unique_positions(args.positions)
+    print(f"Loaded {len(positions)} unique positions from {args.positions}. Labeling @ {args.visits} visits...", flush=True)
 
     cfg_text = ANALYSIS_CFG_TEMPLATE.format(
         batch_size=args.batch_size,
@@ -104,13 +235,11 @@ def main():
             bufsize=1,
         )
 
-        # Feed all queries up front in a background writer or sequentially?
-        # KataGomo analysis reads stdin asynchronously while processing in parallel;
-        # send in chunks of 256 to avoid pipe deadlock!
         results = {}
         chunk_size = 256
         for start in range(0, len(positions), chunk_size):
             chunk = positions[start : start + chunk_size]
+            chunk_ids = {p["id"] for p in chunk}
             for p in chunk:
                 gtp_moves = []
                 for idx, mv in enumerate(p["moves"]):
@@ -129,75 +258,21 @@ def main():
                 proc.stdin.write(json.dumps(req) + "\n")
             proc.stdin.flush()
 
-            for _ in range(len(chunk)):
+            got_ids = set()
+            while len(got_ids) < len(chunk):
                 line = proc.stdout.readline()
                 if not line:
                     raise RuntimeError("KataGomo analysis terminated unexpectedly")
                 resp = json.loads(line)
-                if "error" in resp:
-                    raise RuntimeError(f"KataGomo error on {resp.get('id')}: {resp['error']}")
-                pid = resp["id"]
-                src = pos_by_id[pid]
-                ri = resp["rootInfo"]
-                # KataGo analysis reports rootInfo from `currentPlayer` perspective by default?
-                # Wait: rootInfo.winrate is from currentPlayer if reportAnalysisWinratesAs=SIDETOMOVE (default is BLACK!).
-                # Let's check currentPlayer explicitly: default KataGo reportAnalysisWinratesAs=BLACK!
-                # Wait: check `rootInfo.currentPlayer` and convert cleanly to side-to-move (STM) perspective!
-                stm = ri.get("currentPlayer", "B" if len(src["moves"]) % 2 == 0 else "W")
-                # With reportAnalysisWinratesAs = SIDETOMOVE, rootInfo["winrate"] is exact STM W + 0.5*D.
-                stm_wr = max(0.0, min(1.0, float(ri.get("winrate", 0.5))))
-                # Build visit-count MCTS policy from `moveInfos` (and derive visit-weighted drawrate,
-                # since KataGomo `rootInfo` omits `drawrate` — see docs/PITFALLS.md §3.7).
-                move_infos = resp.get("moveInfos", [])
-                total_v = sum(m.get("visits", 0) for m in move_infos)
-                if "drawrate" in ri or "noResult" in ri:
-                    raw_draw = float(ri.get("drawrate", ri.get("noResult", 0.0)))
-                elif total_v > 0:
-                    raw_draw = sum(m.get("visits", 0) * float(m.get("drawrate", 0.0)) for m in move_infos) / float(total_v)
-                else:
-                    raw_draw = 0.0
-                # Clamp draw to [0, 2 * min(WR, 1 - WR)] so W + 0.5*D == stm_wr holds identically.
-                raw_draw = max(0.0, min(2.0 * min(stm_wr, 1.0 - stm_wr), raw_draw))
-                stm_w = stm_wr - 0.5 * raw_draw
-                stm_l = 1.0 - stm_wr - 0.5 * raw_draw
-                stm_wdl = [stm_w, raw_draw, stm_l]
-                pol_visits = []
-                for m in move_infos:
-                    v = m.get("visits", 0)
-                    xy = gtp_to_xy(m["move"])
-                    if xy is not None and v > 0:
-                        pol_visits.append((xy, v / float(total_v)))
-                pol_visits.sort(key=lambda t: t[1], reverse=True)
-                pol_visits = pol_visits[: args.top_k_policy]
-
-                # Also capture raw NN policy top-K (from `policy` 226-float array if present)
-                raw_pol = []
-                if "policy" in resp and len(resp["policy"]) >= 225:
-                    arr = resp["policy"][:225]
-                    pairs = []
-                    for idx_cell, pr in enumerate(arr):
-                        if pr > 0:
-                            y_c, x_c = divmod(idx_cell, 15)
-                            pairs.append((f"{x_c},{y_c}", float(pr)))
-                    pairs.sort(key=lambda t: t[1], reverse=True)
-                    raw_pol = pairs[: args.top_k_policy]
-
-                top1_p = pol_visits[0][1] if pol_visits else 0.0
-                top2_p = pol_visits[1][1] if len(pol_visits) > 1 else 0.0
-                # Tag tactical only-move if MCTS concentrates >= 0.70 on single move (and >= 4x runner-up)
-                is_only_move = bool(top1_p >= 0.70 and (top2_p <= 0.0 or top1_p / top2_p >= 4.0))
-
-                results[pid] = {
-                    "id": pid,
-                    "bucket": src["bucket"],
-                    "moves": src["moves"],
-                    "stm": stm,
-                    "oracle_visits": int(ri.get("visits", args.visits)),
-                    "oracle_wdl_stm": [round(x, 6) for x in stm_wdl],
-                    "oracle_mcts_policy": [[sq, round(pr, 6)] for sq, pr in pol_visits],
-                    "oracle_raw_policy": [[sq, round(pr, 6)] for sq, pr in raw_pol],
-                    "is_only_move": is_only_move,
-                }
+                pid = resp.get("id")
+                if pid not in chunk_ids:
+                    raise RuntimeError(f"Unexpected response id={pid!r} not in current chunk")
+                if pid in got_ids:
+                    raise RuntimeError(f"Duplicate response id={pid!r}")
+                got_ids.add(pid)
+                results[pid] = parse_oracle_response(
+                    pos_by_id[pid], resp, top_k_policy=args.top_k_policy, default_visits=args.visits
+                )
 
             done = len(results)
             elapsed = time.time() - t0
@@ -215,7 +290,16 @@ def main():
             f.write(json.dumps(results[p["id"]]) + "\n")
 
     n_only = sum(1 for r in results.values() if r["is_only_move"])
-    print(f"Saved {len(results)} Oracle-labeled positions ({n_only} only-move) to {args.output} in {time.time()-t0:.1f}s.")
+    src_counts: dict[str, int] = {}
+    n_clamped = 0
+    for r in results.values():
+        d = r["draw_diag"]
+        src_counts[d["source"]] = src_counts.get(d["source"], 0) + 1
+        n_clamped += int(d["clamped"])
+    print(
+        f"Saved {len(results)} Oracle-labeled positions ({n_only} only-move, draw_clamped={n_clamped}, "
+        f"draw_sources={src_counts}) to {args.output} in {time.time()-t0:.1f}s."
+    )
 
 
 if __name__ == "__main__":
