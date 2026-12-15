@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 """Multi-GPU KataGomo relabeler for Momoku Alpha-Beta selfplay (.jsonl.gz -> .npz).
 
-Hardened v8 recipe:
+Hardened v8 guarantees:
   - Whitelist exact AB score fusion: ONLY `record_version >= 2`, `bound == ""`,
-    `depth > 0`, and `perturbed == 0` may blend AB cp into value targets. Legacy
-    shards lacking `bd` are tagged `"?"` (`UNKNOWN` / `legacy_unverified`) and
-    use MCTS + outcome only; malformed `len(bd) != len(sc)` records are rejected.
-  - Correct STM sign in `globalInputNC[:, 5]`: Black = -1.0, White = +1.0
-    (matching `pytorch-nnue-trainer` `dataset/katago.py` and `dataset/raw_npz.py`).
-  - Global unique request IDs (`g{gpu}_s{shard}_{loc}`), duplicate/unknown ID
-    rejection, `currentPlayer` parity assertion, finite-value checks, and
-    non-blocking worker failure detection.
-  - Strict occupied-cell policy masking + exact largest-remainder quantization
-    to `--policy-sum` (default 30000).
-  - Strict held-out exclusion (`--exclude-json` fails loudly on missing files).
+    `depth > 0`, and `perturbed == 0` may blend AB cp into value targets.
+  - Strict v2 schema enforcement: v2 records MUST supply `pt` (`{0,1}`), `bd`, `dp`, `sc`
+    of equal length and `len(mv) == op + len(sc)` with valid non-overlapping coordinates.
+  - Legacy v1 records lacking `bd` are tagged `"?"` (`legacy_unverified`) and skip AB cp fusion.
+  - Correct STM sign in `globalInputNC[:, 5]`: Black = -1.0, White = +1.0.
+  - Zero silent failure: raises immediately on KataGomo `error` responses, missing mandatory
+    `rootInfo.winrate` / `rootInfo.currentPlayer`, non-zero KataGomo exit code, writer thread
+    failure, read progress timeout, duplicate GPU IDs, or empty (0-row) output shards.
+  - Unified drawrate calculation (matching `build_oracle_bench.py`) using visit-weighted
+    average over moves that report `drawrate` + explicit missing/clamped diagnostics.
 """
 
 import argparse
@@ -163,19 +162,56 @@ def is_trusted_exact_ab(
 def extract_game_bound_array(g: dict) -> tuple[int, list[str], list[int]]:
     """Validate and extract (record_version, bounds, perturbed) from one AB game JSON.
 
-    - Legacy records lacking `bd` return `record_version=1` and `bd=["?"] * len(sc)`
-      (UNKNOWN / legacy_unverified, NEVER treated as exact).
-    - Records with `bd` present whose length != `len(sc)` raise ValueError (rejected).
+    - Legacy v1 records lacking `bd` return `record_version=1`, `bd=["?"] * len(sc)`.
+    - v2+ records MUST supply `bd`, `pt`, `dp` with exact length == `len(sc)` and `pt` in `{0, 1}`.
+    - If `mv` and `op` are present, enforces `len(mv) == op + len(sc)`, valid non-overlapping
+      coordinates in [0, 14], and `w` in `{"B", "W", "D"}`.
     """
+    if "sc" not in g or "dp" not in g:
+        raise ValueError("Malformed AB record: missing 'sc' or 'dp'")
     scs = g["sc"]
+    dps = g["dp"]
     n = len(scs)
+    if len(dps) != n:
+        raise ValueError(f"Malformed AB record: len(dp)={len(dps)} != len(sc)={n}")
+
+    if "w" in g and g["w"] not in ("B", "W", "D"):
+        raise ValueError(f"Malformed AB record: invalid winner {g['w']!r}")
+
+    if "mv" in g and "op" in g:
+        mvs = g["mv"]
+        op = int(g["op"])
+        if op < 0 or len(mvs) != op + n:
+            raise ValueError(f"Malformed AB record: len(mv)={len(mvs)} != op({op}) + len(sc)({n})")
+        seen_cells = set()
+        for sq in mvs:
+            parts = str(sq).split(",")
+            if len(parts) != 2:
+                raise ValueError(f"Malformed AB coordinate: {sq!r}")
+            x, y = int(parts[0]), int(parts[1])
+            if not (0 <= x < BOARD_SIZE and 0 <= y < BOARD_SIZE):
+                raise ValueError(f"Out-of-bounds AB coordinate: {(x, y)}")
+            cell = y * BOARD_SIZE + x
+            if cell in seen_cells:
+                raise ValueError(f"Duplicate AB move at cell {cell}")
+            seen_cells.add(cell)
+
+    rec_ver = int(g.get("v", 1))
     pts = g.get("pt")
+    if rec_ver >= 2:
+        if pts is None:
+            raise ValueError("Malformed v2 AB record: missing required 'pt' perturbation array")
+        if "bd" not in g or g["bd"] is None:
+            raise ValueError("Malformed v2 AB record: missing required 'bd' bound array")
+
     if pts is None:
         pts_list = [0] * n
     else:
         if len(pts) != n:
             raise ValueError(f"Malformed AB record: len(pt)={len(pts)} != len(sc)={n}")
         pts_list = [int(x) for x in pts]
+        if any(v not in (0, 1) for v in pts_list):
+            raise ValueError("Malformed AB record: 'pt' values must be in {0, 1}")
 
     if "bd" not in g or g["bd"] is None:
         return 1, ["?"] * n, pts_list
@@ -184,8 +220,74 @@ def extract_game_bound_array(g: dict) -> tuple[int, list[str], list[int]]:
     if len(bds) != n:
         raise ValueError(f"Malformed AB record: len(bd)={len(bds)} != len(sc)={n}")
 
-    rec_ver = int(g.get("v", 1))
     return rec_ver, [str(x) for x in bds], pts_list
+
+
+def parse_katagomo_wdl(ri: dict, move_infos: list[dict], expected_stm: str) -> tuple[float, float, float, dict]:
+    """Unified strict KataGomo WDL parser shared between relabel and oracle pipelines.
+
+    Requires `rootInfo.currentPlayer == expected_stm` and finite `rootInfo.winrate`.
+    Computes visit-weighted drawrate strictly over moves that report `drawrate` (so missing
+    drawrate on some moves does not get diluted as 0.0).
+    """
+    got_player = ri.get("currentPlayer")
+    if got_player is None:
+        raise ValueError("KataGomo response missing mandatory rootInfo.currentPlayer")
+    if got_player != expected_stm:
+        raise ValueError(f"KataGomo STM mismatch: expected {expected_stm}, got {got_player}")
+
+    if "winrate" not in ri:
+        raise ValueError("KataGomo response missing mandatory rootInfo.winrate")
+    wr = float(ri["winrate"])
+    if not math.isfinite(wr) or wr < -1e-4 or wr > 1.0 + 1e-4:
+        raise ValueError(f"Invalid KataGomo winrate: {wr}")
+    wr = max(0.0, min(1.0, wr))
+
+    total_v = sum(int(m.get("visits", 0)) for m in move_infos)
+    missing_moves = 0
+    if "drawrate" in ri:
+        raw_d = float(ri["drawrate"])
+        source = "root_drawrate"
+    elif total_v > 0:
+        acc_d = 0.0
+        v_with_dr = 0
+        for m in move_infos:
+            v = int(m.get("visits", 0))
+            if v <= 0:
+                continue
+            if "drawrate" in m:
+                acc_d += v * float(m["drawrate"])
+                v_with_dr += v
+            else:
+                missing_moves += 1
+        if v_with_dr == 0:
+            raw_d = 0.0
+            source = "missing_all_move_drawrate"
+        elif missing_moves > 0:
+            raw_d = acc_d / float(v_with_dr)
+            source = "moveInfos_partial_drawrate"
+        else:
+            raw_d = acc_d / float(total_v)
+            source = "moveInfos_weighted_drawrate"
+    else:
+        raw_d = 0.0
+        source = "missing_zero_visits"
+
+    if not math.isfinite(raw_d):
+        raise ValueError(f"Non-finite KataGomo drawrate: {raw_d}")
+    max_d = 2.0 * min(wr, 1.0 - wr)
+    clamped_d = max(0.0, min(max_d, raw_d))
+    clamped = abs(clamped_d - raw_d) > 1e-7
+    w = wr - 0.5 * clamped_d
+    l = 1.0 - wr - 0.5 * clamped_d
+    diag = {
+        "source": source,
+        "missing_moves": missing_moves,
+        "clamped": clamped,
+        "raw_draw": raw_d,
+        "abs_draw_corr": abs(clamped_d - raw_d),
+    }
+    return w, l, clamped_d, diag
 
 
 def fuse_ab_mcts_value(
@@ -254,13 +356,14 @@ def clean_policy_arr(
     if not math.isfinite(s) or s <= 0.0:
         return np.zeros(225, dtype=np.int16)
     p /= s
-    top1 = int(np.argmax(np.where(occ_mask, -1.0, p)))
     if min_prob > 0.0:
-        p[p < min_prob] = 0.0
-        if p[top1] <= 0.0:
-            p[top1] = 1.0
-        p[occ_mask] = 0.0
-        p /= float(p.sum())
+        max_p = float(np.where(occ_mask, -1.0, p).max())
+        keep = (~occ_mask) & ((p >= min_prob) | ((max_p > 0.0) & (p >= max_p - 1e-12)))
+        p = np.where(keep, p, 0.0)
+        ps = float(p.sum())
+        if ps <= 0.0:
+            return np.zeros(225, dtype=np.int16)
+        p /= ps
     if abs(temp - 1.0) > 1e-4:
         inv_t = 1.0 / temp
         pos = (~occ_mask) & (p > 0.0)
@@ -319,18 +422,22 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
     raw_pol_w = float(args_dict["raw_policy_weight"])
     raw_pol_max_top1 = float(args_dict["raw_policy_max_top1"])
     policy_sum = int(args_dict["policy_sum"])
+    resp_timeout = float(args_dict.get("response_timeout", 120.0))
     prefix = args_dict["shard_prefix"]
 
     diag = {
+        "requested_rows": n_total,
+        "responded_rows": 0,
+        "written_rows": 0,
+        "rejected_rows": 0,
         "drawrate_missing_rows": 0,
         "draw_clamped_rows": 0,
         "abs_draw_corr_sum": 0.0,
-        "root_wr_missing_rows": 0,
-        "stm_mismatch_count": 0,
         "exact_ab_fused_rows": 0,
         "legacy_or_bound_ab_rows": 0,
     }
 
+    proc = None
     try:
         proc = subprocess.Popen(
             [args_dict["katago"], "analysis", "-model", args_dict["model"], "-config", cfg_path],
@@ -341,6 +448,18 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
             bufsize=1,
             env=env,
         )
+
+        resp_q: queue.Queue[str | None] = queue.Queue(maxsize=4096)
+
+        def _reader(stream, q_out):
+            try:
+                for ln in stream:
+                    q_out.put(ln)
+            finally:
+                q_out.put(None)
+
+        rt = threading.Thread(target=_reader, args=(proc.stdout, resp_q), daemon=True)
+        rt.start()
 
         for shard_idx in range(n_shards):
             s = shard_idx * shard_size
@@ -356,41 +475,56 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
             req_prefix = f"g{gpu_id}_s{shard_idx}_"
             expected_ids = {f"{req_prefix}{loc_i}": loc_i for loc_i in range(m)}
             seen_ids: set[str] = set()
+            writer_err: list[BaseException] = []
 
             def writer(batch):
-                buf = []
-                for loc_i, item in enumerate(batch):
-                    mv_bytes = item[0]
-                    gtp_mvs = []
-                    for k, cell in enumerate(mv_bytes):
-                        y, x = divmod(cell, 15)
-                        gtp_mvs.append(["B" if (k % 2 == 0) else "W", xy_to_gtp(x, y)])
-                    req = {
-                        "id": f"{req_prefix}{loc_i}",
-                        "rules": {"basicRule": "FREESTYLE"},
-                        "boardXSize": 15,
-                        "boardYSize": 15,
-                        "moves": gtp_mvs,
-                        "maxVisits": args_dict["visits"],
-                        "includePolicy": True,
-                    }
-                    buf.append(json.dumps(req))
-                    if len(buf) >= 1024:
+                try:
+                    buf = []
+                    for loc_i, item in enumerate(batch):
+                        mv_bytes = item[0]
+                        gtp_mvs = []
+                        for k, cell in enumerate(mv_bytes):
+                            y, x = divmod(cell, 15)
+                            gtp_mvs.append(["B" if (k % 2 == 0) else "W", xy_to_gtp(x, y)])
+                        req = {
+                            "id": f"{req_prefix}{loc_i}",
+                            "rules": {"basicRule": "FREESTYLE"},
+                            "boardXSize": 15,
+                            "boardYSize": 15,
+                            "moves": gtp_mvs,
+                            "maxVisits": args_dict["visits"],
+                            "includePolicy": True,
+                        }
+                        buf.append(json.dumps(req))
+                        if len(buf) >= 1024:
+                            proc.stdin.write("\n".join(buf) + "\n")
+                            proc.stdin.flush()
+                            buf.clear()
+                    if buf:
                         proc.stdin.write("\n".join(buf) + "\n")
                         proc.stdin.flush()
-                        buf.clear()
-                if buf:
-                    proc.stdin.write("\n".join(buf) + "\n")
-                    proc.stdin.flush()
+                except BaseException as exc:
+                    writer_err.append(exc)
 
             wt = threading.Thread(target=writer, args=(chunk,), daemon=True)
             wt.start()
 
             valid_mask = np.zeros(m, dtype=bool)
             while len(seen_ids) < m:
-                line = proc.stdout.readline()
-                if not line:
-                    raise RuntimeError(f"GPU {gpu_id} KataGomo analysis exited unexpectedly")
+                if writer_err:
+                    raise RuntimeError(f"GPU {gpu_id} writer thread failed: {writer_err[0]}") from writer_err[0]
+                try:
+                    line = resp_q.get(timeout=resp_timeout)
+                except queue.Empty as exc:
+                    raise TimeoutError(
+                        f"GPU {gpu_id} shard {shard_idx} timed out after {resp_timeout:.1f}s "
+                        f"({len(seen_ids)}/{m} responses received)"
+                    ) from exc
+                if line is None:
+                    raise RuntimeError(
+                        f"GPU {gpu_id} KataGomo analysis exited unexpectedly "
+                        f"({len(seen_ids)}/{m} responses received)"
+                    )
                 if not line.strip():
                     continue
                 r = json.loads(line)
@@ -400,20 +534,25 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
                 if rid in seen_ids:
                     raise RuntimeError(f"GPU {gpu_id} received duplicate response id={rid!r}")
                 seen_ids.add(rid)
+                diag["responded_rows"] += 1
 
                 if "error" in r:
-                    continue
+                    raise RuntimeError(f"GPU {gpu_id} KataGomo error on {rid}: {r['error']}")
+
                 loc_i = expected_ids[rid]
                 mv_bytes, stm_is_b, sc, dp, sc_bound, rec_ver, pt_flag, out_wld, _pri = chunk[loc_i]
 
-                ri = r["rootInfo"]
+                ri = r.get("rootInfo")
+                if not isinstance(ri, dict):
+                    raise ValueError(f"GPU {gpu_id} response {rid} missing rootInfo")
                 exp_player = "B" if stm_is_b else "W"
-                got_player = ri.get("currentPlayer")
-                if got_player is not None and got_player != exp_player:
-                    diag["stm_mismatch_count"] += 1
-                    raise RuntimeError(
-                        f"GPU {gpu_id} STM mismatch on {rid}: expected {exp_player}, got {got_player}"
-                    )
+                move_infos = r.get("moveInfos", [])
+                mcts_w, mcts_l, mcts_d, wdl_diag = parse_katagomo_wdl(ri, move_infos, exp_player)
+                if wdl_diag["missing_moves"] > 0 or wdl_diag["source"].startswith("missing_"):
+                    diag["drawrate_missing_rows"] += 1
+                if wdl_diag["clamped"]:
+                    diag["draw_clamped_rows"] += 1
+                    diag["abs_draw_corr_sum"] += wdl_diag["abs_draw_corr"]
 
                 b_pts = list(mv_bytes[0::2])
                 w_pts = list(mv_bytes[1::2])
@@ -427,34 +566,6 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
 
                 bin_arr[loc_i] = pack_board_row(own, opp)
                 gi_arr[loc_i, 5] = stm_global_input_value(stm_is_b)
-
-                if "winrate" not in ri:
-                    diag["root_wr_missing_rows"] += 1
-                mcts_wr = float(ri.get("winrate", 0.5))
-                if not math.isfinite(mcts_wr):
-                    continue
-                mcts_wr = max(0.0, min(1.0, mcts_wr))
-
-                move_infos = r.get("moveInfos", [])
-                tot_v = sum(mi.get("visits", 0) for mi in move_infos)
-                if tot_v > 0:
-                    has_dr = any("drawrate" in mi for mi in move_infos)
-                    if not has_dr:
-                        diag["drawrate_missing_rows"] += 1
-                    raw_d = sum(mi.get("visits", 0) * float(mi.get("drawrate", 0.0)) for mi in move_infos) / float(tot_v)
-                else:
-                    diag["drawrate_missing_rows"] += 1
-                    raw_d = 0.0
-
-                if not math.isfinite(raw_d):
-                    continue
-                clamped_d = max(0.0, min(2.0 * min(mcts_wr, 1.0 - mcts_wr), raw_d))
-                if abs(clamped_d - raw_d) > 1e-7:
-                    diag["draw_clamped_rows"] += 1
-                    diag["abs_draw_corr_sum"] += abs(clamped_d - raw_d)
-                mcts_d = clamped_d
-                mcts_w = mcts_wr - 0.5 * mcts_d
-                mcts_l = 1.0 - mcts_wr - 0.5 * mcts_d
 
                 if is_trusted_exact_ab(rec_ver, sc_bound, dp, pt_flag):
                     diag["exact_ab_fused_rows"] += 1
@@ -471,10 +582,11 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
                 gt_arr[loc_i, 25] = 1.0
                 gt_arr[loc_i, 26] = 1.0
 
+                tot_v = sum(int(mi.get("visits", 0)) for mi in move_infos)
                 mcts_pol = np.zeros(225, dtype=np.float32)
                 if tot_v > 0:
                     for mi in move_infos:
-                        v = mi.get("visits", 0)
+                        v = int(mi.get("visits", 0))
                         if v > 0:
                             cidx = gtp_to_xy_idx(mi["move"])
                             if cidx >= 0 and not occ_mask[cidx]:
@@ -507,8 +619,12 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
                 if int(qpol.sum()) == policy_sum:
                     pt_arr[loc_i, 0, :225] = qpol
                     valid_mask[loc_i] = True
+                else:
+                    diag["rejected_rows"] += 1
 
             wt.join(timeout=60)
+            if writer_err:
+                raise RuntimeError(f"GPU {gpu_id} writer thread failed: {writer_err[0]}") from writer_err[0]
             if len(seen_ids) != m:
                 raise RuntimeError(f"GPU {gpu_id} shard {shard_idx}: expected {m} responses, got {len(seen_ids)}")
 
@@ -518,15 +634,23 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
                 gt_arr = gt_arr[valid_mask]
                 pt_arr = pt_arr[valid_mask]
 
+            if len(gt_arr) == 0:
+                raise RuntimeError(
+                    f"GPU {gpu_id} shard {shard_idx} produced 0 valid rows out of {m} requested; refusing to write empty NPZ."
+                )
+
+            tmp_path = os.path.join(args_dict["output_dir"], f"{prefix}_g{gpu_id}_{shard_idx:04d}.tmp.npz")
             out_path = os.path.join(args_dict["output_dir"], f"{prefix}_g{gpu_id}_{shard_idx:04d}.npz")
             np.savez_compressed(
-                out_path,
+                tmp_path,
                 binaryInputNCHWPacked=bin_arr,
                 globalInputNC=gi_arr,
                 globalTargetsNC=gt_arr,
                 policyTargetsNCMove=pt_arr,
             )
+            os.replace(tmp_path, out_path)
             written_rows += len(gt_arr)
+            diag["written_rows"] = written_rows
             el = time.time() - t_gpu
             rate = written_rows / max(1e-6, el)
             eta_m = (n_total - written_rows) / max(1.0, rate) / 60.0
@@ -538,8 +662,20 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
             )
 
         proc.stdin.close()
-        proc.wait(timeout=60)
+        rc = proc.wait(timeout=60)
+        if rc != 0:
+            raise RuntimeError(f"GPU {gpu_id} KataGomo analysis exited with non-zero code {rc}")
     finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
         try:
             os.remove(cfg_path)
         except OSError:
@@ -554,7 +690,7 @@ def main():
     ap.add_argument("--output-dir", required=True)
     ap.add_argument("--katago", required=True)
     ap.add_argument("--model", required=True)
-    ap.add_argument("--gpu-ids", default="0", help="Comma-separated GPU IDs (e.g. 0,1,2,3)")
+    ap.add_argument("--gpu-ids", default="0", help="Comma-separated unique GPU IDs (e.g. 0,1,2,3)")
     ap.add_argument("--shard-prefix", default="ab_relabel")
     ap.add_argument("--visits", type=int, default=128, help="KataGomo MCTS visits per position (default 128)")
     ap.add_argument("--max-positions", type=int, default=0, help="Max unique positions to relabel (0=all)")
@@ -568,6 +704,7 @@ def main():
     ap.add_argument("--policy-min-prob", type=float, default=0.0)
     ap.add_argument("--policy-temp", type=float, default=1.0)
     ap.add_argument("--policy-sum", type=int, default=30000)
+    ap.add_argument("--response-timeout", type=float, default=120.0)
     ap.add_argument("--shard-size", type=int, default=50000)
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--analysis-threads", type=int, default=128)
@@ -575,6 +712,10 @@ def main():
     ap.add_argument("--exclude-json", nargs="*", default=[])
     ap.add_argument("--seed", type=int, default=20261215)
     args = ap.parse_args()
+
+    gpu_ids = [int(x.strip()) for x in args.gpu_ids.split(",") if x.strip() != ""]
+    if not gpu_ids or len(set(gpu_ids)) != len(gpu_ids):
+        raise ValueError(f"--gpu-ids must be a non-empty list of unique GPU IDs, got {args.gpu_ids!r}")
 
     t0 = time.time()
     rng = random.Random(args.seed)
@@ -602,11 +743,11 @@ def main():
                 for line in gz:
                     if not line.strip():
                         continue
-                    g = json.loads(line)
-                    total_games += 1
                     try:
+                        g = json.loads(line)
+                        total_games += 1
                         rec_ver, bds, pts_arr = extract_game_bound_array(g)
-                    except ValueError as ve:
+                    except (ValueError, KeyError, json.JSONDecodeError):
                         rejected_games += 1
                         continue
                     if rec_ver < 2:
@@ -694,7 +835,6 @@ def main():
 
     del seen
 
-    gpu_ids = [int(x.strip()) for x in args.gpu_ids.split(",") if x.strip() != ""]
     n_gpus = len(gpu_ids)
     args_dict = vars(args)
     print(

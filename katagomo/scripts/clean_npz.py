@@ -5,26 +5,26 @@ Outputs standard KataGomo-schema .npz shards directly consumable by
 `pytorch-nnue-trainer` (`dataset_type: batched_katago_numpy`).
 
 Hardened v8 cleaning stages:
-  1. Valid-row filter: targetWeight > 0, hasPolicyTarget0 > 0, finite non-negative
-     targets, no stone overlap (`own & opp == 0`), positive legal policy mass.
+  1. Strict valid-row filter: targetWeight > 0, hasPolicyTarget0 > 0, finite valid WLD
+     probabilities in [0, 1] with sum ~ 1.0 for BOTH TD0 (`0:3`) and TD4 (`16:19`),
+     non-negative finite policy, no stone overlap (`own & opp == 0`), positive legal mass.
   2. Unified occupied-cell masking & zero-mass rejection on EVERY row (both
      singletons and duplicate groups — never backfills argmax onto index 0).
   3. D4 canonical board deduplication with exact canonical-board byte check
      (protects against uint64 hash collisions) and correct `inv_perms[s]` ->
      `perms[rep_sym]` policy frame alignment.
-  4. Stabilizer orbit averaging for symmetric boards (`|H_x| > 1`) so hard-D4
-     networks receive symmetry-consistent policy targets.
-  5. Excess-draw rebalancing and optional dead late-game subsampling.
-  6. Policy tail pruning, temperature scaling, and exact largest-remainder
-     integer quantization to `--policy-sum` (default 30000) with strict post-
-     quantization invariants (`q.sum() == policy_sum`, `q[occ].sum() == 0`,
+  4. Stabilizer orbit averaging for symmetric boards (`|H_x| > 1`).
+  5. Exact largest-remainder integer quantization to `--policy-sum` (default 30000)
+     with strict post-quantization invariants (`q.sum() == policy_sum`, `q[occ].sum() == 0`,
      `q.min() >= 0`).
-  7. Value target blending guarded by `--source-stage` to prevent accidental
-     double-blending of already-fused AB or KD shards.
+  6. Mandatory `--source-stage` guard preventing accidental double-blending of already-fused
+     AB or KD shards, input/output directory overlap rejection, and atomic shard emission.
 """
 
 import argparse
 import glob
+import json
+import math
 import os
 import time
 import numpy as np
@@ -44,6 +44,26 @@ def _build_d4_tables():
             inv[p] = np.arange(225, dtype=np.int32)
             inv_perms.append(inv)
     return perms, inv_perms
+
+
+def valid_wld_mask(x: np.ndarray, tol: float = 1e-5, sum_tol: float = 1e-3) -> np.ndarray:
+    """Return boolean mask for valid (N, 3) probability simplex WLD rows."""
+    if x.ndim != 2 or x.shape[1] != 3:
+        raise ValueError(f"Expected (N, 3) WLD array, got shape {x.shape}")
+    return (
+        np.isfinite(x).all(axis=1)
+        & (x >= -tol).all(axis=1)
+        & (x <= 1.0 + tol).all(axis=1)
+        & (np.abs(x.sum(axis=1) - 1.0) <= sum_tol)
+    )
+
+
+def clip_and_renorm_wld(x: np.ndarray) -> np.ndarray:
+    """Clip tiny floating-point tolerance overshoot on validated WLD rows and renormalize."""
+    out = np.clip(x.astype(np.float64, copy=True), 0.0, 1.0)
+    s = out.sum(axis=1, keepdims=True)
+    np.divide(out, s, out=out, where=s > 0.0)
+    return out.astype(np.float32)
 
 
 def unpack_own_opp(bin_row: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -127,19 +147,15 @@ def quantize_policy_largest_remainder(
     floored[occ] = 0
     rem = int(target_sum - int(floored.sum()))
     if rem > 0:
-        frac = scaled - floored
-        # Only distribute remainders onto legal cells (preferring positive-prob cells).
-        frac = np.where(legal_pos, frac, -1.0)
+        frac = np.where(legal_pos, scaled - floored, -1.0)
         order = np.argsort(-frac, kind="mergesort")
         for idx in order[:rem]:
             if not legal_pos[idx]:
                 break
             floored[idx] += 1
     elif rem < 0:
-        # Defensive clamp in case of floating-point overshoot.
-        frac = scaled - floored
-        pos_cells = np.where((~occ) & (floored > 0), frac, 2.0)
-        order = np.argsort(pos_cells, kind="mergesort")
+        frac = np.where((~occ) & (floored > 0), scaled - floored, 2.0)
+        order = np.argsort(frac, kind="mergesort")
         for idx in order[:-rem]:
             if floored[idx] > 0:
                 floored[idx] -= 1
@@ -151,10 +167,7 @@ def quantize_policy_largest_remainder(
 
 
 def d4_canonical_key_and_sym_from_packed(bin_arr: np.ndarray, chunk_size: int = 200000):
-    """Return (stones_u16, canonical_u64_hash, winning_sym_idx) from packed (N, 3, 29) uint8.
-
-    Processed in chunks so peak RAM stays <1 GB even on 10M-30M rows.
-    """
+    """Return (stones_u16, canonical_u64_hash, winning_sym_idx) from packed (N, 3, 29) uint8."""
     n = bin_arr.shape[0]
     rng = np.random.default_rng(0x5EED123456789ABC)
     w_own = rng.integers(1, (1 << 63) - 1, size=(15, 15), dtype=np.uint64)
@@ -209,8 +222,7 @@ def merge_d4_duplicate_groups(
     representative frame and averaging both soft values and policies.
 
     Hardened invariants:
-      - Verifies exact canonical board bytes inside every multi-member hash bucket so a uint64
-        hash collision never merges distinct boards.
+      - Verifies exact canonical board bytes inside every multi-member hash bucket.
       - Masks occupied squares and rejects all-zero/invalid policies on BOTH singletons and
         merged groups (never silently passes illegal policy mass through).
       - Applies stabilizer orbit averaging (`H_x`) on symmetric boards when `stabilizer_avg=True`.
@@ -234,28 +246,68 @@ def merge_d4_duplicate_groups(
     def _finalize_rep(rep: int, pol: np.ndarray):
         own_r, opp_r = unpack_own_opp(bin_arr[rep])
         occ_r = (own_r | opp_r).astype(bool)
-        if stabilizer_avg:
-            pol = stabilizer_average_policy(own_r, opp_r, pol, perms)
         clean_pol, ok = sanitize_policy_row(pol, occ_r)
         if not ok:
             pt_f[rep] = 0.0
             keep_mask[rep] = False
             return False
+        if stabilizer_avg:
+            clean_pol = stabilizer_average_policy(own_r, opp_r, clean_pol, perms)
+            clean_pol, ok = sanitize_policy_row(clean_pol, occ_r)
+            if not ok:
+                pt_f[rep] = 0.0
+                keep_mask[rep] = False
+                return False
         pt_f[rep] = clean_pol
         keep_mask[rep] = True
         return True
 
-    for g in range(len(group_starts)):
+    # Vectorized fast path for singleton groups: batch-check occupied masking & non-trivial stabilizer
+    single_groups = np.flatnonzero(group_counts == 1)
+    if len(single_groups) > 0:
+        single_reps = order[group_starts[single_groups]]
+        chunk = 100000
+        for cs in range(0, len(single_reps), chunk):
+            ce = min(len(single_reps), cs + chunk)
+            idxs = single_reps[cs:ce]
+            unp = np.unpackbits(bin_arr[idxs, 1:3, :], axis=2, count=225, bitorder="big")
+            own_b = unp[:, 0, :]
+            opp_b = unp[:, 1, :]
+            occ_b = (own_b | opp_b).astype(bool)
+
+            pol_b = pt_f[idxs].astype(np.float64, copy=True)
+            row_ok = np.isfinite(pol_b).all(axis=1) & (pol_b.min(axis=1) >= 0.0)
+            pol_b[occ_b] = 0.0
+            ms = pol_b.sum(axis=1)
+            row_ok &= np.isfinite(ms) & (ms > 0.0)
+            pol_b = np.divide(pol_b, ms[:, None], out=np.zeros_like(pol_b), where=(ms[:, None] > 0.0))
+
+            if stabilizer_avg:
+                # Only rows with at least one non-identity stabilizer need orbit averaging
+                has_stab = np.zeros(len(idxs), dtype=bool)
+                for s in range(1, 8):
+                    p = perms[s]
+                    eq_s = np.all(own_b[:, p] == own_b, axis=1) & np.all(opp_b[:, p] == opp_b, axis=1)
+                    has_stab |= eq_s
+                sym_rows = np.flatnonzero(row_ok & has_stab)
+                for ri in sym_rows:
+                    pol_b[ri] = stabilizer_average_policy(own_b[ri], opp_b[ri], pol_b[ri].astype(np.float32), perms)
+                    pol_b[ri, occ_b[ri]] = 0.0
+                    s_r = float(pol_b[ri].sum())
+                    if s_r > 0.0:
+                        pol_b[ri] /= s_r
+                    else:
+                        row_ok[ri] = False
+
+            pt_f[idxs] = np.where(row_ok[:, None], pol_b, 0.0).astype(np.float32)
+            keep_mask[idxs] = row_ok
+
+    multi_groups = np.flatnonzero(group_counts > 1)
+    for g in multi_groups:
         st = int(group_starts[g])
         cnt = int(group_counts[g])
         members = order[st : st + cnt]
 
-        if cnt == 1:
-            rep = int(members[0])
-            _finalize_rep(rep, pt_f[rep])
-            continue
-
-        # Exact canonical board byte verification (guards against uint64 hash collisions)
         subgroups: dict[bytes, list[int]] = {}
         for m in members:
             mi = int(m)
@@ -267,7 +319,6 @@ def merge_d4_duplicate_groups(
                 _finalize_rep(sub_members[0], pt_f[sub_members[0]])
                 continue
 
-            # Filter to members with valid legal policy mass before averaging
             valid_members = []
             acc_canon = np.zeros(225, dtype=np.float64)
             for mi in sub_members:
@@ -304,11 +355,7 @@ def clean_policy_batch(
     policy_sum: int = 30000,
     chunk_size: int = 200000,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Prune low-visit noise tail, apply optional temperature scaling, and quantize to int16.
-
-    Returns `(q_int16, valid_mask)`. Rows with zero legal mass or non-finite values are
-    flagged `valid_mask[i] = False` instead of writing `argmax` onto index 0.
-    """
+    """Prune low-visit noise tail, apply optional temperature scaling, and quantize to int16."""
     n = len(pt_float)
     out = np.zeros((n, 225), dtype=np.int16)
     valid = np.zeros(n, dtype=bool)
@@ -319,7 +366,6 @@ def clean_policy_batch(
             np.unpackbits(bin_arr[s:e, 1, :] | bin_arr[s:e, 2, :], axis=1, count=225, bitorder="big")
             .astype(bool)
         )
-        # Strict pre-mask & finite check
         finite_row = np.isfinite(blk).all(axis=1) & (blk.min(axis=1) >= 0.0)
         blk[occ_blk] = 0.0
         bs = blk.sum(axis=1, keepdims=True)
@@ -327,11 +373,10 @@ def clean_policy_batch(
         blk = np.divide(blk, bs, out=np.zeros_like(blk), where=bs > 0.0)
 
         if min_prob > 0.0:
-            # Find top-1 strictly over legal cells
+            # Preserve ALL cells tied at top-1 probability (protects symmetric orbits)
             masked_for_top1 = np.where(occ_blk, -1.0, blk)
-            top1_idx = np.argmax(masked_for_top1, axis=1)
-            keep = (~occ_blk) & (blk >= min_prob)
-            keep[np.arange(len(blk)), top1_idx] = row_ok
+            max_p = masked_for_top1.max(axis=1, keepdims=True)
+            keep = (~occ_blk) & ((blk >= min_prob) | ((max_p > 0.0) & (blk >= max_p - 1e-12)))
             blk = np.where(keep, blk, 0.0)
             bs = blk.sum(axis=1, keepdims=True)
             row_ok &= bs[:, 0] > 0.0
@@ -354,6 +399,21 @@ def clean_policy_batch(
     return out, valid
 
 
+def _check_no_dir_overlap(input_dirs: list[str], output_dir: str):
+    out_real = os.path.realpath(output_dir)
+    for d in input_dirs:
+        in_real = os.path.realpath(d)
+        try:
+            common = os.path.commonpath([in_real, out_real])
+        except ValueError:
+            continue
+        if common in (in_real, out_real):
+            raise ValueError(
+                f"Input path {d!r} and output directory {output_dir!r} overlap. "
+                f"Always write cleaned shards to a separate directory."
+            )
+
+
 def main():
     ap = argparse.ArgumentParser(description="Clean and deduplicate KataGomo 15x15 .npz datasets")
     ap.add_argument("--input-dirs", nargs="+", required=True, help="Input directories containing raw .npz")
@@ -372,8 +432,8 @@ def main():
     ap.add_argument(
         "--source-stage",
         choices=["raw_mcts", "already_blended", "kd_blended"],
-        default="raw_mcts",
-        help="Input target stage; guards against accidental double-blending already fused AB/KD shards",
+        required=True,
+        help="Explicit input target stage (required to prevent accidental double-blending of AB/KD shards)",
     )
     ap.add_argument("--allow-reblend", action="store_true", default=False, help="Explicitly override double-blend guard")
     ap.add_argument("--value-alpha-mcts", type=float, default=0.85,
@@ -384,12 +444,28 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
+    # Validate CLI parameter ranges
     alpha = float(args.value_alpha_mcts)
+    if not (math.isfinite(alpha) and 0.0 <= alpha <= 1.0):
+        raise ValueError(f"--value-alpha-mcts must be finite in [0, 1], got {alpha}")
+    if not (math.isfinite(args.policy_temp) and args.policy_temp > 0.0):
+        raise ValueError(f"--policy-temp must be finite and > 0, got {args.policy_temp}")
+    if not (math.isfinite(args.policy_min_prob) and 0.0 <= args.policy_min_prob < 1.0):
+        raise ValueError(f"--policy-min-prob must be finite in [0, 1), got {args.policy_min_prob}")
+    if not (math.isfinite(args.late_keep_prob) and 0.0 <= args.late_keep_prob <= 1.0):
+        raise ValueError(f"--late-keep-prob must be finite in [0, 1], got {args.late_keep_prob}")
+    if not (math.isfinite(args.max_draw_frac) and 0.0 < args.max_draw_frac <= 1.0):
+        raise ValueError(f"--max-draw-frac must be finite in (0, 1], got {args.max_draw_frac}")
+    if args.shard_size <= 0:
+        raise ValueError(f"--shard-size must be > 0, got {args.shard_size}")
+
     if args.source_stage != "raw_mcts" and abs(alpha - 1.0) > 1e-6 and not args.allow_reblend:
         raise ValueError(
             f"Refusing to re-blend value targets (alpha={alpha}) on --source-stage={args.source_stage}. "
             f"Pass --value-alpha-mcts 1.0 or --allow-reblend if intentional."
         )
+
+    _check_no_dir_overlap(args.input_dirs, args.output_dir)
 
     t0 = time.time()
     rng = np.random.default_rng(args.seed)
@@ -408,6 +484,7 @@ def main():
                 continue
             files.append(f)
     assert files, f"No .npz files found in {args.input_dirs}"
+
     os.makedirs(args.output_dir, exist_ok=True)
     existing = sorted(glob.glob(os.path.join(args.output_dir, "clean_*.npz")))
     if existing and not args.overwrite:
@@ -415,37 +492,44 @@ def main():
             f"Output directory {args.output_dir} already contains {len(existing)} clean_*.npz shard(s). "
             f"Pass --overwrite or use a fresh directory to prevent stale shard mixing."
         )
-    for old_f in existing:
-        os.remove(old_f)
 
     perms, inv_perms = _build_d4_tables()
 
     bin_list, gi_list, gt_list, pt_list = [], [], [], []
     raw_total = 0
     dropped_invalid = 0
+    dropped_bad_wld = 0
 
     for f in files:
         with np.load(f, allow_pickle=False) as d:
             gt = d["globalTargetsNC"]
             pt = d["policyTargetsNCMove"]
             bn = d["binaryInputNCHWPacked"][:, :3, :]
-            # Strict validity: targetWeight > 0, hasPolicy0 > 0, finite values, non-negative policy, no stone overlap
             no_overlap = (bn[:, 1, :] & bn[:, 2, :]).sum(axis=1) == 0
-            finite_gt = np.isfinite(gt[:, 0:3]).all(axis=1) & np.isfinite(gt[:, 16:19]).all(axis=1)
+            ok_td0 = valid_wld_mask(gt[:, 0:3])
+            ok_td4 = valid_wld_mask(gt[:, 16:19])
+            ok_wld = ok_td0 & ok_td4
             p_raw = pt[:, 0, :225]
-            nonneg_p = (p_raw >= 0).all(axis=1)
-            valid = (gt[:, 25] > 0.0) & (gt[:, 26] > 0.0) & no_overlap & finite_gt & nonneg_p & (p_raw.sum(axis=1) > 0)
+            nonneg_p = np.isfinite(p_raw).all(axis=1) & (p_raw >= 0).all(axis=1)
+            valid = (gt[:, 25] > 0.0) & (gt[:, 26] > 0.0) & no_overlap & ok_wld & nonneg_p & (p_raw.sum(axis=1) > 0)
             raw_total += len(gt)
+            dropped_bad_wld += int((~ok_wld).sum())
             dropped_invalid += int((~valid).sum())
             if not np.any(valid):
                 continue
+            gt_v = gt[valid].copy()
+            gt_v[:, 0:3] = clip_and_renorm_wld(gt_v[:, 0:3])
+            gt_v[:, 16:19] = clip_and_renorm_wld(gt_v[:, 16:19])
             bin_list.append(bn[valid].copy())
             gi_list.append(d["globalInputNC"][valid].copy())
-            gt_list.append(gt[valid].copy())
+            gt_list.append(gt_v)
             pt_list.append(pt[valid, :1, :226].copy())
 
     if not bin_list:
-        raise RuntimeError(f"No valid rows survived initial filtering across {len(files)} file(s) (raw={raw_total:,})")
+        raise RuntimeError(
+            f"No valid rows survived initial filtering across {len(files)} file(s) "
+            f"(raw={raw_total:,}, bad_wld={dropped_bad_wld:,})"
+        )
 
     bin_arr = np.concatenate(bin_list, axis=0)
     gi_arr = np.concatenate(gi_list, axis=0)
@@ -454,13 +538,15 @@ def main():
     del bin_list, gi_list, gt_list, pt_list
 
     n0 = len(gt_arr)
-    print(f"Loaded {len(files)} files: raw={raw_total:,}, dropped_invalid={dropped_invalid:,}, valid={n0:,} ({time.time()-t0:.1f}s)")
+    print(
+        f"Loaded {len(files)} files: raw={raw_total:,}, dropped_invalid={dropped_invalid:,} "
+        f"(bad_wld={dropped_bad_wld:,}), valid={n0:,} ({time.time()-t0:.1f}s)"
+    )
 
     t_h = time.time()
     stones, hashes, syms = d4_canonical_key_and_sym_from_packed(bin_arr)
     print(f"Computed stone counts & D4 hashes for {n0:,} rows in {time.time()-t_h:.1f}s")
 
-    # Normalize policy to float32 probability in-place per chunk (with occupied-cell masking!)
     pt_f = np.empty((n0, 225), dtype=np.float32)
     pre_valid = np.ones(n0, dtype=bool)
     for s in range(0, n0, 200000):
@@ -479,13 +565,10 @@ def main():
 
     if not np.all(pre_valid):
         n_bad_pol = int((~pre_valid).sum())
-        bin_arr = bin_arr[pre_valid]
-        gi_arr = gi_arr[pre_valid]
-        gt_arr = gt_arr[pre_valid]
-        pt_f = pt_f[pre_valid]
-        stones = stones[pre_valid]
-        hashes = hashes[pre_valid]
-        syms = syms[pre_valid]
+        bin_arr, gi_arr, gt_arr, pt_f, stones, hashes, syms = (
+            bin_arr[pre_valid], gi_arr[pre_valid], gt_arr[pre_valid], pt_f[pre_valid],
+            stones[pre_valid], hashes[pre_valid], syms[pre_valid],
+        )
         print(f"Dropped {n_bad_pol:,} rows with zero legal policy mass after occupied-cell masking.")
 
     if len(gt_arr) == 0:
@@ -493,11 +576,9 @@ def main():
 
     # Step 1: Blend value target (alpha * td4 MCTS + (1-alpha) * td0 outcome)
     if abs(alpha - 1.0) > 1e-6:
-        vt_blend = alpha * gt_arr[:, 16:19] + (1.0 - alpha) * gt_arr[:, 0:3]
-        vt_blend_sum = vt_blend.sum(axis=1, keepdims=True)
-        vt_blend = np.divide(vt_blend, vt_blend_sum, out=vt_blend, where=vt_blend_sum > 0)
-        gt_arr[:, 16:19] = vt_blend
-        del vt_blend, vt_blend_sum
+        vt_blend = alpha * gt_arr[:, 16:19].astype(np.float64) + (1.0 - alpha) * gt_arr[:, 0:3].astype(np.float64)
+        gt_arr[:, 16:19] = clip_and_renorm_wld(vt_blend)
+        del vt_blend
 
     # Step 2: D4 canonical dedup + target averaging + stabilizer orbit averaging
     if args.dedup:
@@ -507,11 +588,17 @@ def main():
             bin_arr, gt_arr, pt_f, hashes, syms, perms, inv_perms, stabilizer_avg=args.stabilizer_avg
         )
         del hashes
-        bin_arr = bin_arr[keep_mask]
-        gi_arr = gi_arr[keep_mask]
-        gt_arr = gt_arr[keep_mask]
-        pt_f = pt_f[keep_mask]
-        stones = stones[keep_mask]
+        bin_arr, gi_arr, gt_arr, pt_f, stones = (
+            bin_arr[keep_mask], gi_arr[keep_mask], gt_arr[keep_mask], pt_f[keep_mask], stones[keep_mask]
+        )
+        # Re-validate WLD after group averaging
+        wld_ok = valid_wld_mask(gt_arr[:, 0:3]) & valid_wld_mask(gt_arr[:, 16:19])
+        if not np.all(wld_ok):
+            bin_arr, gi_arr, gt_arr, pt_f, stones = (
+                bin_arr[wld_ok], gi_arr[wld_ok], gt_arr[wld_ok], pt_f[wld_ok], stones[wld_ok]
+            )
+        gt_arr[:, 0:3] = clip_and_renorm_wld(gt_arr[:, 0:3])
+        gt_arr[:, 16:19] = clip_and_renorm_wld(gt_arr[:, 16:19])
         print(f"D4 Dedup: {n_before:,} -> {len(gt_arr):,} unique (merged {n_dups:,} dups across {n_multi:,} groups in {time.time()-t1:.1f}s)")
     elif args.stabilizer_avg:
         keep_s = np.ones(len(gt_arr), dtype=bool)
@@ -565,33 +652,56 @@ def main():
     del pt_f
     if not np.all(q_valid):
         n_qdrop = int((~q_valid).sum())
-        bin_arr = bin_arr[q_valid]
-        gi_arr = gi_arr[q_valid]
-        gt_arr = gt_arr[q_valid]
-        q_pol = q_pol[q_valid]
+        bin_arr, gi_arr, gt_arr, q_pol = bin_arr[q_valid], gi_arr[q_valid], gt_arr[q_valid], q_pol[q_valid]
         print(f"Dropped {n_qdrop:,} rows that failed post-quantization policy invariants.")
 
     n_final = len(gt_arr)
     if n_final == 0:
         raise RuntimeError("No valid rows remained after policy quantization.")
 
-    pt_out = np.zeros((n_final, 2, 226), dtype=np.int16)
-    pt_out[:, 0, :225] = q_pol
-    del q_pol
-
-    # Step 6: Global shuffle & write 50k-row shards via index slicing (avoids doubling RAM!)
+    # Step 6: Global shuffle & atomic per-shard emission (avoids allocating full 10.9 GiB pt_out!)
     perm = rng.permutation(n_final)
     n_shards = (n_final + args.shard_size - 1) // args.shard_size
+    written_paths = set()
     for i in range(n_shards):
         idx = perm[i * args.shard_size : min(n_final, (i + 1) * args.shard_size)]
+        pt_shard = np.zeros((len(idx), 2, 226), dtype=np.int16)
+        pt_shard[:, 0, :225] = q_pol[idx]
+        tmp_path = os.path.join(args.output_dir, f"clean_{i:04d}.tmp.npz")
         out_path = os.path.join(args.output_dir, f"clean_{i:04d}.npz")
         np.savez_compressed(
-            out_path,
+            tmp_path,
             binaryInputNCHWPacked=bin_arr[idx],
             globalInputNC=gi_arr[idx],
             globalTargetsNC=gt_arr[idx],
-            policyTargetsNCMove=pt_out[idx],
+            policyTargetsNCMove=pt_shard,
         )
+        os.replace(tmp_path, out_path)
+        written_paths.add(os.path.realpath(out_path))
+
+    # Remove any stale extra clean_*.npz shards ONLY after all new shards succeeded
+    for old_f in existing:
+        if os.path.realpath(old_f) not in written_paths and os.path.exists(old_f):
+            os.remove(old_f)
+
+    manifest = {
+        "source_stage": args.source_stage,
+        "output_stage": "already_blended" if abs(alpha - 1.0) > 1e-6 else args.source_stage,
+        "value_alpha_mcts": alpha,
+        "policy_min_prob": args.policy_min_prob,
+        "policy_temp": args.policy_temp,
+        "policy_sum": args.policy_sum,
+        "raw_rows": raw_total,
+        "final_rows": n_final,
+        "n_shards": n_shards,
+        "mean_wld_td4": [
+            round(float(gt_arr[:, 16].mean()), 6),
+            round(float(gt_arr[:, 17].mean()), 6),
+            round(float(gt_arr[:, 18].mean()), 6),
+        ],
+    }
+    with open(os.path.join(args.output_dir, "clean_manifest.json"), "w", encoding="utf-8") as mf:
+        json.dump(manifest, mf, indent=2)
 
     print(
         f"Done! Wrote {n_shards} shards ({n_final:,} rows, pol_sum={args.policy_sum}) to {args.output_dir} in {time.time()-t0:.1f}s.\n"

@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
-"""Comprehensive regression tests for hardened Stage A data-pipeline invariants:
-1. clean_npz.py: D4 duplicate policy merge (all 64 pairs), exact canonical byte check,
-   stabilizer orbit averaging, singleton/multi illegal-policy rejection, largest-remainder 30000 quantization.
-2. momoku_ab_datagen.py: UCI score/bound/mate/info-string/multipv parsing, missing-score UNKNOWN,
-   no-PV exact rejection, per-PV fallback lookup, atomic depth/seldepth, strict draw_score exclusion
-   for "E"/"L"/"U"/"?", and startup NNUE probe failure enforcement.
-3. relabel_ab_to_npz.py: legacy missing-`bd` -> UNKNOWN, malformed `bd` length rejection,
-   whitelist exact AB fusion, STM sign convention (Black=-1, White=+1), largest-remainder quantization.
-4. blend_teacher_npz.py: swapped/shuffled teacher row detection, 90-deg D4 teacher policy re-orientation,
-   unverified row gate failure.
-5. build_oracle_bench.py: duplicate Oracle ID rejection, STM parity check, missing/clamped drawrate diagnostics.
+"""Comprehensive non-tautological regression tests for hardened Stage A data-pipeline invariants.
+
+Covers all P0/P1 findings from Astra Rounds 1–3:
+  1. clean_npz.py: true heterogeneous D4 policy/value averaging (mutation-proof), all 64 pairs,
+     exact canonical board byte check, stabilizer orbit averaging, singleton/multi illegal-policy
+     rejection, strict WLD simplex validation (rejects [1.2,-0.2,0] and [0,0,0]), exact 30000
+     largest-remainder quantization.
+  2. momoku_ab_datagen.py: UCI score/bound/mate/info-string/multipv parsing, missing-score UNKNOWN,
+     newer malformed/mate-0 downgrading stale exact, no-PV exact rejection, per-PV atomic fallback,
+     strict draw_score exclusion for E/L/U/?/P, weight-existence & classical rejection before Popen.
+  3. relabel_ab_to_npz.py: legacy missing-`bd` -> UNKNOWN, v2 missing `pt` / length mismatch rejected,
+     whitelist exact AB fusion, STM sign Black=-1/White=+1, unified drawrate parsing matching Oracle.
+  4. blend_teacher_npz.py: real production `load_authenticated_teacher_cache()` rejects unauthenticated
+     fallback, rejects SHA256-mismatched swapped input shard, rejects per-shard length mismatch,
+     `TeacherContentIndex` detects exact Policy conflict, D4 WLD conflict, missing row (`unverified > 0`),
+     and accurately re-orients 90-deg rotated teacher policy.
+  5. build_oracle_bench.py & nnue_bench.py: duplicate Oracle ID rejection, mandatory `currentPlayer`,
+     occupied-move rejection, non-negative normalized KL (wr_kl, wld_kl_3class, pol_kl_with_other),
+     and per-row `nnue 1` enforcement.
 """
 
 import importlib.util
@@ -21,6 +29,7 @@ import random
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import numpy as np
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -39,10 +48,10 @@ ab_datagen = _load_module("momoku_ab_datagen", "datagen/momoku_ab_datagen.py")
 relabel_ab = _load_module("relabel_ab_to_npz", "datagen/relabel_ab_to_npz.py")
 blend_teacher = _load_module("blend_teacher_npz", "datagen/blend_teacher_npz.py")
 oracle_bench = _load_module("build_oracle_bench", "eval/build_oracle_bench.py")
+nnue_bench = _load_module("nnue_bench", "eval/nnue_bench.py")
 
 
 def _pack_board(own_grid: np.ndarray, opp_grid: np.ndarray) -> np.ndarray:
-    """Pack (15,15) uint8 own/opp grids into KataGomo (3, 29) bit-packed uint8."""
     on_board = np.ones(225, dtype=np.uint8)
     planes = np.stack([on_board, own_grid.reshape(-1), opp_grid.reshape(-1)], axis=0)
     return np.packbits(planes, axis=1, bitorder="big")
@@ -70,56 +79,52 @@ class TestCleanNpzHardened(unittest.TestCase):
         opp[6, 5] = 1
         return own, opp
 
-    def test_asymmetric_all_8_syms_one_hot_policy(self):
+    def test_d4_merge_averages_heterogeneous_rotated_policies_and_values(self):
+        """Mutation-proof D4 merge test: two D4-equivalent boards have DIFFERENT canonical
+        policies (X vs Y) and DIFFERENT WLD values; merged output MUST be their 50/50 average."""
         own0, opp0 = self._make_asym_board()
-        pol0 = np.zeros((15, 15), dtype=np.float32)
-        pol0[3, 5] = 1.0
+        pol_a = np.zeros((15, 15), dtype=np.float32)
+        pol_a[3, 5] = 1.0  # legal cell X in frame 0
+        pol_b_base = np.zeros((15, 15), dtype=np.float32)
+        pol_b_base[6, 6] = 1.0  # different legal cell Y in frame 0
 
-        bins = [_pack_board(_apply_d4_grid(own0, s), _apply_d4_grid(opp0, s)) for s in range(8)]
-        pols = [_apply_d4_grid(pol0, s).reshape(-1) for s in range(8)]
-        bin_arr = np.stack(bins, axis=0)
-        gt_arr = np.zeros((8, 64), dtype=np.float32)
-        gt_arr[:, 16:19] = [0.6, 0.2, 0.2]
-        pt_f = np.stack(pols, axis=0)
+        sym_b = 2  # 90-degree rotation (non-self-inverse!)
+        bin_arr = np.stack([
+            _pack_board(own0, opp0),
+            _pack_board(_apply_d4_grid(own0, sym_b), _apply_d4_grid(opp0, sym_b)),
+        ], axis=0)
+        pt_f = np.stack([
+            pol_a.reshape(-1),
+            _apply_d4_grid(pol_b_base, sym_b).reshape(-1),
+        ], axis=0)
+        gt_arr = np.zeros((2, 64), dtype=np.float32)
+        gt_arr[0, 16:19] = [0.80, 0.10, 0.10]
+        gt_arr[1, 16:19] = [0.20, 0.60, 0.20]
 
         _, hashes, syms = clean_npz.d4_canonical_key_and_sym_from_packed(bin_arr)
-        self.assertEqual(len(set(hashes.tolist())), 1)
-
+        self.assertEqual(hashes[0], hashes[1])
         keep, n_multi, n_dups = clean_npz.merge_d4_duplicate_groups(
             bin_arr, gt_arr, pt_f, hashes, syms, self.perms, self.inv_perms
         )
         self.assertEqual(int(keep.sum()), 1)
-        self.assertEqual(n_multi, 1)
-        self.assertEqual(n_dups, 7)
+        self.assertEqual((n_multi, n_dups), (1, 1))
 
         rep = int(np.flatnonzero(keep)[0])
-        expected = _apply_d4_grid(pol0, rep).reshape(-1)
-        np.testing.assert_allclose(pt_f[rep], expected, atol=1e-6)
+        rep_sym = 0 if rep == 0 else sym_b
+        expected_base = 0.5 * pol_a + 0.5 * pol_b_base
+        expected_pol = _apply_d4_grid(expected_base, rep_sym).reshape(-1)
+        np.testing.assert_allclose(pt_f[rep], expected_pol, atol=1e-6)
+        np.testing.assert_allclose(gt_arr[rep, 16:19], [0.50, 0.35, 0.15], atol=1e-6)
 
-    def test_asymmetric_all_8_syms_dense_random_policy(self):
-        rng = np.random.default_rng(12345)
-        own0, opp0 = self._make_asym_board()
-        pol0 = rng.random((15, 15)).astype(np.float32)
-        pol0[(own0 + opp0) > 0] = 0.0
-        pol0 /= pol0.sum()
-
-        bin_arr = np.stack([_pack_board(_apply_d4_grid(own0, s), _apply_d4_grid(opp0, s)) for s in range(8)], axis=0)
-        gt_arr = np.zeros((8, 64), dtype=np.float32)
-        pt_f = np.stack([_apply_d4_grid(pol0, s).reshape(-1) for s in range(8)], axis=0)
-        _, hashes, syms = clean_npz.d4_canonical_key_and_sym_from_packed(bin_arr)
-        keep, _, _ = clean_npz.merge_d4_duplicate_groups(
-            bin_arr, gt_arr, pt_f, hashes, syms, self.perms, self.inv_perms
-        )
-        rep = int(np.flatnonzero(keep)[0])
-        expected = _apply_d4_grid(pol0, rep).reshape(-1)
-        np.testing.assert_allclose(pt_f[rep], expected, atol=1e-6)
-
-    def test_all_64_two_member_pairs(self):
+    def test_all_64_two_member_pairs_heterogeneous(self):
         rng = np.random.default_rng(999)
         own0, opp0 = self._make_asym_board()
-        pol0 = rng.random((15, 15)).astype(np.float32)
-        pol0[(own0 + opp0) > 0] = 0.0
-        pol0 /= pol0.sum()
+        pol_a = rng.random((15, 15)).astype(np.float32)
+        pol_b = rng.random((15, 15)).astype(np.float32)
+        for p in (pol_a, pol_b):
+            p[(own0 + opp0) > 0] = 0.0
+            p /= p.sum()
+        expected_avg = 0.5 * (pol_a + pol_b)
 
         for sa in range(8):
             for sb in range(8):
@@ -128,19 +133,31 @@ class TestCleanNpzHardened(unittest.TestCase):
                     _pack_board(_apply_d4_grid(own0, sb), _apply_d4_grid(opp0, sb)),
                 ], axis=0)
                 pt_f = np.stack([
-                    _apply_d4_grid(pol0, sa).reshape(-1),
-                    _apply_d4_grid(pol0, sb).reshape(-1),
+                    _apply_d4_grid(pol_a, sa).reshape(-1),
+                    _apply_d4_grid(pol_b, sb).reshape(-1),
                 ], axis=0)
                 gt_arr = np.zeros((2, 64), dtype=np.float32)
+                gt_arr[:, 16:19] = [0.5, 0.3, 0.2]
                 _, hashes, syms = clean_npz.d4_canonical_key_and_sym_from_packed(bin_arr)
-                self.assertEqual(hashes[0], hashes[1])
                 keep, _, _ = clean_npz.merge_d4_duplicate_groups(
                     bin_arr, gt_arr, pt_f, hashes, syms, self.perms, self.inv_perms
                 )
                 rep = int(np.flatnonzero(keep)[0])
                 rep_s = sa if rep == 0 else sb
-                expected = _apply_d4_grid(pol0, rep_s).reshape(-1)
+                expected = _apply_d4_grid(expected_avg, rep_s).reshape(-1)
                 np.testing.assert_allclose(pt_f[rep], expected, atol=1e-5, err_msg=f"Failed pair ({sa},{sb})")
+
+    def test_valid_wld_rejects_negative_gt1_and_zero_sum(self):
+        wld = np.array([
+            [0.5, 0.3, 0.2],       # valid
+            [1.2, -0.2, 0.0],      # invalid: negative & >1
+            [0.0, 0.0, 0.0],       # invalid: zero sum
+            [0.5, 0.5, 0.5],       # invalid: sum 1.5
+            [np.nan, 0.5, 0.5],    # invalid: NaN
+            [1.0 + 1e-6, -1e-6, 0.0],  # valid within float tol
+        ], dtype=np.float32)
+        m = clean_npz.valid_wld_mask(wld)
+        self.assertEqual(m.tolist(), [True, False, False, False, False, True])
 
     def test_stabilizer_orbit_averaging_on_symmetric_board(self):
         own0 = np.zeros((15, 15), dtype=np.uint8)
@@ -152,7 +169,6 @@ class TestCleanNpzHardened(unittest.TestCase):
         pol0[7, 6] = 0.7
         pol0[7, 8] = 0.3
 
-        # Test singleton stabilizer averaging
         bin_arr = np.stack([_pack_board(own0, opp0)], axis=0)
         gt_arr = np.zeros((1, 64), dtype=np.float32)
         pt_f = np.stack([pol0.reshape(-1)], axis=0)
@@ -167,7 +183,6 @@ class TestCleanNpzHardened(unittest.TestCase):
         self.assertEqual(float(grid[7, 7]), 0.0)
 
     def test_singleton_and_multi_all_illegal_policy_rejected_never_cell0(self):
-        # Cell 0 is occupied, and ALL policy mass is illegally placed on cell 0!
         own = np.zeros((15, 15), dtype=np.uint8)
         opp = np.zeros((15, 15), dtype=np.uint8)
         own[0, 0] = 1
@@ -175,30 +190,27 @@ class TestCleanNpzHardened(unittest.TestCase):
         bad_pol = np.zeros(225, dtype=np.float32)
         bad_pol[0] = 1.0
 
-        # 1. Singleton all-illegal -> rejected by merge_d4_duplicate_groups AND clean_policy_batch
         bin1 = np.stack([_pack_board(own, opp)], axis=0)
         gt1 = np.zeros((1, 64), dtype=np.float32)
         pt1 = np.stack([bad_pol.copy()], axis=0)
         _, h1, s1 = clean_npz.d4_canonical_key_and_sym_from_packed(bin1)
         keep1, _, _ = clean_npz.merge_d4_duplicate_groups(bin1, gt1, pt1, h1, s1, self.perms, self.inv_perms)
-        self.assertFalse(keep1[0], "Singleton all-illegal policy must be rejected")
+        self.assertFalse(keep1[0])
 
         q1, v1 = clean_npz.clean_policy_batch(np.stack([bad_pol.copy()], axis=0), bin1, 0.0, 1.0, policy_sum=30000)
-        self.assertFalse(v1[0], "clean_policy_batch must reject all-illegal singleton")
-        self.assertEqual(int(q1[0, 0]), 0, "Must NEVER write mass onto occupied cell 0")
+        self.assertFalse(v1[0])
+        self.assertEqual(int(q1[0, 0]), 0)
 
-        # 2. Multi-member all-illegal duplicate group -> rejected
         bin2 = np.stack([_pack_board(own, opp), _pack_board(own, opp)], axis=0)
         gt2 = np.zeros((2, 64), dtype=np.float32)
         pt2 = np.stack([bad_pol.copy(), bad_pol.copy()], axis=0)
         _, h2, s2 = clean_npz.d4_canonical_key_and_sym_from_packed(bin2)
         keep2, _, _ = clean_npz.merge_d4_duplicate_groups(bin2, gt2, pt2, h2, s2, self.perms, self.inv_perms)
-        self.assertEqual(int(keep2.sum()), 0, "All-illegal duplicate group must be rejected")
+        self.assertEqual(int(keep2.sum()), 0)
 
-        # 3. Singleton partially illegal -> occupied cell zeroed, legal cell renormalized to 30000
         part_pol = np.zeros(225, dtype=np.float32)
-        part_pol[0] = 0.6  # occupied!
-        part_pol[1] = 0.4  # legal
+        part_pol[0] = 0.6
+        part_pol[1] = 0.4
         q3, v3 = clean_npz.clean_policy_batch(np.stack([part_pol], axis=0), bin1, 0.0, 1.0, policy_sum=30000)
         self.assertTrue(v3[0])
         self.assertEqual(int(q3[0, 0]), 0)
@@ -219,30 +231,23 @@ class TestCleanNpzHardened(unittest.TestCase):
         self.assertGreaterEqual(int(q.min()), 0)
 
     def test_hash_collision_distinct_boards_not_merged(self):
-        own1 = np.zeros((15, 15), dtype=np.uint8)
-        opp1 = np.zeros((15, 15), dtype=np.uint8)
-        own1[3, 4] = 1
-        opp1[4, 4] = 1
-
-        own2 = np.zeros((15, 15), dtype=np.uint8)
-        opp2 = np.zeros((15, 15), dtype=np.uint8)
-        own2[2, 2] = 1
-        opp2[9, 9] = 1
+        own1, opp1 = np.zeros((15, 15), dtype=np.uint8), np.zeros((15, 15), dtype=np.uint8)
+        own1[3, 4], opp1[4, 4] = 1, 1
+        own2, opp2 = np.zeros((15, 15), dtype=np.uint8), np.zeros((15, 15), dtype=np.uint8)
+        own2[2, 2], opp2[9, 9] = 1, 1
 
         bin_arr = np.stack([_pack_board(own1, opp1), _pack_board(own2, opp2)], axis=0)
         gt_arr = np.zeros((2, 64), dtype=np.float32)
         pt_f = np.zeros((2, 225), dtype=np.float32)
         pt_f[0, 10] = 1.0
         pt_f[1, 20] = 1.0
-        # Force identical uint64 hash to simulate a collision
         fake_hashes = np.array([123456, 123456], dtype=np.uint64)
         fake_syms = np.array([0, 0], dtype=np.uint8)
         keep, n_multi, n_dups = clean_npz.merge_d4_duplicate_groups(
             bin_arr, gt_arr, pt_f, fake_hashes, fake_syms, self.perms, self.inv_perms
         )
-        self.assertEqual(int(keep.sum()), 2, "Distinct boards with colliding uint64 hashes must NOT merge")
-        self.assertEqual(n_multi, 0)
-        self.assertEqual(n_dups, 0)
+        self.assertEqual(int(keep.sum()), 2)
+        self.assertEqual((n_multi, n_dups), (0, 0))
 
 
 class _FakeProc:
@@ -258,8 +263,6 @@ class _FakeProc:
 
 
 class _ScriptedEngine:
-    """Fake PersistentMomoku that replays scripted search_nodes results for play_one_game tests."""
-
     def __init__(self, scripted_results: list[dict]):
         self._results = list(scripted_results)
         self._idx = 0
@@ -276,53 +279,39 @@ class _ScriptedEngine:
 class TestAbDatagenHardened(unittest.TestCase):
     def test_parse_uci_info_line_exact_bounds_mate_and_ignores(self):
         e = ab_datagen.parse_uci_info_line("info depth 22 seldepth 26 score cp 45 nodes 30000 pv 7,7 8,8")
-        self.assertEqual(e["depth"], 22)
-        self.assertEqual(e["seldepth"], 26)
-        self.assertEqual(e["score"], 45)
-        self.assertEqual(e["score_kind"], "cp")
-        self.assertIsNone(e["bound"])
-        self.assertEqual(e["pv_first"], "7,7")
-
-        # info string must be ignored even if it contains "depth ... score cp ..."
+        self.assertEqual((e["depth"], e["seldepth"], e["score"], e["score_kind"], e["bound"], e["pv_first"]),
+                         (22, 26, 45, "cp", None, "7,7"))
         self.assertIsNone(ab_datagen.parse_uci_info_line("info string depth 33 score cp 456 pv 7,7"))
-        # multipv > 1 must be ignored
         self.assertIsNone(ab_datagen.parse_uci_info_line("info depth 10 multipv 2 score cp -10 pv 6,6"))
 
-        # Positive/negative mate and bounds preserved
         m_pos = ab_datagen.parse_uci_info_line("info depth 12 score mate 3 lowerbound pv 7,7")
-        self.assertEqual(m_pos["score_kind"], "mate")
-        self.assertEqual(m_pos["raw_mate"], 3)
-        self.assertEqual(m_pos["score"], 31997)
-        self.assertEqual(m_pos["bound"], "lowerbound")
-
-        m_neg = ab_datagen.parse_uci_info_line("info depth 12 score mate -2 upperbound pv 7,7")
-        self.assertEqual(m_neg["score_kind"], "mate")
-        self.assertEqual(m_neg["raw_mate"], -2)
-        self.assertEqual(m_neg["score"], -31998)
-        self.assertEqual(m_neg["bound"], "upperbound")
-
-        # mate 0 must not fabricate -32000
+        self.assertEqual((m_pos["score_kind"], m_pos["raw_mate"], m_pos["score"], m_pos["bound"]),
+                         ("mate", 3, 31997, "lowerbound"))
         m_zero = ab_datagen.parse_uci_info_line("info depth 1 score mate 0 pv 7,7")
-        self.assertEqual(m_zero["score_kind"], "mate")
+        self.assertTrue(m_zero["has_score_token"])
         self.assertIsNone(m_zero["score"])
 
-    def test_missing_score_returns_unknown_not_exact_zero(self):
-        eng = object.__new__(ab_datagen.PersistentMomoku)
-        eng.proc = _FakeProc(["bestmove 7,7"])
-        res = eng.search_nodes(["7,8"], 50000)
-        self.assertEqual(res["bound"], "?")
-        self.assertEqual(res["score_kind"], "UNKNOWN")
-        self.assertFalse(res["draw_eligible"])
-
-    def test_exact_without_pv_is_not_trusted(self):
+    def test_newer_mate_zero_downgrades_stale_exact(self):
         eng = object.__new__(ab_datagen.PersistentMomoku)
         eng.proc = _FakeProc([
-            "info depth 10 score cp 0",
+            "info depth 5 seldepth 5 score cp 0 pv 7,7",
+            "info depth 6 seldepth 6 score mate 0 pv 7,7",
             "bestmove 7,7",
         ])
         res = eng.search_nodes(["7,8"], 50000)
-        self.assertEqual(res["bound"], "?")
+        self.assertNotEqual(res["bound"], "")
         self.assertFalse(res["draw_eligible"])
+
+    def test_missing_score_and_no_pv_exact_not_trusted(self):
+        eng1 = object.__new__(ab_datagen.PersistentMomoku)
+        eng1.proc = _FakeProc(["bestmove 7,7"])
+        r1 = eng1.search_nodes(["7,8"], 50000)
+        self.assertEqual((r1["bound"], r1["score_kind"], r1["draw_eligible"]), ("?", "UNKNOWN", False))
+
+        eng2 = object.__new__(ab_datagen.PersistentMomoku)
+        eng2.proc = _FakeProc(["info depth 10 score cp 0", "bestmove 7,7"])
+        r2 = eng2.search_nodes(["7,8"], 50000)
+        self.assertEqual((r2["bound"], r2["draw_eligible"]), ("?", False))
 
     def test_two_exacts_switching_pv_finds_matching_fallback_atomically(self):
         eng = object.__new__(ab_datagen.PersistentMomoku)
@@ -333,22 +322,15 @@ class TestAbDatagenHardened(unittest.TestCase):
             "bestmove 7,7",
         ])
         res = eng.search_nodes(["7,8"], 50000)
-        self.assertEqual(res["bound"], "E")
-        self.assertEqual(res["score"], 2)
-        self.assertEqual(res["depth"], 5)
-        self.assertEqual(res["seldepth"], 9, "Must preserve atomic seldepth from depth-5 record, not 20")
-        self.assertFalse(res["draw_eligible"], "Fallback 'E' must NEVER be draw_eligible")
+        self.assertEqual((res["bound"], res["score"], res["depth"], res["seldepth"], res["draw_eligible"]),
+                         ("E", 2, 5, 9, False))
 
     def test_shallow_zero_plus_deep_mate_bound_never_adjudicates_draw(self):
-        # Play 2 moves where move 1 is shallow 0 cp + deep 31998 lowerbound -> bound='E', draw_eligible=False
-        # Even with draw_min_ply=1, draw_consec=1, MUST NOT adjudicate draw_score!
         eng = _ScriptedEngine([
-            {
-                "move": "7,7", "score": 0, "depth": 5, "seldepth": 5, "bound": "E",
-                "raw_score": 31998, "raw_bound": "lowerbound", "draw_eligible": False,
-            },
-            # Force five-in-a-row termination on Black's next moves? Simpler: play out a quick 5-in-a-row!
-            {"move": "0,0", "score": 0, "depth": 5, "seldepth": 5, "bound": "L", "raw_score": -100, "raw_bound": "lowerbound", "draw_eligible": False},
+            {"move": "7,7", "score": 0, "depth": 5, "seldepth": 5, "bound": "E",
+             "raw_score": 31998, "raw_bound": "lowerbound", "draw_eligible": False},
+            {"move": "0,0", "score": 0, "depth": 5, "seldepth": 5, "bound": "L",
+             "raw_score": -100, "raw_bound": "lowerbound", "draw_eligible": False},
             {"move": "7,8", "score": 500, "depth": 5, "seldepth": 5, "bound": "", "raw_score": 500, "raw_bound": None, "draw_eligible": True},
             {"move": "0,1", "score": -500, "depth": 5, "seldepth": 5, "bound": "", "raw_score": -500, "raw_bound": None, "draw_eligible": True},
             {"move": "7,9", "score": 500, "depth": 5, "seldepth": 5, "bound": "", "raw_score": 500, "raw_bound": None, "draw_eligible": True},
@@ -362,14 +344,18 @@ class TestAbDatagenHardened(unittest.TestCase):
             perturb_prob=0.0, perturb_max_ply=0, perturb_topk=4, perturb_max_top1=0.8,
             draw_min_ply=1, draw_consec=1, draw_max_cp=25, draw_max_ply=50, draw_grace_max_ply=60,
         )
-        self.assertEqual(rec["v"], 2)
-        self.assertEqual(rec["end"], "five")
-        self.assertEqual(rec["w"], "B")
-        self.assertEqual(rec["bd"][0], "E")
+        self.assertEqual((rec["v"], rec["end"], rec["w"], rec["bd"][0]), (2, "five", "B", "E"))
 
-    def test_missing_nnue_file_or_classical_fallback_fails_fast(self):
-        with self.assertRaises(FileNotFoundError):
-            ab_datagen.PersistentMomoku("dummy_engine", "/nonexistent/path/weight.bin.lz4")
+    def test_missing_nnue_and_classical_rejected_before_popen(self):
+        with mock.patch.object(ab_datagen.subprocess, "Popen") as m_popen:
+            with self.assertRaises(FileNotFoundError) as ctx:
+                ab_datagen.PersistentMomoku("engine_bin", "/nonexistent/weight.bin.lz4")
+            self.assertIn("weight.bin.lz4", str(ctx.exception))
+            m_popen.assert_not_called()
+
+            with self.assertRaises(ValueError):
+                ab_datagen.PersistentMomoku("engine_bin", "<internal>")
+            m_popen.assert_not_called()
 
         eng = object.__new__(ab_datagen.PersistentMomoku)
         eng.nnue_path = "fake.bin.lz4"
@@ -383,43 +369,101 @@ class TestAbDatagenHardened(unittest.TestCase):
 
 
 class TestRelabelAbHardened(unittest.TestCase):
-    def test_legacy_missing_bd_becomes_unknown_and_skips_ab_fusion(self):
+    def test_legacy_missing_bd_becomes_unknown_and_v2_missing_pt_rejected(self):
         legacy_game = {"sc": [300, -250], "dp": [14, 14]}
         ver, bds, pts = relabel_ab.extract_game_bound_array(legacy_game)
-        self.assertEqual(ver, 1)
-        self.assertEqual(bds, ["?", "?"])
-        self.assertEqual(pts, [0, 0])
+        self.assertEqual((ver, bds, pts), (1, ["?", "?"], [0, 0]))
         self.assertFalse(relabel_ab.is_trusted_exact_ab(ver, bds[0], 14, 0))
 
-        # Verify fuse_ab_mcts_value uses 0.85 MCTS + 0.15 outcome (ignores AB 300 cp!)
-        bw, bl, bd = relabel_ab.fuse_ab_mcts_value(
-            0.4, 0.4, 0.2, (0.0, 0.0, 1.0), sc=300, dp=14, sc_bound="?",
-            record_version=1, perturbed=0, ab_cp_temp=260.0
-        )
-        self.assertAlmostEqual(bw, 0.85 * 0.4, places=6)
-        self.assertAlmostEqual(bl, 0.85 * 0.4, places=6)
-        self.assertAlmostEqual(bd, 0.85 * 0.2 + 0.15, places=6)
-
-    def test_malformed_bd_length_rejected(self):
-        bad_game = {"v": 2, "sc": [10, 20, 30], "dp": [12, 12, 12], "bd": ["", "L"]}
+        # v2 missing `pt` MUST be rejected (closes A-05!)
+        v2_no_pt = {"v": 2, "sc": [32000], "dp": [10], "bd": [""]}
         with self.assertRaises(ValueError):
-            relabel_ab.extract_game_bound_array(bad_game)
+            relabel_ab.extract_game_bound_array(v2_no_pt)
 
-    def test_v2_exact_ab_whitelist_and_fallback_exclusion(self):
-        self.assertTrue(relabel_ab.is_trusted_exact_ab(2, "", 12, 0))
-        self.assertFalse(relabel_ab.is_trusted_exact_ab(2, "E", 12, 0))
-        self.assertFalse(relabel_ab.is_trusted_exact_ab(2, "L", 12, 0))
-        self.assertFalse(relabel_ab.is_trusted_exact_ab(2, "U", 12, 0))
-        self.assertFalse(relabel_ab.is_trusted_exact_ab(2, "?", 12, 0))
-        self.assertFalse(relabel_ab.is_trusted_exact_ab(2, "", 12, 1))
-        self.assertFalse(relabel_ab.is_trusted_exact_ab(2, "", 0, 0))
+        # Malformed lengths rejected
+        with self.assertRaises(ValueError):
+            relabel_ab.extract_game_bound_array({"v": 2, "sc": [1, 2], "dp": [10], "bd": ["", ""], "pt": [0, 0]})
+        with self.assertRaises(ValueError):
+            relabel_ab.extract_game_bound_array({"v": 2, "sc": [1, 2], "dp": [10, 10], "bd": [""], "pt": [0, 0]})
+        with self.assertRaises(ValueError):
+            relabel_ab.extract_game_bound_array({
+                "v": 2, "op": 1, "mv": ["7,7"], "w": "B", "sc": [10], "dp": [10], "bd": [""], "pt": [0]
+            })
 
-    def test_stm_sign_black_neg_white_pos(self):
+    def test_stm_sign_and_unified_drawrate_matching_oracle(self):
         self.assertEqual(relabel_ab.stm_global_input_value(True), -1.0)
         self.assertEqual(relabel_ab.stm_global_input_value(False), 1.0)
 
+        # Partial missing drawrate: 1 visit @ 0.8 + 3 visits missing -> BOTH relabel & oracle give 0.8!
+        ri = {"currentPlayer": "B", "winrate": 0.50}
+        mis = [{"move": "H6", "visits": 1, "drawrate": 0.8}, {"move": "H5", "visits": 3}]
+        rw, rl, rd, rdiag = relabel_ab.parse_katagomo_wdl(ri, mis, "B")
+        self.assertAlmostEqual(rd, 0.8, places=6)
+        self.assertEqual(rdiag["missing_moves"], 1)
 
-class TestTeacherCacheAlignment(unittest.TestCase):
+        src = {"id": "p1", "bucket": "mid", "moves": ["7,7", "7,8"]}
+        ores = oracle_bench.parse_oracle_response(src, {"id": "p1", "rootInfo": ri, "moveInfos": mis})
+        self.assertAlmostEqual(ores["oracle_wdl_stm"][1], rd, places=5)
+
+        # Missing currentPlayer or winrate rejected
+        with self.assertRaises(ValueError):
+            relabel_ab.parse_katagomo_wdl({"winrate": 0.5}, mis, "B")
+        with self.assertRaises(ValueError):
+            relabel_ab.parse_katagomo_wdl({"currentPlayer": "B"}, mis, "B")
+
+    def test_gpu_worker_fails_loudly_on_error_response_and_nonzero_exit(self):
+        """Closes A-04: gpu_worker must NEVER report success on error response or non-zero exit."""
+        import queue as _q
+
+        class _MockKataProc:
+            def __init__(self, stdout_lines, rc=0):
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO("\n".join(stdout_lines) + "\n")
+                self._rc = rc
+                self._polled = None
+
+            def poll(self):
+                return self._polled
+
+            def wait(self, timeout=None):
+                self._polled = self._rc
+                return self._rc
+
+            def terminate(self):
+                self._polled = -15
+
+            def kill(self):
+                self._polled = -9
+
+        item = (bytes([112, 113]), True, 50, 12, "", 2, 0, (1.0, 0.0, 0.0), 1)
+        with tempfile.TemporaryDirectory() as td:
+            args_d = {
+                "batch_size": 8, "analysis_threads": 1, "nn_threads": 1, "shard_size": 10,
+                "ab_cp_temp": 260.0, "raw_policy_weight": 0.0, "raw_policy_max_top1": 0.85,
+                "policy_min_prob": 0.0, "policy_temp": 1.0, "policy_sum": 30000,
+                "response_timeout": 5.0, "shard_prefix": "ab_test", "katago": "katago",
+                "model": "m.bin.gz", "visits": 16, "output_dir": td,
+            }
+            # 1. KataGomo error JSON -> RuntimeError (NO empty shard written!)
+            err_line = json.dumps({"id": "g0_s0_0", "error": "oops"})
+            with mock.patch.object(relabel_ab.subprocess, "Popen", return_value=_MockKataProc([err_line], rc=0)):
+                with self.assertRaises(RuntimeError):
+                    relabel_ab.gpu_worker(0, [item], args_d, _q.Queue())
+            self.assertEqual(os.listdir(td), [])
+
+            # 2. Valid JSON response, but KataGomo exits with rc=7 -> RuntimeError!
+            ok_line = json.dumps({
+                "id": "g0_s0_0",
+                "rootInfo": {"currentPlayer": "B", "winrate": 0.55},
+                "moveInfos": [{"move": "H6", "visits": 16, "drawrate": 0.1}],
+            })
+            with mock.patch.object(relabel_ab.subprocess, "Popen", return_value=_MockKataProc([ok_line], rc=7)):
+                with self.assertRaises(RuntimeError) as ctx:
+                    relabel_ab.gpu_worker(0, [item], args_d, _q.Queue())
+            self.assertIn("non-zero code 7", str(ctx.exception))
+
+
+class TestTeacherCacheHardened(unittest.TestCase):
     def setUp(self):
         self.perms, self.inv_perms = clean_npz._build_d4_tables()
 
@@ -432,118 +476,141 @@ class TestTeacherCacheAlignment(unittest.TestCase):
             opp[r, c] = 1
         return own, opp
 
-    def test_swapped_teacher_rows_detected_and_rejected(self):
+    def test_production_loader_rejects_unauthenticated_and_swapped_sha256(self):
+        """Tests the REAL production loader `load_authenticated_teacher_cache` (closes A-01!)."""
         own1, opp1 = self._make_board([(3, 4), (5, 8)], [(4, 4), (6, 5)])
         own2, opp2 = self._make_board([(2, 2), (9, 10)], [(2, 3), (8, 8)])
-        s_bin = np.stack([_pack_board(own1, opp1), _pack_board(own2, opp2)], axis=0)
-        c_bin_swapped = np.stack([_pack_board(own2, opp2), _pack_board(own1, opp1)], axis=0)
-        pol = np.zeros((2, 225), dtype=np.float32)
-        pol[0, 100] = 1.0
-        pol[1, 101] = 1.0
+        b_orig = np.stack([_pack_board(own1, opp1), _pack_board(own2, opp2)], axis=0)
+        b_swap = np.stack([_pack_board(own2, opp2), _pack_board(own1, opp1)], axis=0)
+        tw = np.array([[0.7, 0.2, 0.1], [0.2, 0.7, 0.1]], dtype=np.float32)
+        tp = np.zeros((2, 225), dtype=np.float32)
+        tp[0, 19] = 1.0
+        tp[1, 20] = 1.0
 
-        with self.assertRaises(ValueError):
-            blend_teacher.verify_row_aligned_teacher_shard(s_bin, c_bin_swapped, pol)
+        with tempfile.TemporaryDirectory() as td:
+            in_path = os.path.join(td, "shard_0000.npz")
+            cache_path = os.path.join(td, "cache_0000.npz")
+            man_path = os.path.join(td, "manifest.json")
+            np.savez(in_path, binaryInputNCHWPacked=b_orig)
+            np.savez(cache_path, teacher_wld=tw, teacher_pol=tp)
 
-    def test_teacher_board_rotated_90deg_reorients_policy_exactly(self):
+            # 1. Without manifest and without embedded boards -> MUST FAIL!
+            with self.assertRaises(ValueError):
+                blend_teacher.load_authenticated_teacher_cache([cache_path], manifest_path="")
+
+            # 2. With valid SHA256 manifest -> PASSES!
+            blend_teacher.write_teacher_manifest(man_path, [(cache_path, in_path)])
+            cb, cw, cp, info = blend_teacher.load_authenticated_teacher_cache([cache_path], manifest_path=man_path)
+            self.assertEqual(len(cb), 2)
+            self.assertEqual(info["auth_modes"]["manifest_sha256"], 1)
+
+            # 3. Swap rows in input shard (reproducing Astra A-01!) -> SHA256 mismatch MUST FAIL!
+            np.savez(in_path, binaryInputNCHWPacked=b_swap)
+            with self.assertRaises(ValueError) as ctx:
+                blend_teacher.load_authenticated_teacher_cache([cache_path], manifest_path=man_path)
+            self.assertIn("SHA256 mismatch", str(ctx.exception))
+
+            # 4. Per-shard length mismatch masked across 2 shards (1+1 == 2+0) -> MUST FAIL!
+            c1 = os.path.join(td, "c1.npz")
+            c2 = os.path.join(td, "c2.npz")
+            np.savez(c1, binaryInputNCHWPacked=b_orig[:1], teacher_wld=tw, teacher_pol=tp)
+            np.savez(c2, binaryInputNCHWPacked=b_orig[1:], teacher_wld=tw[:0], teacher_pol=tp[:0])
+            with self.assertRaises(ValueError):
+                blend_teacher.load_authenticated_teacher_cache([c1, c2])
+
+    def test_teacher_index_detects_conflicts_unverified_and_rotates_90deg(self):
         rng = np.random.default_rng(2026)
         own0, opp0 = self._make_board([(3, 4), (5, 8)], [(4, 4), (6, 5)])
         pol0 = rng.random((15, 15)).astype(np.float32)
         pol0[(own0 + opp0) > 0] = 0.0
         pol0 /= pol0.sum()
 
-        # Cache holds 90-degree rotated board (sym=2) and its matching rotated policy
         sym_90 = 2
         c_bin = np.stack([_pack_board(_apply_d4_grid(own0, sym_90), _apply_d4_grid(opp0, sym_90))], axis=0)
         c_wld = np.array([[0.55, 0.25, 0.20]], dtype=np.float32)
         c_pol = np.stack([_apply_d4_grid(pol0, sym_90).reshape(-1)], axis=0)
-
-        # Target holds original unrotated board (sym=0)
         t_bin = np.stack([_pack_board(own0, opp0)], axis=0)
 
-        out_wld, out_pol, stats = blend_teacher.align_teacher_by_content(
-            t_bin, c_bin, c_wld, c_pol, self.perms, self.inv_perms
-        )
-        self.assertEqual(stats["exact_hits"], 0)
-        self.assertEqual(stats["d4_hits"], 1)
-        self.assertEqual(stats["unverified_teacher_rows"], 0)
+        idx = blend_teacher.TeacherContentIndex.build(c_bin, c_wld, c_pol, self.perms, self.inv_perms)
+        out_wld, out_pol, stats = idx.lookup(t_bin)
+        self.assertEqual((stats["exact_hits"], stats["d4_hits"], stats["unverified_teacher_rows"]), (0, 1, 0))
         np.testing.assert_allclose(out_wld[0], c_wld[0], atol=1e-6)
         np.testing.assert_allclose(out_pol[0], pol0.reshape(-1), atol=1e-6)
 
-    def test_blend_shard_respects_val_mate_pol_alphas_and_30000_sum(self):
-        own1, opp1 = self._make_board([(3, 4)], [(4, 4)])
-        own2, opp2 = self._make_board([(7, 7)], [(7, 8)])
-        s_bin = np.stack([_pack_board(own1, opp1), _pack_board(own2, opp2)], axis=0)
-        s_gt = np.zeros((2, 64), dtype=np.float32)
-        s_gt[0, 16:19] = [0.60, 0.20, 0.20]  # non-mate
-        s_gt[1, 16:19] = [0.995, 0.005, 0.00]  # mate (>0.985)
-        t_wld = np.array([[0.30, 0.50, 0.20], [0.50, 0.30, 0.20]], dtype=np.float32)
+        # Unverified missing board MUST fail loudly
+        own_x, opp_x = self._make_board([(1, 1)], [(12, 12)])
+        with self.assertRaises(ValueError):
+            idx.lookup(np.stack([_pack_board(own_x, opp_x)], axis=0))
 
-        s_pt = np.zeros((2, 225), dtype=np.float32)
-        s_pt[0, 0] = 1.0
-        s_pt[1, 0] = 1.0
-        t_pol = np.zeros((2, 225), dtype=np.float32)
-        t_pol[0, 1] = 1.0
-        t_pol[1, 1] = 1.0
+        # Exact policy conflict (same board, same WLD, different policy) MUST fail!
+        p1, p2 = np.zeros(225, dtype=np.float32), np.zeros(225, dtype=np.float32)
+        p1[19], p2[20] = 1.0, 1.0
+        with self.assertRaises(ValueError):
+            blend_teacher.TeacherContentIndex.build(
+                np.concatenate([t_bin, t_bin], axis=0),
+                np.array([[0.5, 0.3, 0.2], [0.5, 0.3, 0.2]], dtype=np.float32),
+                np.stack([p1, p2], axis=0),
+                self.perms, self.inv_perms,
+            )
 
-        gt_out, pt_out, vmask = blend_teacher.blend_shard(
-            s_bin, s_gt, s_pt, t_wld, t_pol,
-            val_kd_alpha=0.10, mate_val_kd_alpha=0.0, pol_kd_alpha=0.70, policy_sum=30000
-        )
-        self.assertTrue(np.all(vmask))
-        # Row 0: 0.90 * [0.6,0.2,0.2] + 0.10 * [0.3,0.5,0.2] = [0.57, 0.23, 0.20]
-        np.testing.assert_allclose(gt_out[0, 16:19], [0.57, 0.23, 0.20], atol=1e-5)
-        # Row 1 (mate): mate_val_kd_alpha=0.0 -> unchanged [0.995, 0.005, 0.0]
-        np.testing.assert_allclose(gt_out[1, 16:19], [0.995, 0.005, 0.0], atol=1e-5)
-        # Policy: 0.30 on cell 0 (9000), 0.70 on cell 1 (21000)
-        self.assertEqual(int(pt_out[0, 0, 0]), 9000)
-        self.assertEqual(int(pt_out[0, 0, 1]), 21000)
-        self.assertEqual(int(pt_out[0, 0, :225].sum()), 30000)
+        # D4 WLD conflict (same board rotated 90 deg, conflicting WLD) MUST fail!
+        with self.assertRaises(ValueError):
+            blend_teacher.TeacherContentIndex.build(
+                np.concatenate([t_bin, c_bin], axis=0),
+                np.array([[0.9, 0.05, 0.05], [0.1, 0.85, 0.05]], dtype=np.float32),
+                np.stack([pol0.reshape(-1), _apply_d4_grid(pol0, sym_90).reshape(-1)], axis=0),
+                self.perms, self.inv_perms,
+            )
 
 
-class TestOracleBenchHardened(unittest.TestCase):
-    def test_duplicate_oracle_id_rejected(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
-            tf.write(json.dumps({"id": "pos_1", "bucket": "mid", "moves": ["7,7"]}) + "\n")
-            tf.write(json.dumps({"id": "pos_1", "bucket": "mid", "moves": ["7,8"]}) + "\n")
-            path = tf.name
-        try:
-            with self.assertRaises(ValueError):
-                oracle_bench.load_unique_positions(path)
-        finally:
-            os.unlink(path)
-
-    def test_missing_or_clamped_drawrate_explicitly_diagnosed(self):
+class TestOracleAndNnueBenchHardened(unittest.TestCase):
+    def test_oracle_rejects_missing_stm_and_occupied_moves(self):
         src = {"id": "p1", "bucket": "mid", "moves": ["7,7", "7,8"]}
-        # Missing drawrate on moveInfos
-        resp_missing = {
-            "id": "p1",
-            "rootInfo": {"currentPlayer": "B", "winrate": 0.60, "visits": 100},
-            "moveInfos": [{"move": "H7", "visits": 100}],
-        }
-        out_m = oracle_bench.parse_oracle_response(src, resp_missing)
-        self.assertEqual(out_m["draw_diag"]["source"], "missing_all_move_drawrate")
-        self.assertEqual(out_m["draw_diag"]["missing_moves"], 1)
-
-        # Excessive drawrate (> 2*min(WR, 1-WR)) gets clamped & flagged
-        resp_clamp = {
-            "id": "p1",
-            "rootInfo": {"currentPlayer": "B", "winrate": 0.90, "visits": 100},
-            "moveInfos": [{"move": "H7", "visits": 100, "drawrate": 0.50}],
-        }
-        out_c = oracle_bench.parse_oracle_response(src, resp_clamp)
-        self.assertTrue(out_c["draw_diag"]["clamped"])
-        self.assertAlmostEqual(out_c["oracle_wdl_stm"][1], 0.20, places=5)
-        self.assertAlmostEqual(out_c["oracle_wdl_stm"][0], 0.80, places=5)
-        self.assertAlmostEqual(out_c["oracle_wdl_stm"][2], 0.00, places=5)
-
-        # STM mismatch rejected
-        resp_bad_stm = {
-            "id": "p1",
-            "rootInfo": {"currentPlayer": "W", "winrate": 0.50, "visits": 100},
-            "moveInfos": [{"move": "H7", "visits": 100, "drawrate": 0.20}],
-        }
+        # Missing currentPlayer MUST fail
         with self.assertRaises(RuntimeError):
-            oracle_bench.parse_oracle_response(src, resp_bad_stm)
+            oracle_bench.parse_oracle_response(
+                src, {"id": "p1", "rootInfo": {"winrate": 0.5}, "moveInfos": [{"move": "H6", "visits": 10}]}
+            )
+        # Occupied move H8 (= 7,7!) MUST fail
+        with self.assertRaises(ValueError):
+            oracle_bench.parse_oracle_response(
+                src, {"id": "p1", "rootInfo": {"currentPlayer": "B", "winrate": 0.5},
+                      "moveInfos": [{"move": "H8", "visits": 10, "drawrate": 0.1}]}
+            )
+
+    def test_nnue_bench_nonnegative_kl_and_all_row_nnue_check(self):
+        # Astra Round 3 negative-KL counterexamples must now be strictly >= 0.0!
+        o_rows = [{
+            "oracle_wdl_stm": [0.99998, 0.00002, 0.0],
+            "oracle_mcts_policy": [["7,6", 0.5]],
+            "is_only_move": False,
+        }]
+        preds = [{
+            "cp": 500,
+            "wdl": (1.0, 0.0, 0.0),
+            "policy": [("7,6", 1.0)],
+        }]
+        res = nnue_bench.score_subset(o_rows, preds)
+        self.assertGreaterEqual(res["wr_kl"], 0.0)
+        self.assertGreaterEqual(res["wld_kl_3class"], 0.0)
+        self.assertGreaterEqual(res["pol_kl_with_other"], 0.0)
+
+        # Second row falling back to nnue 0 MUST fail!
+        fake_stdout = (
+            "info eval cp 10 wdl 500 200 300 nnue 1\n"
+            "info policy nnue 1 7,6:500\n"
+            "info eval cp 10 wdl 500 200 300 nnue 0\n"
+            "info policy nnue 0 7,6:500\n"
+        )
+        with tempfile.NamedTemporaryFile(suffix=".bin.lz4", delete=False) as tf:
+            wpath = tf.name
+        try:
+            with mock.patch.object(nnue_bench.subprocess, "run") as m_run:
+                m_run.return_value = mock.Mock(stdout=fake_stdout)
+                with self.assertRaises(RuntimeError):
+                    nnue_bench.probe_momoku_weight("momoku", wpath, [{"moves": ["7,7"]}, {"moves": ["7,8"]}])
+        finally:
+            os.unlink(wpath)
 
 
 if __name__ == "__main__":

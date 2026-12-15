@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """High-throughput persistent-process Momoku Alpha-Beta selfplay datagen.
 
-Designed for multi-core CPU servers (e.g., 64-core EPYC AVX512_VNNI).
-Each worker keeps persistent Momoku UCI processes alive (zero weight reload
-or process-spawn overhead), verifies NNUE activation on startup via `eval` +
-`policy` probes, plays games from a calibrated SGF opening pool with optional
-top-K policy perturbation, and emits gzipped JSONL v2 shards containing full
-move sequences + exact/bound search metadata.
+Hardened v8 guarantees:
+  - Refuses classical/empty/`<internal>` weights unless `--allow-classical` is explicitly set.
+  - Startup NNUE probe enforces `info eval ... nnue 1` AND `info policy nnue 1`.
+  - Cross-platform per-command read timeout (via background stdout reader thread) so a hung
+    engine triggers TimeoutError + process kill + error budget enforcement instead of hanging.
+  - Exact vs bound vs malformed score tracking: `info string` & `multipv > 1` ignored; missing
+    score OR newer malformed/degenerate score (e.g. `mate 0`) invalidates stale exact scores
+    (`bound="?"`, `draw_eligible=False`).
+  - Only `bd == ""` (`draw_eligible=True`) advances `draw_score`; `"E"`, `"L"`, `"U"`, `"?"`, `"P"`
+    all reset `consec_draw = 0`.
 """
 
 import argparse
@@ -16,10 +20,12 @@ import hashlib
 import json
 import multiprocessing as mp
 import os
+import queue
 import random
 import re
 import signal
 import subprocess
+import threading
 import time
 from datetime import datetime
 
@@ -51,13 +57,12 @@ def load_sgf_openings(openings_dir: str) -> list[list[str]]:
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
             txt = f.read()
         file_openings = []
-        # 1. KataGomo multi-branch setup format: (;AB[lh][ni][gd]AW[nh][mj]PL[W])
         for ab_s, aw_s, pl in SGF_SETUP_RE.findall(txt):
             blacks = [f"{ord(x) - ord('a')},{ord(y) - ord('a')}" for x, y in SGF_COORD_RE.findall(ab_s)]
             whites = [f"{ord(x) - ord('a')},{ord(y) - ord('a')}" for x, y in SGF_COORD_RE.findall(aw_s)]
             if len(blacks) == len(whites) + 1:
                 if pl == "B":
-                    continue  # parity conflict with alternating play
+                    continue
                 seq = []
                 for b, w in zip(blacks, whites):
                     seq.append(b)
@@ -66,13 +71,12 @@ def load_sgf_openings(openings_dir: str) -> list[list[str]]:
                 file_openings.append(seq)
             elif len(blacks) == len(whites):
                 if pl == "W":
-                    continue  # parity conflict with alternating play
+                    continue
                 seq = []
                 for b, w in zip(blacks, whites):
                     seq.append(b)
                     seq.append(w)
                 file_openings.append(seq)
-        # 2. Per-file fallback: line-by-line ;B[..];W[..]
         if not file_openings:
             for line in txt.splitlines():
                 mvs = SGF_MOVE_RE.findall(line)
@@ -101,8 +105,8 @@ def check_five(board: list[int], x: int, y: int, color: int) -> bool:
 def parse_uci_info_line(line: str) -> dict | None:
     """Parse a UCI search `info` line, ignoring `info string` and `multipv > 1`.
 
-    Preserves score type (`cp` vs `mate`), raw mate plies/moves, bound
-    (`lowerbound`/`upperbound`/None), depth, seldepth, and first PV move.
+    Preserves `has_score_token` so a newer line containing an invalid/degenerate score
+    (such as `score mate 0` or unparseable score) explicitly downgrades any earlier exact record.
     """
     s = line.strip()
     if not s.startswith("info "):
@@ -115,6 +119,7 @@ def parse_uci_info_line(line: str) -> dict | None:
         "depth": None,
         "seldepth": None,
         "multipv": 1,
+        "has_score_token": False,
         "score": None,
         "score_kind": None,
         "raw_mate": None,
@@ -145,30 +150,33 @@ def parse_uci_info_line(line: str) -> dict | None:
             except ValueError:
                 pass
             i += 2
-        elif tok == "score" and i + 2 < n:
-            kind = toks[i + 1]
-            try:
-                val = int(toks[i + 2])
-                if kind == "cp":
-                    out["score"] = val
-                    out["score_kind"] = "cp"
-                elif kind == "mate":
-                    out["score_kind"] = "mate"
-                    out["raw_mate"] = val
-                    if val > 0:
-                        out["score"] = 32000 - abs(val)
-                    elif val < 0:
-                        out["score"] = -(32000 - abs(val))
-                    else:
-                        # mate 0 is terminal/degenerate: do not fabricate a signed winning/losing score
-                        out["score"] = None
-            except ValueError:
-                pass
-            if i + 3 < n and toks[i + 3] in ("lowerbound", "upperbound"):
-                out["bound"] = toks[i + 3]
-                i += 4
+        elif tok == "score":
+            out["has_score_token"] = True
+            if i + 2 < n:
+                kind = toks[i + 1]
+                try:
+                    val = int(toks[i + 2])
+                    if kind == "cp":
+                        out["score"] = val
+                        out["score_kind"] = "cp"
+                    elif kind == "mate":
+                        out["score_kind"] = "mate"
+                        out["raw_mate"] = val
+                        if val > 0:
+                            out["score"] = 32000 - abs(val)
+                        elif val < 0:
+                            out["score"] = -(32000 - abs(val))
+                        else:
+                            out["score"] = None
+                except ValueError:
+                    out["score"] = None
+                if i + 3 < n and toks[i + 3] in ("lowerbound", "upperbound"):
+                    out["bound"] = toks[i + 3]
+                    i += 4
+                else:
+                    i += 3
             else:
-                i += 3
+                i += 1
         elif tok == "pv" and i + 1 < n:
             out["pv_first"] = toks[i + 1]
             break
@@ -181,19 +189,37 @@ def parse_uci_info_line(line: str) -> dict | None:
 
 
 class PersistentMomoku:
-    """Thin persistent UCI wrapper around a single Momoku process."""
+    """Thin persistent UCI wrapper around a single Momoku process with read timeouts."""
 
-    def __init__(self, engine_bin: str, nnue_path: str, hash_mb: int = 32, verify_nnue: bool = True):
+    def __init__(
+        self,
+        engine_bin: str,
+        nnue_path: str,
+        hash_mb: int = 32,
+        verify_nnue: bool = True,
+        allow_classical: bool = False,
+        cmd_timeout: float = 60.0,
+    ):
         self.engine_bin = engine_bin
         self.nnue_path = nnue_path
         self.hash_mb = hash_mb
         self.verify_nnue = verify_nnue
+        self.allow_classical = allow_classical
+        self.cmd_timeout = float(cmd_timeout)
         self.proc = None
+        self._line_q: queue.Queue[str | None] | None = None
+        self._reader_thread: threading.Thread | None = None
         self.startup_probe: dict = {}
         self._start()
 
     def _start(self):
-        if self.nnue_path and self.nnue_path != "<internal>" and not os.path.isfile(self.nnue_path):
+        is_classical = (not self.nnue_path) or (self.nnue_path in ("<internal>", "default"))
+        if is_classical and not self.allow_classical:
+            raise ValueError(
+                f"Refusing classical/unweighted NNUEFile={self.nnue_path!r}. "
+                f"Provide a real .bin.lz4 weight path or pass --allow-classical explicitly."
+            )
+        if not is_classical and not os.path.isfile(self.nnue_path):
             raise FileNotFoundError(f"NNUE weight file not found: {self.nnue_path}")
 
         self.proc = subprocess.Popen(
@@ -204,6 +230,20 @@ class PersistentMomoku:
             text=True,
             bufsize=1,
         )
+        self._line_q = queue.Queue()
+
+        def _reader(stream, q):
+            try:
+                for ln in stream:
+                    q.put(ln)
+            finally:
+                q.put(None)
+
+        self._reader_thread = threading.Thread(
+            target=_reader, args=(self.proc.stdout, self._line_q), daemon=True
+        )
+        self._reader_thread.start()
+
         self._send("uci")
         self._read_until("uciok")
         self._send("setoption name Threads value 1")
@@ -213,8 +253,25 @@ class PersistentMomoku:
         self._send("isready")
         init_lines = self._read_until("readyok")
 
-        if self.verify_nnue and self.nnue_path and self.nnue_path != "<internal>":
+        if self.verify_nnue and not is_classical:
             self.startup_probe = self._verify_nnue_active(init_lines)
+
+    def _readline_timeout(self) -> str:
+        # Support direct mock `self.proc` in unit tests when `_line_q` is not initialized
+        if getattr(self, "_line_q", None) is None:
+            line = self.proc.stdout.readline()
+            if not line:
+                raise RuntimeError("Momoku process exited unexpectedly")
+            return line
+        timeout = getattr(self, "cmd_timeout", 60.0)
+        try:
+            line = self._line_q.get(timeout=timeout)
+        except queue.Empty as exc:
+            self.close()
+            raise TimeoutError(f"Momoku process timed out after {timeout:.1f}s waiting for output") from exc
+        if line is None:
+            raise RuntimeError("Momoku process exited unexpectedly")
+        return line
 
     def _verify_nnue_active(self, init_lines: list[str] | None = None) -> dict:
         """Probe `eval` and `policy` on a known board and assert `nnue 1` on both."""
@@ -249,9 +306,7 @@ class PersistentMomoku:
     def _read_until(self, token: str) -> list[str]:
         collected = []
         while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                raise RuntimeError("Momoku process exited unexpectedly")
+            line = self._readline_timeout()
             s = line.strip()
             if s == token:
                 return collected
@@ -267,9 +322,7 @@ class PersistentMomoku:
         self._send(pos)
         self._send("policy")
         while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                raise RuntimeError("Momoku exited during policy")
+            line = self._readline_timeout()
             s = line.strip()
             if s.startswith("info policy "):
                 toks = s.split()[4:]
@@ -281,19 +334,7 @@ class PersistentMomoku:
                 return out
 
     def search_nodes(self, moves: list[str], nodes: int) -> dict:
-        """Run a fixed-node search and return atomic exact-vs-bound score metadata.
-
-        Invariants:
-          - If no valid score line is received before `bestmove`, returns `bound="?"`
-            (`UNKNOWN`), `draw_eligible=False`, never fabricating an exact `0 cp`.
-          - Only an unbounded score line whose `pv_first == bestmove` and `depth > 0`
-            produces `bound=""` and `draw_eligible=True`.
-          - If the latest score line is a `lowerbound`/`upperbound` (or mismatched/missing PV),
-            looks up the latest atomic exact record in `exact_by_pv[bestmove]` as diagnostic
-            fallback `bound="E"` with `draw_eligible=False`; otherwise returns `"L"`/`"U"`/`"?"`
-            with `draw_eligible=False`.
-          - Never mixes `depth` from a fallback record with `seldepth` from a later record.
-        """
+        """Run a fixed-node search and return atomic exact-vs-bound score metadata."""
         pos = "position startpos moves " + " ".join(moves) if moves else "position startpos"
         self._send(pos)
         self._send(f"go nodes {nodes}")
@@ -302,25 +343,36 @@ class PersistentMomoku:
         exact_by_pv: dict[str, dict] = {}
 
         while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                raise RuntimeError("Momoku exited during go nodes")
+            line = self._readline_timeout()
             s = line.strip()
             if s.startswith("info "):
                 parsed = parse_uci_info_line(s)
-                if parsed is not None and parsed["score"] is not None:
-                    rec = {
-                        "depth": parsed["depth"] if parsed["depth"] is not None else 0,
-                        "seldepth": parsed["seldepth"] if parsed["seldepth"] is not None else 0,
-                        "score": parsed["score"],
-                        "score_kind": parsed["score_kind"],
-                        "raw_mate": parsed["raw_mate"],
-                        "bound": parsed["bound"],
-                        "pv_first": parsed["pv_first"],
-                    }
-                    last_record = rec
-                    if rec["bound"] is None and rec["pv_first"] is not None and rec["depth"] > 0:
-                        exact_by_pv[rec["pv_first"]] = rec
+                if parsed is not None and parsed["has_score_token"]:
+                    if parsed["score"] is None:
+                        # Newer line explicitly had a score token that was invalid/degenerate (e.g. mate 0):
+                        # downgrade last_record so a stale shallower exact cannot survive as final exact!
+                        last_record = {
+                            "depth": parsed["depth"] if parsed["depth"] is not None else 0,
+                            "seldepth": parsed["seldepth"] if parsed["seldepth"] is not None else 0,
+                            "score": None,
+                            "score_kind": parsed["score_kind"] or "INVALID",
+                            "raw_mate": parsed["raw_mate"],
+                            "bound": "invalid",
+                            "pv_first": parsed["pv_first"],
+                        }
+                    else:
+                        rec = {
+                            "depth": parsed["depth"] if parsed["depth"] is not None else 0,
+                            "seldepth": parsed["seldepth"] if parsed["seldepth"] is not None else 0,
+                            "score": parsed["score"],
+                            "score_kind": parsed["score_kind"],
+                            "raw_mate": parsed["raw_mate"],
+                            "bound": parsed["bound"],
+                            "pv_first": parsed["pv_first"],
+                        }
+                        last_record = rec
+                        if rec["bound"] is None and rec["pv_first"] is not None and rec["depth"] > 0:
+                            exact_by_pv[rec["pv_first"]] = rec
             elif s.startswith("bestmove "):
                 bm = s.split()[1]
                 if last_record is None:
@@ -341,7 +393,8 @@ class PersistentMomoku:
 
                 fb = exact_by_pv.get(bm)
                 if (
-                    last_record["bound"] is None
+                    last_record["score"] is not None
+                    and last_record["bound"] is None
                     and last_record["pv_first"] == bm
                     and last_record["depth"] > 0
                 ):
@@ -352,23 +405,22 @@ class PersistentMomoku:
                     eff = fb
                     eff_bound = "E"
                     draw_eligible = False
-                elif last_record["bound"] == "lowerbound":
+                elif last_record["score"] is not None and last_record["bound"] == "lowerbound":
                     eff = last_record
                     eff_bound = "L"
                     draw_eligible = False
-                elif last_record["bound"] == "upperbound":
+                elif last_record["score"] is not None and last_record["bound"] == "upperbound":
                     eff = last_record
                     eff_bound = "U"
                     draw_eligible = False
                 else:
-                    # Unbounded line with missing/mismatched PV or depth<=0 and no matching exact fallback
                     eff = last_record
                     eff_bound = "?"
                     draw_eligible = False
 
                 return {
                     "move": bm,
-                    "score": eff["score"],
+                    "score": eff["score"] if eff["score"] is not None else 0,
                     "depth": eff["depth"],
                     "seldepth": eff["seldepth"],
                     "bound": eff_bound,
@@ -389,6 +441,7 @@ class PersistentMomoku:
             except Exception:
                 try:
                     self.proc.kill()
+                    self.proc.wait(timeout=3)
                 except Exception:
                     pass
             self.proc = None
@@ -501,9 +554,6 @@ def play_one_game(
             end_reason = "five"
             break
 
-        # Strict draw adjudication: ONLY current exact scores (`bd == ""`, `draw_eligible == True`)
-        # advance `consec_draw`. Any unresolved bound ("L"/"U"), shallow fallback ("E"), missing
-        # score ("?"), or perturbed move ("P") immediately resets `consec_draw`.
         if not did_perturb and draw_eligible and bd == "" and len(moves) >= draw_min_ply and abs(sc) <= draw_max_cp:
             consec_draw += 1
             if consec_draw >= draw_consec:
@@ -514,12 +564,11 @@ def play_one_game(
             consec_draw = 0
 
         if len(moves) >= draw_max_ply:
-            # Check both effective and raw score so shallow 0 cp fallback never hides a deep mate/decisive bound
             peak_abs = max(abs(sc), abs(raw_sc) if raw_sc is not None else 0)
             if peak_abs >= 20000:
-                pass  # play out forced mate
+                pass
             elif peak_abs >= 300 and len(moves) < draw_grace_max_ply:
-                pass  # grace period for decisive eval
+                pass
             else:
                 winner = "D"
                 end_reason = "draw_cap"
@@ -555,9 +604,17 @@ def worker_loop(
     stop_epoch = args_dict["stop_epoch"]
     cand_label = args_dict["cand_label"]
     max_consec_errors = args_dict["max_consec_errors"]
+    allow_classical = bool(args_dict["allow_classical"])
+    cmd_timeout = float(args_dict["cmd_timeout"])
 
-    eng_a = PersistentMomoku(args_dict["engine"], w_a, hash_mb=args_dict["hash_mb"])
-    eng_b = eng_a if (w_a == w_b) else PersistentMomoku(args_dict["engine"], w_b, hash_mb=args_dict["hash_mb"])
+    eng_a = PersistentMomoku(
+        args_dict["engine"], w_a, hash_mb=args_dict["hash_mb"],
+        allow_classical=allow_classical, cmd_timeout=cmd_timeout,
+    )
+    eng_b = eng_a if (w_a == w_b) else PersistentMomoku(
+        args_dict["engine"], w_b, hash_mb=args_dict["hash_mb"],
+        allow_classical=allow_classical, cmd_timeout=cmd_timeout,
+    )
 
     buf = []
     shard_idx = 0
@@ -613,8 +670,14 @@ def worker_loop(
                 eng_a.close()
                 if eng_b is not eng_a:
                     eng_b.close()
-                eng_a = PersistentMomoku(args_dict["engine"], w_a, hash_mb=args_dict["hash_mb"])
-                eng_b = eng_a if (w_a == w_b) else PersistentMomoku(args_dict["engine"], w_b, hash_mb=args_dict["hash_mb"])
+                eng_a = PersistentMomoku(
+                    args_dict["engine"], w_a, hash_mb=args_dict["hash_mb"],
+                    allow_classical=allow_classical, cmd_timeout=cmd_timeout,
+                )
+                eng_b = eng_a if (w_a == w_b) else PersistentMomoku(
+                    args_dict["engine"], w_b, hash_mb=args_dict["hash_mb"],
+                    allow_classical=allow_classical, cmd_timeout=cmd_timeout,
+                )
                 continue
 
             if rec is None:
@@ -646,13 +709,15 @@ def main():
     ap.add_argument("--official-weight", required=True)
     ap.add_argument("--cand-weight", default="")
     ap.add_argument("--cand-label", default="cand", help="Label for candidate weight in matchup metadata")
+    ap.add_argument("--allow-classical", action="store_true", default=False, help="Explicitly permit classical/unweighted eval")
     ap.add_argument("--output-dir", required=True)
-    ap.add_argument("--overwrite", action="store_true", default=False, help="Allow writing into non-empty output-dir")
+    ap.add_argument("--overwrite", action="store_true", default=False, help="Remove existing shards in output-dir before running")
     ap.add_argument("--workers", type=int, default=60)
     ap.add_argument("--frac-off-vs-off", type=float, default=0.55)
     ap.add_argument("--frac-off-vs-cand", type=float, default=0.35)
     ap.add_argument("--nodes", type=int, default=50000)
     ap.add_argument("--hash-mb", type=int, default=32)
+    ap.add_argument("--cmd-timeout", type=float, default=60.0, help="Per-UCI-command timeout in seconds")
     ap.add_argument("--perturb-prob", type=float, default=0.10)
     ap.add_argument("--perturb-max-ply", type=int, default=28)
     ap.add_argument("--perturb-topk", type=int, default=4)
@@ -669,6 +734,11 @@ def main():
     ap.add_argument("--seed", type=int, default=20261215)
     args = ap.parse_args()
 
+    if args.workers <= 0:
+        raise ValueError(f"--workers must be > 0, got {args.workers}")
+    if args.frac_off_vs_off < 0 or args.frac_off_vs_cand < 0 or (args.frac_off_vs_off + args.frac_off_vs_cand) > 1.0 + 1e-6:
+        raise ValueError("frac_off_vs_off + frac_off_vs_cand must be in [0, 1]")
+
     os.makedirs(args.output_dir, exist_ok=True)
     existing = sorted(glob.glob(os.path.join(args.output_dir, "w*_s*.jsonl.gz")))
     if existing and not args.overwrite:
@@ -677,16 +747,23 @@ def main():
             f"Pass --overwrite or use a fresh output directory."
         )
 
-    # Pre-flight NNUE verification before launching workers
     probe_results = {}
     for name, wpath in [("official", args.official_weight)] + ([("cand", args.cand_weight)] if args.cand_weight else []):
-        eng = PersistentMomoku(args.engine, wpath, hash_mb=args.hash_mb, verify_nnue=True)
+        eng = PersistentMomoku(
+            args.engine, wpath, hash_mb=args.hash_mb, verify_nnue=True,
+            allow_classical=args.allow_classical, cmd_timeout=args.cmd_timeout,
+        )
         probe_results[name] = {
             "weight_path": wpath,
             "weight_sha256": _file_sha256(wpath),
             "probe": eng.startup_probe,
         }
         eng.close()
+
+    # Only clear stale shards AFTER startup probes pass
+    if existing and args.overwrite:
+        for old_f in existing:
+            os.remove(old_f)
 
     openings = load_sgf_openings(args.openings_dir)
     print(f"[{datetime.now().strftime('%F %T')}] Loaded {len(openings):,} openings from {args.openings_dir}", flush=True)
@@ -695,14 +772,15 @@ def main():
     if not args.cand_weight:
         roles = [("off_vs_off", args.official_weight, args.official_weight)] * args.workers
     else:
-        n_oo = max(1, int(round(args.workers * args.frac_off_vs_off)))
-        n_oc = max(0, int(round(args.workers * args.frac_off_vs_cand)))
-        n_cc = max(0, args.workers - n_oo - n_oc)
+        n_oo = min(args.workers, max(1, int(round(args.workers * args.frac_off_vs_off))))
+        n_oc = min(args.workers - n_oo, max(0, int(round(args.workers * args.frac_off_vs_cand))))
+        n_cc = args.workers - n_oo - n_oc
         roles = (
             [("off_vs_off", args.official_weight, args.official_weight)] * n_oo
             + [(f"off_vs_{cl}", args.official_weight, args.cand_weight)] * n_oc
             + [(f"{cl}_vs_{cl}", args.cand_weight, args.cand_weight)] * n_cc
         )
+    assert len(roles) == args.workers
 
     role_counts = {}
     for r, _, _ in roles:
@@ -759,7 +837,7 @@ def main():
                 _, wid, emsg = msg
                 err_cnt += 1
                 print(f"[{datetime.now().strftime('%F %T')}] WARN worker {wid} error: {emsg}", flush=True)
-        except Exception:
+        except queue.Empty:
             pass
 
         tot_g = sum(w_games)
@@ -792,6 +870,7 @@ def main():
     tot_p = sum(w_plies)
     summary = {
         "record_version": RECORD_VERSION,
+        "allow_classical": args.allow_classical,
         "finished_at": datetime.now().strftime("%F %T"),
         "elapsed_s": round(dt, 1),
         "engine_sha256": _file_sha256(args.engine),

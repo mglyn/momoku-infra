@@ -1,5 +1,5 @@
 diff --git a/model/layers/convolution.py b/model/layers/convolution.py
-index 2cb6239..77cad0f 100644
+index 2cb6239..a9edabe 100644
 --- a/model/layers/convolution.py
 +++ b/model/layers/convolution.py
 @@ -140,6 +140,7 @@ class Conv2dBlock(nn.Module):
@@ -10,13 +10,14 @@ index 2cb6239..77cad0f 100644
      ):
          super(Conv2dBlock, self).__init__()
          assert pad_type in [
-@@ -163,6 +164,15 @@ class Conv2dBlock(nn.Module):
+@@ -163,6 +164,16 @@ class Conv2dBlock(nn.Module):
              padding_mode=pad_type,
              weight_scale=weight_scale,
          )
 +        self.d4_symmetric = bool(d4_symmetric)
 +        if self.d4_symmetric:
 +            assert self.conv.kernel_size == (3, 3), f"d4_symmetric requires 3x3 kernel, got {self.conv.kernel_size}"
++            assert self.conv.padding_mode == "zeros", f"d4_symmetric requires zero padding, got {self.conv.padding_mode}"
 +            # Learn only 3 D4-invariant parameters per channel: [center, edge, corner],
 +            # initialized directly from the standard kaiming_normal * weight_scale 3x3 kernel.
 +            init_w = self.conv.weight.detach()
@@ -26,7 +27,7 @@ index 2cb6239..77cad0f 100644
  
          self.quant = quant
          if quant:
-@@ -184,6 +194,18 @@ class Conv2dBlock(nn.Module):
+@@ -184,6 +195,18 @@ class Conv2dBlock(nn.Module):
                  )
              )
  
@@ -45,7 +46,7 @@ index 2cb6239..77cad0f 100644
      def _erode_mask(self, mask: Tensor) -> Tensor:
          _, _, h_in, w_in = mask.shape
          p, d, k, s = self.conv.padding, self.conv.dilation, self.conv.kernel_size, self.conv.stride
-@@ -202,7 +224,7 @@ class Conv2dBlock(nn.Module):
+@@ -202,7 +225,7 @@ class Conv2dBlock(nn.Module):
                  x = self.activation(x)
          if self.quant:
              x = fake_quant(x, self.input_quant_scale, num_bits=self.input_quant_bits)
@@ -54,7 +55,7 @@ index 2cb6239..77cad0f 100644
              b = self.conv.bias
              if b is not None:
                  b = fake_quant(b, self.bias_quant_scale, num_bits=self.bias_quant_bits)
-@@ -257,7 +279,18 @@ class Conv2dBlock(nn.Module):
+@@ -257,7 +280,18 @@ class Conv2dBlock(nn.Module):
                      x, w, b, self.conv.stride, self.conv.padding, self.conv.dilation, self.conv.groups
                  )
          else:
@@ -160,7 +161,7 @@ index bcdb750..963428a 100644
          if self.fix_direction_order:
              weight_func_map = [
 diff --git a/model/layers/linear.py b/model/layers/linear.py
-index cb14f6c..2c50cc9 100644
+index cb14f6c..11550cf 100644
 --- a/model/layers/linear.py
 +++ b/model/layers/linear.py
 @@ -1,5 +1,6 @@
@@ -223,12 +224,15 @@ index cb14f6c..2c50cc9 100644
              if self.fc.bias is not None:
                  b = fake_quant(
                      self.fc.bias,
-@@ -82,7 +113,7 @@ class LinearBlock(nn.Module):
+@@ -82,7 +113,10 @@ class LinearBlock(nn.Module):
              else:
                  out = F.linear(x, w)
          else:
 -            out = self.fc(x)
-+            out = F.linear(x, weight, self.fc.bias)
++            if self.shared_quad_dim > 0:
++                out = F.linear(x, weight, self.fc.bias)
++            else:
++                out = self.fc(x)
  
          if self.norm:
              out = self.norm(out)
@@ -381,7 +385,7 @@ index 7969edd..b99c245 100644
              "value_linear.2.fc.weight",
          ]
 diff --git a/model/mixnet_vq.py b/model/mixnet_vq.py
-index 70ec6ef..34ab813 100644
+index 70ec6ef..144613a 100644
 --- a/model/mixnet_vq.py
 +++ b/model/mixnet_vq.py
 @@ -1,5 +1,6 @@
@@ -474,16 +478,39 @@ index 70ec6ef..34ab813 100644
  
      def configure_compilation(self, compile_fn):
          """Compile the rotation STE with a VQ-specific Dynamo policy."""
-@@ -105,6 +175,8 @@ class LineFeatureVQMixin:
+@@ -105,6 +175,18 @@ class LineFeatureVQMixin:
          batch_size, num_directions, dim_feature, H, W = feature.shape
          feature = feature.permute(0, 1, 3, 4, 2).reshape(-1, dim_feature)  # [B*D*H*W, dim_feature]
          line_encoding = line_encoding.reshape(-1)  # [B*D*H*W]
 +        if getattr(self, "hard_d4_symmetry", False):
-+            line_encoding = torch.minimum(line_encoding, self._rev_line_encoding[line_encoding.long()])
++            if line_encoding.is_floating_point():
++                raise TypeError(f"line_encoding must be an integer tensor, got {line_encoding.dtype}")
++            if line_encoding.numel() > 0:
++                le_min = int(line_encoding.min().item())
++                le_max = int(line_encoding.max().item())
++                if le_min < 0 or le_max >= NUM_LINE_ENCODINGS:
++                    raise ValueError(
++                        f"line_encoding out of valid range [0, {NUM_LINE_ENCODINGS}): min={le_min}, max={le_max}"
++                    )
++            rev_lut = self._rev_line_encoding.to(device=line_encoding.device)
++            line_encoding = torch.minimum(line_encoding, rev_lut[line_encoding.long()])
  
          # remove duplicate line encoding and only keep the unique encodings
          line_encoding_unique, inverse_indices = torch.unique(
-@@ -282,6 +354,7 @@ class Mix9sVQNet(LineFeatureVQMixin, Mix9sNet):
+@@ -148,7 +230,11 @@ class LineFeatureVQMixin:
+         # line_encoding_unique.shape == [num_unique]
+         # inverse_indices.shape      == [N]   (N = batch_size*num_directions*H*W)
+         N = inverse_indices.numel()
+-        if self._cached_positions is None or self._cached_positions.shape[0] != N:
++        if (
++            self._cached_positions is None
++            or self._cached_positions.shape[0] != N
++            or self._cached_positions.device != feature.device
++        ):
+             self._cached_positions = torch.arange(N, device=feature.device)
+ 
+         # start with something larger than any real position
+@@ -282,6 +368,7 @@ class Mix9sVQNet(LineFeatureVQMixin, Mix9sNet):
          input_type="basicns",
          codebook_size=16384,
          num_codebooks=1,
@@ -491,7 +518,7 @@ index 70ec6ef..34ab813 100644
          **vq_kwargs,
      ):
          super().__init__(
-@@ -291,8 +364,35 @@ class Mix9sVQNet(LineFeatureVQMixin, Mix9sNet):
+@@ -291,8 +378,35 @@ class Mix9sVQNet(LineFeatureVQMixin, Mix9sNet):
              dim_value=dim_value,
              dim_dwconv=dim_dwconv,
              input_type=input_type,
@@ -507,7 +534,7 @@ index 70ec6ef..34ab813 100644
 +        # Keep trainer metric schema constant while codebooks finish kmeans_init
 +        # (especially important after reverse-encoding folding halves unique patterns/batch).
 +        if not self.training:
-+            return {}, {}
++            raise ValueError("Mix9sVQ evaluation requires initialized codebooks")
 +        zero = feature.new_zeros((), dtype=torch.float32)
 +        losses = {"vq": zero}
 +        outputs = {
@@ -564,7 +591,7 @@ index 4276ce0..0bac3fc 100644
          ascii_hist("value: linear1 bias", l1_bias)
          ascii_hist("value: linear2 weight", l2_weight)
 diff --git a/model/serialization/mixnet_vq.py b/model/serialization/mixnet_vq.py
-index 1ae8f19..0ad0108 100644
+index 1ae8f19..8e52b6f 100644
 --- a/model/serialization/mixnet_vq.py
 +++ b/model/serialization/mixnet_vq.py
 @@ -8,7 +8,7 @@ import torch
@@ -576,7 +603,7 @@ index 1ae8f19..0ad0108 100644
  from utils.misc_utils import ascii_hist
  
  
-@@ -165,14 +165,29 @@ class Mix9svqNetSerializer(Mix9NetSerializer):
+@@ -165,21 +165,53 @@ class Mix9svqNetSerializer(Mix9NetSerializer):
              rows = np.arange(idxs.shape[0])[:, None]  # (n, 1)
              feature_map[idxs, :] = map_table[rows, np.arange(l), :]
  
@@ -588,10 +615,21 @@ index 1ae8f19..0ad0108 100644
 -        # NOT ({-1,-2}) used as row indices, corrupting the last two (used)
 -        # encodings instead of masking the unused ones.
 -        feature_index[usage_flags == 0] = 0  # unused codebook index is set to 0
++        if any(not bool(vq.inited.item()) for vq in vq_layer.vq_modules):
++            raise ValueError(
++                f"Cannot export Mix9sVQ mapping {mapping_idx}: VQ codebook is not initialized!"
++            )
++        if not np.isfinite(feature_codebook).all():
++            raise ValueError(f"Cannot export Mix9sVQ mapping {mapping_idx}: non-finite codebook values!")
++
++        used_mask = usage_flags != 0
 +        if getattr(model, "hard_d4_symmetry", False):
 +            rev_idx, valid_rev = build_rev_line_encoding_table(self.line_length)
-+            used_mask = usage_flags != 0
++            assert np.array_equal(used_mask, valid_rev), "usage_flags mismatch vs rev_idx valid set!"
++            assert np.all(used_mask[rev_idx[used_mask]]), "rev_idx maps used encoding to unused encoding!"
 +            canon_reps = np.flatnonzero(used_mask & (np.arange(num_encoding) <= rev_idx))
++            if self.line_length == 11:
++                assert len(canon_reps) == 199290, f"Expected 199290 canonical reps, got {len(canon_reps)}"
 +            max_rev_diff = float(np.max(np.abs(feature_map[canon_reps] - feature_map[rev_idx[canon_reps]])))
 +            print(
 +                f"mapping {mapping_idx} hard_d4_symmetry export: "
@@ -614,8 +652,22 @@ index 1ae8f19..0ad0108 100644
          assert model.codebook_size <= 65536, "assume uint16 for codebook index now"
          assert feature_index.min() >= 0, "feature index should be >= 0"
          assert feature_index.max() < model.codebook_size, "feature index should be < codebook_size"
+         feature_index = feature_index.astype(np.uint16)
+ 
+         for codebook_idx in range(model.num_codebooks):
+-            index_bincount = np.bincount(feature_index[:, codebook_idx], minlength=model.codebook_size)
++            index_bincount = np.bincount(feature_index[used_mask, codebook_idx], minlength=model.codebook_size)
++            n_active_codes = int((index_bincount > 0).sum())
++            if n_active_codes <= 1:
++                raise ValueError(
++                    f"Refusing degenerate Mix9sVQ export for mapping {mapping_idx} codebook {codebook_idx}: "
++                    f"only {n_active_codes} active code(s) across {int(used_mask.sum())} valid encodings!"
++                )
+             usecount_bincount = np.bincount(index_bincount)
+ 
+             # print the distribution of feature usage count
 diff --git a/model/vq.py b/model/vq.py
-index 1388ffb..1a3a825 100644
+index 1388ffb..bc46a5e 100644
 --- a/model/vq.py
 +++ b/model/vq.py
 @@ -4,7 +4,10 @@ import torch.nn as nn
@@ -630,7 +682,7 @@ index 1388ffb..1a3a825 100644
  from torch import Tensor
  
  from .layers.linear import Linear
-@@ -110,6 +113,84 @@ def l2_norm(x: Tensor) -> Tensor:
+@@ -110,6 +113,87 @@ def l2_norm(x: Tensor) -> Tensor:
      return F.normalize(x, p=2, dim=-1, eps=1e-7)
  
  
@@ -643,64 +695,67 @@ index 1388ffb..1a3a825 100644
 +    query_chunk: int = 2048,
 +    code_chunk: int = 16384,
 +) -> Tensor:
-+    """Exact deterministic FP32 chunked argmin (autocast & TF32 disabled, lowest-ID tie-break).
++    """Exact deterministic FP32 chunked argmin with guaranteed lowest-ID tie-breaking.
 +
-+    Performs near-tie direct squared-difference refinement so matmul cancellation cannot flip
-+    close Voronoi boundaries, and works identically on GPU or CPU with zero PyKeOps dependency.
++    - L2 mode uses `torch.cdist(..., p=2.0, compute_mode='donot_use_mm_for_euclid_dist')`,
++      eliminating matmul cancellation (`||x||^2 + ||c||^2 - 2 x^T c`) completely.
++    - Cosine mode uses IEEE FP32 matmul with autocast & TF32 disabled.
++    - Both modes reject empty codebooks and non-finite inputs loudly, and break exact ties
++      deterministically in favor of the globally lowest codebook ID both within and across chunks.
 +    """
 +    n_q = x.shape[0]
 +    n_c = codebook.shape[0]
++    if n_c <= 0:
++        raise ValueError(f"Codebook must be non-empty, got shape {tuple(codebook.shape)}")
 +    device = x.device
-+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32 if device.type == "cuda" else None
-+    if device.type == "cuda":
++    if n_q == 0:
++        return torch.empty((0,), dtype=torch.long, device=device)
++
++    prev_tf32 = None
++    if use_cosine_sim and device.type == "cuda":
++        prev_tf32 = torch.backends.cuda.matmul.allow_tf32
 +        torch.backends.cuda.matmul.allow_tf32 = False
 +    try:
 +        with torch.amp.autocast(device_type=device.type, enabled=False):
-+            xf = x.detach().float()
-+            cf = codebook.detach().float()
++            xf = x.detach().float().contiguous()
++            cf = codebook.detach().float().contiguous()
++            if not _vq_all_finite_chunked(xf):
++                raise ValueError("Non-finite value detected in VQ query tensor")
++            if not _vq_all_finite_chunked(cf):
++                raise ValueError("Non-finite value detected in VQ codebook tensor")
++
 +            if use_cosine_sim:
 +                xf = l2_norm(xf)
 +                cf = l2_norm(cf)
-+            c_t = cf.t().contiguous()
-+            c_sq = None if use_cosine_sim else cf.square().sum(dim=-1)
++                c_t = cf.t().contiguous()
 +
 +            out = torch.empty((n_q,), dtype=torch.long, device=device)
 +            for qs in range(0, n_q, query_chunk):
 +                qe = min(n_q, qs + query_chunk)
 +                xq = xf[qs:qe]
-+                x_sq = None if use_cosine_sim else xq.square().sum(dim=-1, keepdim=True)
 +
 +                best_dist = torch.full((qe - qs,), float("inf"), dtype=torch.float32, device=device)
 +                best_idx = torch.zeros((qe - qs,), dtype=torch.long, device=device)
 +
 +                for cs in range(0, n_c, code_chunk):
 +                    ce = min(n_c, cs + code_chunk)
-+                    dots = torch.matmul(xq, c_t[:, cs:ce])
++                    tile_len = ce - cs
 +                    if use_cosine_sim:
-+                        dists = 1.0 - dots
++                        dists = 1.0 - torch.matmul(xq, c_t[:, cs:ce])
 +                    else:
-+                        dists = (x_sq + c_sq[cs:ce].unsqueeze(0) - 2.0 * dots).clamp_min_(0.0)
++                        dists = torch.cdist(
++                            xq, cf[cs:ce], p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
++                        )
 +
-+                    tile_min, tile_local = dists.min(dim=1)
++                    tile_min = dists.min(dim=1).values
++                    col_ids = torch.arange(tile_len, dtype=torch.long, device=device)
++                    # Deterministic lowest-ID tie-breaking inside each tile (works on CPU & CUDA)
++                    tile_local = torch.where(
++                        dists == tile_min.unsqueeze(1), col_ids.unsqueeze(0), tile_len
++                    ).min(dim=1).values
 +                    tile_idx = tile_local + cs
 +
-+                    if not use_cosine_sim:
-+                        # Refine exact squared distance for top-2 candidates per tile to eliminate
-+                        # matmul cancellation on near-ties, preserving lowest-ID tie-break.
-+                        k_ref = min(2, ce - cs)
-+                        if k_ref == 2:
-+                            _, top2_local = torch.topk(dists, k=2, dim=1, largest=False, sorted=True)
-+                            c0 = top2_local[:, 0] + cs
-+                            c1 = top2_local[:, 1] + cs
-+                            d0 = (xq - cf[c0]).square().sum(dim=-1)
-+                            d1 = (xq - cf[c1]).square().sum(dim=-1)
-+                            pick1 = (d1 < d0) | ((d1 == d0) & (c1 < c0))
-+                            tile_min = torch.where(pick1, d1, d0)
-+                            tile_idx = torch.where(pick1, c1, c0)
-+                        else:
-+                            tile_min = (xq - cf[tile_idx]).square().sum(dim=-1)
-+
-+                    # Strict `<` preserves lowest codebook ID across chunks on exact ties.
++                    # Strict `<` preserves globally lowest codebook ID across tiles on exact ties
 +                    better = tile_min < best_dist
 +                    best_dist = torch.where(better, tile_min, best_dist)
 +                    best_idx = torch.where(better, tile_idx, best_idx)
@@ -715,7 +770,7 @@ index 1388ffb..1a3a825 100644
  def squared_l2_dist(x: Tensor, y: Tensor) -> LazyTensor:
      """Compute pairwise squared L2 distances without materializing the matrix."""
      x_i = LazyTensor(x[:, None, :])  # (N, 1, dim_feature)
-@@ -275,12 +356,9 @@ def kmeans(
+@@ -275,12 +359,9 @@ def kmeans(
  
      # perform K-means iterations
      for _ in range(num_iters):
@@ -731,7 +786,7 @@ index 1388ffb..1a3a825 100644
          bins = torch.bincount(buckets, minlength=num_clusters)  # (num_clusters,)
          bins = reduce(bins, reduction="sum")  # (num_clusters,)
  
-@@ -923,16 +1001,21 @@ class VectorQuantize(nn.Module):
+@@ -923,16 +1004,21 @@ class VectorQuantize(nn.Module):
      def _search_codebook(self, x: Tensor, codebook: Tensor, *, training: bool):
          """Select codes without changing initialization, EMA, or evaluation state."""
          stochastic_search = training and self.stochastic_sampling and self.sampling_temp > 0
@@ -761,7 +816,7 @@ index 1388ffb..1a3a825 100644
          embed_indices = None
          accelerated_search_requested = (
              not stochastic_search and self.accelerated_search
-@@ -945,24 +1028,30 @@ class VectorQuantize(nn.Module):
+@@ -945,24 +1031,30 @@ class VectorQuantize(nn.Module):
          if embed_indices is None:
              if accelerated_search_requested:
                  fallback = True
@@ -801,7 +856,7 @@ index 1388ffb..1a3a825 100644
  
      @torch.compiler.disable
      def forward(self, x: Tensor, input_normalized: bool = False):
-@@ -1187,6 +1276,17 @@ class ProductVectorQuantize(nn.Module):
+@@ -1187,6 +1279,17 @@ class ProductVectorQuantize(nn.Module):
          """
          return torch.stack([vq.normalized_cluster_size for vq in self.vq_modules], dim=0)
  
