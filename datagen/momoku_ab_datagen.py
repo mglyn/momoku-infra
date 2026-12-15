@@ -256,7 +256,7 @@ class PersistentMomoku:
         if self.verify_nnue and not is_classical:
             self.startup_probe = self._verify_nnue_active(init_lines)
 
-    def _readline_timeout(self) -> str:
+    def _readline_timeout(self, deadline: float | None = None) -> str:
         # Support direct mock `self.proc` in unit tests when `_line_q` is not initialized
         if getattr(self, "_line_q", None) is None:
             line = self.proc.stdout.readline()
@@ -264,8 +264,12 @@ class PersistentMomoku:
                 raise RuntimeError("Momoku process exited unexpectedly")
             return line
         timeout = getattr(self, "cmd_timeout", 60.0)
+        rem = timeout if deadline is None else max(0.0, deadline - time.monotonic())
+        if deadline is not None and rem <= 0.0:
+            self.close()
+            raise TimeoutError(f"Momoku command exceeded total deadline ({timeout:.1f}s)")
         try:
-            line = self._line_q.get(timeout=timeout)
+            line = self._line_q.get(timeout=rem)
         except queue.Empty as exc:
             self.close()
             raise TimeoutError(f"Momoku process timed out after {timeout:.1f}s waiting for output") from exc
@@ -305,8 +309,9 @@ class PersistentMomoku:
 
     def _read_until(self, token: str) -> list[str]:
         collected = []
+        deadline = time.monotonic() + getattr(self, "cmd_timeout", 60.0)
         while True:
-            line = self._readline_timeout()
+            line = self._readline_timeout(deadline=deadline)
             s = line.strip()
             if s == token:
                 return collected
@@ -321,8 +326,9 @@ class PersistentMomoku:
         pos = "position startpos moves " + " ".join(moves) if moves else "position startpos"
         self._send(pos)
         self._send("policy")
+        deadline = time.monotonic() + getattr(self, "cmd_timeout", 60.0)
         while True:
-            line = self._readline_timeout()
+            line = self._readline_timeout(deadline=deadline)
             s = line.strip()
             if s.startswith("info policy "):
                 toks = s.split()[4:]
@@ -341,9 +347,10 @@ class PersistentMomoku:
 
         last_record: dict | None = None
         exact_by_pv: dict[str, dict] = {}
+        deadline = time.monotonic() + getattr(self, "cmd_timeout", 60.0)
 
         while True:
-            line = self._readline_timeout()
+            line = self._readline_timeout(deadline=deadline)
             s = line.strip()
             if s.startswith("info "):
                 parsed = parse_uci_info_line(s)
@@ -373,6 +380,20 @@ class PersistentMomoku:
                         last_record = rec
                         if rec["bound"] is None and rec["pv_first"] is not None and rec["depth"] > 0:
                             exact_by_pv[rec["pv_first"]] = rec
+                elif parsed is not None and parsed["pv_first"] is not None:
+                    # Deeper (or equal/unspecified-depth) PV line WITHOUT a score token downgrades any
+                    # earlier shallower exact (ordinary scoreless progress lines without `pv` are ignored).
+                    p_depth = parsed["depth"]
+                    if last_record is None or p_depth is None or p_depth >= last_record["depth"]:
+                        last_record = {
+                            "depth": p_depth if p_depth is not None else (last_record["depth"] if last_record else 0),
+                            "seldepth": parsed["seldepth"] if parsed["seldepth"] is not None else 0,
+                            "score": None,
+                            "score_kind": "UNKNOWN",
+                            "raw_mate": None,
+                            "bound": "scoreless_pv",
+                            "pv_first": parsed["pv_first"],
+                        }
             elif s.startswith("bestmove "):
                 bm = s.split()[1]
                 if last_record is None:
@@ -772,7 +793,7 @@ def main():
     if not args.cand_weight:
         roles = [("off_vs_off", args.official_weight, args.official_weight)] * args.workers
     else:
-        n_oo = min(args.workers, max(1, int(round(args.workers * args.frac_off_vs_off))))
+        n_oo = min(args.workers, max(0, int(round(args.workers * args.frac_off_vs_off))))
         n_oc = min(args.workers - n_oo, max(0, int(round(args.workers * args.frac_off_vs_cand))))
         n_cc = args.workers - n_oo - n_oc
         roles = (

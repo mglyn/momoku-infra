@@ -25,6 +25,7 @@ import argparse
 import glob
 import hashlib
 import json
+import math
 import os
 import sys
 import time
@@ -37,13 +38,16 @@ if _CLEAN_NPZ_DIR not in sys.path:
 
 from clean_npz import (  # noqa: E402
     _build_d4_tables,
+    _check_no_dir_overlap,
     canonical_board_bytes,
     d4_canonical_key_and_sym_from_packed,
     quantize_policy_largest_remainder,
     sanitize_policy_row,
     stabilizer_average_policy,
     unpack_own_opp,
+    valid_board_mask,
     valid_wld_mask,
+    validate_npz_shard_schema,
 )
 
 
@@ -88,8 +92,10 @@ def rotate_teacher_policy(
 def _validate_single_cache_shard(
     cb: np.ndarray, tw: np.ndarray, tp: np.ndarray, label: str
 ) -> None:
-    if cb.ndim != 3 or cb.shape[1:] != (3, 29):
-        raise ValueError(f"Teacher cache shard {label}: bad board shape {cb.shape}, expected (N, 3, 29)")
+    if cb.dtype != np.uint8 or cb.ndim != 3 or cb.shape[1:] != (3, 29):
+        raise ValueError(
+            f"Teacher cache shard {label}: bad board dtype/shape ({cb.dtype}, {cb.shape}), expected uint8 (N, 3, 29)"
+        )
     if tw.ndim != 2 or tw.shape[1] != 3:
         raise ValueError(f"Teacher cache shard {label}: bad teacher_wld shape {tw.shape}, expected (N, 3)")
     if tp.ndim != 2 or tp.shape[1] != 225:
@@ -100,6 +106,37 @@ def _validate_single_cache_shard(
         )
     if len(cb) == 0:
         raise ValueError(f"Teacher cache shard {label} is empty (0 rows)")
+    ok_mask = valid_board_mask(cb)
+    if not np.all(ok_mask):
+        bad = int(np.flatnonzero(~ok_mask)[0])
+        raise ValueError(f"Teacher cache shard {label}: incomplete 225-bit board mask at row {bad}")
+    overlap = (cb[:, 1, :] & cb[:, 2, :]).sum(axis=1) > 0
+    if np.any(overlap):
+        bad = int(np.flatnonzero(overlap)[0])
+        raise ValueError(f"Teacher cache shard {label}: overlapping own/opp stones at row {bad}")
+
+
+def _validate_blend_params(
+    val_kd_alpha: float,
+    mate_val_kd_alpha: float,
+    pol_kd_alpha: float,
+    policy_min_prob: float,
+    policy_temp: float,
+    policy_sum: int,
+) -> None:
+    for name, val in (
+        ("val_kd_alpha", val_kd_alpha),
+        ("mate_val_kd_alpha", mate_val_kd_alpha),
+        ("pol_kd_alpha", pol_kd_alpha),
+    ):
+        if not (isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and 0.0 <= float(val) <= 1.0):
+            raise ValueError(f"{name} must be finite in [0, 1], got {val!r}")
+    if not (isinstance(policy_min_prob, (int, float)) and not isinstance(policy_min_prob, bool) and math.isfinite(policy_min_prob) and 0.0 <= float(policy_min_prob) < 1.0):
+        raise ValueError(f"policy_min_prob must be finite in [0, 1), got {policy_min_prob!r}")
+    if not (isinstance(policy_temp, (int, float)) and not isinstance(policy_temp, bool) and math.isfinite(policy_temp) and float(policy_temp) > 0.0):
+        raise ValueError(f"policy_temp must be finite and > 0, got {policy_temp!r}")
+    if isinstance(policy_sum, bool) or not isinstance(policy_sum, int) or policy_sum < 1 or policy_sum > 32767:
+        raise ValueError(f"policy_sum must be an int in [1, 32767], got {policy_sum!r}")
 
 
 def load_authenticated_teacher_cache(
@@ -151,6 +188,12 @@ def load_authenticated_teacher_cache(
                         f"cryptographically verified entry in --teacher-manifest. "
                         f"Unauthenticated filename-based fallback is strictly forbidden!"
                     )
+                if manifest_meta.get("provenance") != "generated_during_inference":
+                    raise ValueError(
+                        f"Teacher manifest {manifest_path} has provenance={manifest_meta.get('provenance')!r}, "
+                        f"expected 'generated_during_inference'. Post-hoc length-only pairing cannot "
+                        f"authenticate historical row alignment; embed boards or regenerate cache with manifest."
+                    )
                 ent = manifest_by_cache_name[cname]
                 got_csha = file_sha256(cf)
                 if got_csha != ent["cache_sha256"]:
@@ -189,8 +232,16 @@ def write_teacher_manifest(
     manifest_out: str,
     shard_pairs: list[tuple[str, str]],
     teacher_model_sha256: str = "",
+    provenance: str = "generated_during_inference",
 ) -> dict:
-    """Build a SHA256-authenticated manifest binding each (cache_shard, teacher_input_shard) pair."""
+    """Build a SHA256-authenticated manifest binding each (cache_shard, teacher_input_shard) pair.
+
+    IMPORTANT: Only call with `provenance="generated_during_inference"` during actual teacher
+    inference when row correspondence is guaranteed. Post-hoc pairing by row count cannot
+    prove historical row order and is rejected by `load_authenticated_teacher_cache()`.
+    """
+    if provenance not in ("generated_during_inference", "post_hoc_unverified"):
+        raise ValueError(f"Invalid manifest provenance: {provenance!r}")
     entries = []
     for cache_path, input_path in shard_pairs:
         with np.load(cache_path, allow_pickle=False) as cd, np.load(input_path, allow_pickle=False) as idata:
@@ -209,7 +260,8 @@ def write_teacher_manifest(
             }
         )
     doc = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "provenance": provenance,
         "teacher_model_sha256": teacher_model_sha256,
         "shards": entries,
     }
@@ -265,20 +317,52 @@ class TeacherContentIndex:
             first_bad = int(np.flatnonzero(~ok_wld)[0])
             raise ValueError(f"Invalid teacher WLD at cache row {first_bad}: {cache_wld[first_bad]}")
 
+        # Validate & normalize EVERY cached policy BEFORE duplicate conflict checks
+        # (prevents order-dependent NaN bypass or low-mass conflict masking).
+        cache_pol_norm = np.empty((n_c, 225), dtype=np.float32)
+        chunk = 100000
+        for cs in range(0, n_c, chunk):
+            ce = min(n_c, cs + chunk)
+            pol_blk = cache_pol[cs:ce].astype(np.float64, copy=False)
+            finite_ok = np.isfinite(pol_blk).all(axis=1) & (pol_blk.min(axis=1) >= 0.0)
+            if not np.all(finite_ok):
+                bad = cs + int(np.flatnonzero(~finite_ok)[0])
+                raise ValueError(f"Non-finite or negative teacher policy at cache row {bad}")
+            occ_blk = (
+                np.unpackbits(cache_bin[cs:ce, 1, :] | cache_bin[cs:ce, 2, :], axis=1, count=225, bitorder="big")
+                .astype(bool)
+            )
+            raw_sum = pol_blk.sum(axis=1)
+            occ_sum = np.where(occ_blk, pol_blk, 0.0).sum(axis=1)
+            bad_occ = (raw_sum <= 0.0) | (occ_sum > 1e-5 * np.maximum(1.0, raw_sum)) | (occ_sum > 1e-5)
+            if np.any(bad_occ):
+                bad = cs + int(np.flatnonzero(bad_occ)[0])
+                raise ValueError(
+                    f"Teacher cache policy invalid or has occupied mass at cache row {bad}: "
+                    f"raw_sum={raw_sum[bad - cs]:.6f}, occ_sum={occ_sum[bad - cs]:.6f}"
+                )
+            clean_blk = np.where(occ_blk, 0.0, pol_blk)
+            legal_sum = clean_blk.sum(axis=1)
+            bad_mass = (~np.isfinite(legal_sum)) | (legal_sum <= 1e-6)
+            if np.any(bad_mass):
+                bad = cs + int(np.flatnonzero(bad_mass)[0])
+                raise ValueError(f"Teacher cache policy has zero/tiny legal mass at cache row {bad}: {legal_sum[bad - cs]}")
+            cache_pol_norm[cs:ce] = (clean_blk / legal_sum[:, None]).astype(np.float32)
+
         _, _, c_syms = d4_canonical_key_and_sym_from_packed(cache_bin)
         exact_map: dict[bytes, int] = {}
         d4_map: dict[bytes, int] = {}
 
         def _check_conflict(prev: int, cur: int, kind: str):
             w_diff = float(np.max(np.abs(cache_wld[prev].astype(np.float64) - cache_wld[cur].astype(np.float64))))
-            if w_diff > conflict_tol:
+            if not math.isfinite(w_diff) or w_diff > conflict_tol:
                 raise ValueError(
                     f"Conflicting teacher WLD on {kind} duplicate (rows {prev}, {cur}, max_diff={w_diff:.5f})"
                 )
-            p_prev_c = cache_pol[prev][inv_perms[int(c_syms[prev])]].astype(np.float64)
-            p_cur_c = cache_pol[cur][inv_perms[int(c_syms[cur])]].astype(np.float64)
+            p_prev_c = cache_pol_norm[prev][inv_perms[int(c_syms[prev])]].astype(np.float64)
+            p_cur_c = cache_pol_norm[cur][inv_perms[int(c_syms[cur])]].astype(np.float64)
             p_diff = float(np.max(np.abs(p_prev_c - p_cur_c)))
-            if p_diff > conflict_tol:
+            if not math.isfinite(p_diff) or p_diff > conflict_tol:
                 raise ValueError(
                     f"Conflicting teacher Policy on {kind} duplicate (rows {prev}, {cur}, max_diff={p_diff:.5f})"
                 )
@@ -302,7 +386,7 @@ class TeacherContentIndex:
                 d4_map[dk] = i
 
         return cls(
-            cache_bin, cache_wld, cache_pol, c_syms, exact_map, d4_map, perms, inv_perms, include_stm, conflict_tol
+            cache_bin, cache_wld, cache_pol_norm, c_syms, exact_map, d4_map, perms, inv_perms, include_stm, conflict_tol
         )
 
     def lookup(
@@ -424,6 +508,9 @@ def blend_shard(
     policy_sum: int = 30000,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Blend verified search + teacher Value/Policy targets and quantize to int16 `policy_sum`."""
+    _validate_blend_params(
+        val_kd_alpha, mate_val_kd_alpha, pol_kd_alpha, policy_min_prob, policy_temp, policy_sum
+    )
     n = len(search_bin)
     gt_out = search_gt.copy()
     pt_out = np.zeros((n, 2, 226), dtype=np.int16)
@@ -447,8 +534,15 @@ def blend_shard(
         is_high_conf = (sv[0] > 0.985) or (sv[1] > 0.985)
         a_v = mate_val_kd_alpha if is_high_conf else val_kd_alpha
         bv = (1.0 - a_v) * sv + a_v * tv
+        if not np.isfinite(bv).all():
+            continue
         bv = np.clip(bv, 0.0, 1.0)
-        bv /= bv.sum()
+        bv_sum = float(bv.sum())
+        if not math.isfinite(bv_sum) or bv_sum <= 0.0:
+            continue
+        bv /= bv_sum
+        if not bool(valid_wld_mask(bv[None, :])[0]):
+            continue
         gt_out[i, 16:19] = bv.astype(np.float32)
 
         sp, ok_s = sanitize_policy_row(search_pt_f[i], occ_i)
@@ -504,10 +598,60 @@ def main():
     ap.add_argument("--overwrite", action="store_true", default=False)
     args = ap.parse_args()
 
+    _validate_blend_params(
+        args.val_kd_alpha,
+        args.mate_val_kd_alpha,
+        args.pol_kd_alpha,
+        args.policy_min_prob,
+        args.policy_temp,
+        args.policy_sum,
+    )
+
+    # Protect search_dir, teacher_cache_dir, and all manifest-referenced shard dirs from output overlap
+    protected_paths = [args.search_dir, args.teacher_cache_dir]
+    if args.teacher_manifest:
+        man_real = os.path.realpath(args.teacher_manifest)
+        out_real = os.path.realpath(args.output_dir)
+        try:
+            if os.path.commonpath([man_real, out_real]) == out_real:
+                raise ValueError(
+                    f"Teacher manifest {args.teacher_manifest!r} lies inside output directory {args.output_dir!r}."
+                )
+        except ValueError as ve:
+            if "lies inside" in str(ve):
+                raise
+        with open(args.teacher_manifest, "r", encoding="utf-8") as mf:
+            m_preview = json.load(mf)
+        for ent in m_preview.get("shards", []):
+            if "cache_file" in ent:
+                protected_paths.append(os.path.dirname(os.path.abspath(ent["cache_file"])))
+            if "input_file" in ent:
+                protected_paths.append(os.path.dirname(os.path.abspath(ent["input_file"])))
+    _check_no_dir_overlap(protected_paths, args.output_dir)
+
     os.makedirs(args.output_dir, exist_ok=True)
     existing = sorted(glob.glob(os.path.join(args.output_dir, "*.npz")))
-    if existing and not args.overwrite:
-        raise FileExistsError(f"Output dir {args.output_dir} already has {len(existing)} .npz files; pass --overwrite.")
+    prev_owned_names: set[str] = set()
+    prev_manifest_path = os.path.join(args.output_dir, "blend_manifest.json")
+    if existing:
+        if not args.overwrite:
+            raise FileExistsError(
+                f"Output dir {args.output_dir} already has {len(existing)} .npz files; pass --overwrite."
+            )
+        if not os.path.isfile(prev_manifest_path):
+            raise FileExistsError(
+                f"Refusing --overwrite on {args.output_dir}: directory contains {len(existing)} .npz file(s) "
+                f"without a prior blend_manifest.json (refusing to delete non-blend data)."
+            )
+        with open(prev_manifest_path, "r", encoding="utf-8") as pmf:
+            prev_man = json.load(pmf)
+        prev_owned_names = set(prev_man.get("written_files", []))
+        foreign = [os.path.basename(p) for p in existing if os.path.basename(p) not in prev_owned_names]
+        if foreign:
+            raise FileExistsError(
+                f"Refusing --overwrite on {args.output_dir}: found {len(foreign)} .npz file(s) not created by "
+                f"prior blend run (e.g. {foreign[0]!r}). Use a fresh output directory."
+            )
 
     perms, inv_perms = _build_d4_tables()
     t0 = time.time()
@@ -541,10 +685,18 @@ def main():
 
     for sf in search_files:
         with np.load(sf, allow_pickle=False) as sd:
-            s_bin = sd["binaryInputNCHWPacked"][:, :3, :].copy()
+            s_bin_full = sd["binaryInputNCHWPacked"]
             s_gi = sd["globalInputNC"].copy()
             s_gt = sd["globalTargetsNC"].copy()
-            s_pt = sd["policyTargetsNCMove"][:, 0, :225].astype(np.float32)
+            s_pt_raw = sd["policyTargetsNCMove"]
+            validate_npz_shard_schema(s_bin_full, s_gi, s_gt, s_pt_raw, sf)
+            s_bin = s_bin_full[:, :3, :].copy()
+            if not np.all(valid_board_mask(s_bin)):
+                bad = int(np.flatnonzero(~valid_board_mask(s_bin))[0])
+                raise ValueError(f"Search shard {sf}: incomplete 225-bit board mask at row {bad}")
+            if np.any((s_bin[:, 1, :] & s_bin[:, 2, :]).sum(axis=1) > 0):
+                raise ValueError(f"Search shard {sf}: overlapping own/opp stones detected")
+            s_pt = s_pt_raw[:, 0, :225].astype(np.float32)
             s_sum = s_pt.sum(axis=1, keepdims=True)
             np.divide(s_pt, s_sum, out=s_pt, where=s_sum > 0)
 
@@ -578,22 +730,27 @@ def main():
         if n_ok == 0:
             raise ValueError(f"Blended shard {sf} produced 0 valid rows.")
 
-        tmp_path = os.path.join(args.output_dir, os.path.basename(sf) + ".tmp.npz")
         out_path = os.path.join(args.output_dir, os.path.basename(sf))
-        np.savez_compressed(
-            tmp_path,
-            binaryInputNCHWPacked=s_bin[vmask],
-            globalInputNC=s_gi[vmask],
-            globalTargetsNC=gt_out[vmask],
-            policyTargetsNCMove=pt_out[vmask],
-        )
+        tmp_path = out_path + ".tmp"
+        with open(tmp_path, "wb") as tf:
+            np.savez_compressed(
+                tf,
+                binaryInputNCHWPacked=s_bin[vmask],
+                globalInputNC=s_gi[vmask],
+                globalTargetsNC=gt_out[vmask],
+                policyTargetsNCMove=pt_out[vmask],
+            )
         os.replace(tmp_path, out_path)
         written_paths.add(os.path.realpath(out_path))
         tot_written += n_ok
 
-    # Remove stale trailing .npz files only after all new shards succeeded
+    # Remove stale trailing .npz files ONLY if they were owned by the previous blend_manifest.json
     for old_f in existing:
-        if os.path.realpath(old_f) not in written_paths and os.path.exists(old_f):
+        if (
+            os.path.basename(old_f) in prev_owned_names
+            and os.path.realpath(old_f) not in written_paths
+            and os.path.exists(old_f)
+        ):
             os.remove(old_f)
 
     assert tot_in == tot_written + tot_rejected, "Row conservation check failed!"
@@ -606,6 +763,7 @@ def main():
         "d4_hits": tot_d4,
         "unverified_teacher_rows": tot_unverified,
         "auth_info": auth_info,
+        "written_files": sorted(os.path.basename(p) for p in written_paths),
         "val_kd_alpha": args.val_kd_alpha,
         "mate_val_kd_alpha": args.mate_val_kd_alpha,
         "pol_kd_alpha": args.pol_kd_alpha,

@@ -24,6 +24,7 @@ DYNAMO_BACKEND="${DYNAMO_BACKEND:-inductor}"
 STAGE1_DYNAMO_MODE="${STAGE1_DYNAMO_MODE:-max-autotune}"
 STAGE2_DYNAMO_MODE="${STAGE2_DYNAMO_MODE:-default}"
 RESUME_STAGE2="${RESUME_STAGE2:-0}"
+ALLOW_NONFINAL_EMA="${ALLOW_NONFINAL_EMA:-0}"
 CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 export CUDA_HOME
 export CUDA_PATH="$CUDA_HOME"
@@ -34,25 +35,112 @@ cd "$TRAINER_DIR"
 VENV_PY="$TRAINER_DIR/.venv/bin/python"
 VENV_ACC="$TRAINER_DIR/.venv/bin/accelerate"
 
-find_latest_ema_ckpt() {
-  local rundir="$1"
-  local model_prefix="$2"
-  "$VENV_PY" - "$rundir" "$model_prefix" <<'PY'
-import glob, os, re, sys
-rundir, prefix = sys.argv[1], sys.argv[2]
-pattern = os.path.join(rundir, "ckpts", f"ckpt_ema*_{prefix}_*.pt")
+find_stage_ema_ckpt() {
+  local cfg_path="$1"
+  local allow_nonfinal="$2"
+  "$VENV_PY" - "$cfg_path" "$allow_nonfinal" <<'PY'
+import contextlib, glob, os, re, sys, yaml
+
+cfg_path = sys.argv[1]
+allow_nonfinal = sys.argv[2] == "1"
+with open(cfg_path, "r", encoding="utf-8") as f:
+    cfg = yaml.safe_load(f)
+
+rundir = cfg["rundir"]
+expected_iters = int(cfg["iterations"])
+ema_decay = cfg.get("ema_decay")
+if not ema_decay:
+    raise SystemExit(f"ERROR: Config {cfg_path} does not set ema_decay")
+with contextlib.redirect_stdout(sys.stderr):
+    from model import build_model
+    model = build_model(cfg["model_type"], **(cfg.get("model_args") or {}))
+model_name = model.name
+
+ckpt_dir = os.path.join(rundir, "ckpts")
+exact_path = os.path.join(ckpt_dir, f"ckpt_ema{ema_decay}_{model_name}_{expected_iters:07d}.pt")
+if os.path.isfile(exact_path):
+    print(exact_path)
+    raise SystemExit(0)
+
+# Fallback scan strictly scoped to exact (ema_decay, model_name)
+pattern = os.path.join(ckpt_dir, f"ckpt_ema{ema_decay}_{model_name}_*.pt")
 cands = glob.glob(pattern)
 if not cands:
-    raise SystemExit(f"ERROR: No EMA checkpoint matching {pattern}")
-def iter_key(path):
-    m = re.search(r"_(\d+)\.pt$", os.path.basename(path))
+    raise SystemExit(f"ERROR: No EMA checkpoint matching {pattern} (expected exact {exact_path})")
+
+parsed = []
+for p in cands:
+    m = re.match(rf"^ckpt_ema{re.escape(str(ema_decay))}_{re.escape(model_name)}_(\d+)\.pt$", os.path.basename(p))
     if not m:
-        raise SystemExit(f"ERROR: Cannot parse iteration from checkpoint filename: {path}")
-    return int(m.group(1))
-cands.sort(key=iter_key)
-print(cands[-1])
+        continue
+    parsed.append((int(m.group(1)), p))
+
+if not parsed:
+    raise SystemExit(f"ERROR: No valid EMA checkpoint filename matching model {model_name!r} in {ckpt_dir}")
+
+parsed.sort(key=lambda t: t[0])
+exact_matches = [p for it, p in parsed if it == expected_iters]
+if exact_matches:
+    print(exact_matches[-1])
+    raise SystemExit(0)
+
+latest_it, latest_p = parsed[-1]
+if not allow_nonfinal:
+    raise SystemExit(
+        f"ERROR: Expected final EMA checkpoint at iteration {expected_iters} ({exact_path}), "
+        f"but latest found for {model_name!r} is iteration {latest_it} ({latest_p}). "
+        f"Set ALLOW_NONFINAL_EMA=1 only for intentional early-stopped runs."
+    )
+print(latest_p)
 PY
 }
+
+check_stage2_clean_rundir() {
+  local cfg_path="$1"
+  local resume_flag="$2"
+  "$VENV_PY" - "$cfg_path" "$resume_flag" <<'PY'
+import os, sys, yaml
+from model import build_model
+from utils.file_utils import find_latest_ckpt
+
+cfg_path = sys.argv[1]
+resume_flag = sys.argv[2] == "1"
+if resume_flag:
+    raise SystemExit(0)
+
+with open(cfg_path, "r", encoding="utf-8") as f:
+    cfg = yaml.safe_load(f)
+
+rundir = cfg["rundir"]
+ckpt_dir = os.path.join(rundir, "ckpts")
+model = build_model(cfg["model_type"], **(cfg.get("model_args") or {}))
+model_name = model.name
+
+# Match Trainer._load_checkpoint() exact precedence:
+#   1) rundir/ckpts/state_*.{pt,pth,sft,safetensors}
+#   2) legacy rundir/state_* or rundir/ckpt_<model_name>*
+hits = []
+st_ckpts = find_latest_ckpt(ckpt_dir, "state_")
+if st_ckpts:
+    hits.append(st_ckpts)
+st_root = find_latest_ckpt(rundir, "state_")
+if st_root:
+    hits.append(st_root)
+legacy_root = find_latest_ckpt(rundir, f"ckpt_{model_name}")
+if legacy_root:
+    hits.append(legacy_root)
+
+if hits:
+    raise SystemExit(
+        f"ERROR: Stage 2 rundir '{rundir}' already contains resumable checkpoint state "
+        f"({hits}), which Trainer._load_checkpoint() loads BEFORE --load_from!\n"
+        f"       Use a fresh rundir or set RESUME_STAGE2=1 explicitly."
+    )
+PY
+}
+
+# Pre-flight Stage 2 clean-rundir check BEFORE spending GPU time on Stage 1
+check_stage2_clean_rundir "$STAGE2_CFG" "$RESUME_STAGE2"
 
 echo "=== Stage 1: Mix9s (num_processes=${NUM_PROCESSES}, backend=${DYNAMO_BACKEND}/${STAGE1_DYNAMO_MODE}) ==="
 "$VENV_ACC" launch --mixed_precision bf16 \
@@ -60,16 +148,10 @@ echo "=== Stage 1: Mix9s (num_processes=${NUM_PROCESSES}, backend=${DYNAMO_BACKE
   --dynamo_backend "$DYNAMO_BACKEND" --dynamo_mode "$STAGE1_DYNAMO_MODE" \
   train.py -c "$STAGE1_CFG"
 
-RUNDIR1=$("$VENV_PY" -c "import yaml, sys; print(yaml.safe_load(open(sys.argv[1]))['rundir'])" "$STAGE1_CFG")
-STAGE1_CKPT="$(find_latest_ema_ckpt "$RUNDIR1" "mix9s")"
-echo "=== Stage 1 latest EMA checkpoint: $STAGE1_CKPT ==="
+STAGE1_CKPT="$(find_stage_ema_ckpt "$STAGE1_CFG" "$ALLOW_NONFINAL_EMA")"
+echo "=== Stage 1 verified EMA checkpoint: $STAGE1_CKPT ==="
 
-RUNDIR2=$("$VENV_PY" -c "import yaml, sys; print(yaml.safe_load(open(sys.argv[1]))['rundir'])" "$STAGE2_CFG")
-if [ "$RESUME_STAGE2" != "1" ] && ls "$RUNDIR2"/state_*.pt >/dev/null 2>&1; then
-  echo "ERROR: Stage 2 rundir '$RUNDIR2' already contains state_*.pt (which overrides --load_from)." >&2
-  echo "       Use a fresh rundir or set RESUME_STAGE2=1 explicitly." >&2
-  exit 1
-fi
+check_stage2_clean_rundir "$STAGE2_CFG" "$RESUME_STAGE2"
 
 echo "=== Stage 2: Mix9sVQ (num_processes=${NUM_PROCESSES}, backend=${DYNAMO_BACKEND}/${STAGE2_DYNAMO_MODE}) ==="
 "$VENV_ACC" launch --mixed_precision bf16 \
@@ -77,7 +159,8 @@ echo "=== Stage 2: Mix9sVQ (num_processes=${NUM_PROCESSES}, backend=${DYNAMO_BAC
   --dynamo_backend "$DYNAMO_BACKEND" --dynamo_mode "$STAGE2_DYNAMO_MODE" \
   train.py -c "$STAGE2_CFG" --load_from "$STAGE1_CKPT"
 
-STAGE2_CKPT="$(find_latest_ema_ckpt "$RUNDIR2" "mix9svq")"
+RUNDIR2=$("$VENV_PY" -c "import yaml, sys; print(yaml.safe_load(open(sys.argv[1]))['rundir'])" "$STAGE2_CFG")
+STAGE2_CKPT="$(find_stage_ema_ckpt "$STAGE2_CFG" "$ALLOW_NONFINAL_EMA")"
 echo "=== Exporting $STAGE2_CKPT -> $OUT_WEIGHT ==="
 "$VENV_PY" export.py \
   -c "$RUNDIR2/run_config.yaml" \

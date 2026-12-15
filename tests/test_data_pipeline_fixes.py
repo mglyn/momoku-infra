@@ -249,6 +249,17 @@ class TestCleanNpzHardened(unittest.TestCase):
         self.assertEqual(int(keep.sum()), 2)
         self.assertEqual((n_multi, n_dups), (0, 0))
 
+    def test_valid_board_mask_rejects_incomplete_plane0(self):
+        """Closes Astra Round 4 A-03: Trainer raw_npz.py requires all 225 bits of plane 0 == 1."""
+        own, opp = self._make_asym_board()
+        good = _pack_board(own, opp)
+        bad = good.copy()
+        bad[0, 0] &= 0xFE  # clear one on-board bit in plane 0
+        bad_last = good.copy()
+        bad_last[0, 28] &= 0x7F  # clear bit 224 (MSB of byte 28)
+        arr = np.stack([good, bad, bad_last], axis=0)
+        self.assertEqual(clean_npz.valid_board_mask(arr).tolist(), [True, False, False])
+
 
 class _FakeProc:
     def __init__(self, lines):
@@ -301,6 +312,27 @@ class TestAbDatagenHardened(unittest.TestCase):
         res = eng.search_nodes(["7,8"], 50000)
         self.assertNotEqual(res["bound"], "")
         self.assertFalse(res["draw_eligible"])
+
+    def test_deeper_scoreless_pv_downgrades_exact_while_progress_preserves_exact(self):
+        """Closes Astra Round 4 P1: deeper scoreless PV downgrades exact; scoreless nodes progress does not."""
+        eng1 = object.__new__(ab_datagen.PersistentMomoku)
+        eng1.proc = _FakeProc([
+            "info depth 5 score cp 0 pv 7,7",
+            "info depth 8 pv 7,7",
+            "bestmove 7,7",
+        ])
+        r1 = eng1.search_nodes(["7,8"], 50000)
+        self.assertNotEqual(r1["bound"], "")
+        self.assertFalse(r1["draw_eligible"])
+
+        eng2 = object.__new__(ab_datagen.PersistentMomoku)
+        eng2.proc = _FakeProc([
+            "info depth 5 score cp 12 pv 7,7",
+            "info depth 8 nodes 45000 nps 100000",
+            "bestmove 7,7",
+        ])
+        r2 = eng2.search_nodes(["7,8"], 50000)
+        self.assertEqual((r2["bound"], r2["score"], r2["draw_eligible"]), ("", 12, True))
 
     def test_missing_score_and_no_pv_exact_not_trusted(self):
         eng1 = object.__new__(ab_datagen.PersistentMomoku)
@@ -375,20 +407,53 @@ class TestRelabelAbHardened(unittest.TestCase):
         self.assertEqual((ver, bds, pts), (1, ["?", "?"], [0, 0]))
         self.assertFalse(relabel_ab.is_trusted_exact_ab(ver, bds[0], 14, 0))
 
-        # v2 missing `pt` MUST be rejected (closes A-05!)
-        v2_no_pt = {"v": 2, "sc": [32000], "dp": [10], "bd": [""]}
+        # v2 missing `pt` or missing `mv`/`op`/`w` or float `pt=[0.9]` MUST be rejected (closes A-05 & Round 4!)
+        v2_no_pt = {"v": 2, "op": 0, "mv": ["7,7"], "w": "B", "sc": [32000], "dp": [10], "bd": [""]}
         with self.assertRaises(ValueError):
             relabel_ab.extract_game_bound_array(v2_no_pt)
 
+        v2_float_pt = {"v": 2, "op": 0, "mv": ["7,7"], "w": "B", "sc": [32000], "dp": [10], "bd": [""], "pt": [0.9]}
+        with self.assertRaises(ValueError):
+            relabel_ab.extract_game_bound_array(v2_float_pt)
+
+        v2_no_mv = {"v": 2, "sc": [32000], "dp": [10], "bd": [""], "pt": [0]}
+        with self.assertRaises(ValueError):
+            relabel_ab.extract_game_bound_array(v2_no_mv)
+
         # Malformed lengths rejected
         with self.assertRaises(ValueError):
-            relabel_ab.extract_game_bound_array({"v": 2, "sc": [1, 2], "dp": [10], "bd": ["", ""], "pt": [0, 0]})
+            relabel_ab.extract_game_bound_array({
+                "v": 2, "op": 0, "mv": ["7,7", "7,8"], "w": "B", "sc": [1, 2], "dp": [10], "bd": ["", ""], "pt": [0, 0]
+            })
         with self.assertRaises(ValueError):
-            relabel_ab.extract_game_bound_array({"v": 2, "sc": [1, 2], "dp": [10, 10], "bd": [""], "pt": [0, 0]})
+            relabel_ab.extract_game_bound_array({
+                "v": 2, "op": 0, "mv": ["7,7", "7,8"], "w": "B", "sc": [1, 2], "dp": [10, 10], "bd": [""], "pt": [0, 0]
+            })
         with self.assertRaises(ValueError):
             relabel_ab.extract_game_bound_array({
                 "v": 2, "op": 1, "mv": ["7,7"], "w": "B", "sc": [10], "dp": [10], "bd": [""], "pt": [0]
             })
+
+    def test_exact_ab_fusion_whitelist(self):
+        """Restored coverage: ONLY v2 exact non-perturbed depth>0 fuses AB cp into value target."""
+        self.assertTrue(relabel_ab.is_trusted_exact_ab(2, "", 10, 0))
+        for args in (
+            (1, "", 10, 0),    # legacy v1
+            (2, "?", 10, 0),   # unknown bound
+            (2, "E", 10, 0),   # stale exact fallback
+            (2, "L", 10, 0),   # lowerbound
+            (2, "U", 10, 0),   # upperbound
+            (2, "P", 10, 0),   # perturbed
+            (2, "", 0, 0),     # zero depth
+            (2, "", 10, 1),    # perturbed flag=1
+        ):
+            self.assertFalse(relabel_ab.is_trusted_exact_ab(*args), f"Should reject {args}")
+        # Non-exact mate score must fall back to 0.85 MCTS + 0.15 outcome (not 0.70 AB!)
+        bw, bl, bd = relabel_ab.fuse_ab_mcts_value(0.2, 0.7, 0.1, (0.0, 1.0, 0.0), 32000, 10, "L", 2, 0, 260.0)
+        self.assertAlmostEqual(bw, 0.85 * 0.2, places=6)
+        # Trusted exact mate fuses 0.70 AB + 0.30 MCTS
+        bw2, bl2, bd2 = relabel_ab.fuse_ab_mcts_value(0.2, 0.7, 0.1, (0.0, 1.0, 0.0), 32000, 10, "", 2, 0, 260.0)
+        self.assertAlmostEqual(bw2, 0.70 * 1.0 + 0.30 * 0.2, places=6)
 
     def test_stm_sign_and_unified_drawrate_matching_oracle(self):
         self.assertEqual(relabel_ab.stm_global_input_value(True), -1.0)
@@ -451,7 +516,7 @@ class TestRelabelAbHardened(unittest.TestCase):
                     relabel_ab.gpu_worker(0, [item], args_d, _q.Queue())
             self.assertEqual(os.listdir(td), [])
 
-            # 2. Valid JSON response, but KataGomo exits with rc=7 -> RuntimeError!
+            # 2. Valid JSON response, but KataGomo exits with rc=7 -> RuntimeError AND ZERO published shards!
             ok_line = json.dumps({
                 "id": "g0_s0_0",
                 "rootInfo": {"currentPlayer": "B", "winrate": 0.55},
@@ -461,6 +526,21 @@ class TestRelabelAbHardened(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as ctx:
                     relabel_ab.gpu_worker(0, [item], args_d, _q.Queue())
             self.assertIn("non-zero code 7", str(ctx.exception))
+            self.assertEqual([f for f in os.listdir(td) if f.endswith(".npz")], [])
+
+            # 3. Trailing error JSON after final expected response -> RuntimeError AND ZERO published shards!
+            trailing_err = json.dumps({"id": "extra", "error": "late crash"})
+            with mock.patch.object(relabel_ab.subprocess, "Popen", return_value=_MockKataProc([ok_line, trailing_err], rc=0)):
+                with self.assertRaises(RuntimeError):
+                    relabel_ab.gpu_worker(0, [item], args_d, _q.Queue())
+            self.assertEqual([f for f in os.listdir(td) if f.endswith(".npz")], [])
+
+            # 4. Empty items and policy_sum=0 MUST fail loudly (closes Round 4 P0-4!)
+            with self.assertRaises(ValueError):
+                relabel_ab.gpu_worker(0, [], args_d, _q.Queue())
+            bad_ps = dict(args_d, policy_sum=0)
+            with self.assertRaises(ValueError):
+                relabel_ab.gpu_worker(0, [item], bad_ps, _q.Queue())
 
 
 class TestTeacherCacheHardened(unittest.TestCase):
@@ -518,6 +598,114 @@ class TestTeacherCacheHardened(unittest.TestCase):
             with self.assertRaises(ValueError):
                 blend_teacher.load_authenticated_teacher_cache([c1, c2])
 
+            # 5. Post-hoc unverified manifest provenance MUST be rejected (closes Round 4 P0-3.1!)
+            posthoc_man = os.path.join(td, "posthoc_manifest.json")
+            np.savez(in_path, binaryInputNCHWPacked=b_orig)
+            blend_teacher.write_teacher_manifest(
+                posthoc_man, [(cache_path, in_path)], provenance="post_hoc_unverified"
+            )
+            with self.assertRaises(ValueError) as ctx2:
+                blend_teacher.load_authenticated_teacher_cache([cache_path], manifest_path=posthoc_man)
+            self.assertIn("provenance", str(ctx2.exception))
+
+    def test_blend_overwrite_overlap_and_foreign_dir_protection(self):
+        """Closes Round 4 P0-2: blend --overwrite MUST NOT delete teacher cache or foreign .npz files."""
+        own1, opp1 = self._make_board([(3, 4), (5, 8)], [(4, 4), (6, 5)])
+        b = np.stack([_pack_board(own1, opp1)], axis=0)
+        gi = np.zeros((1, 19), dtype=np.float32)
+        gt = np.zeros((1, 64), dtype=np.float32)
+        gt[0, 0:3] = [0.5, 0.3, 0.2]
+        gt[0, 16:19] = [0.5, 0.3, 0.2]
+        gt[0, 25] = 1.0
+        gt[0, 26] = 1.0
+        pt = np.zeros((1, 2, 226), dtype=np.int16)
+        pt[0, 0, 19] = 30000
+        tw = np.array([[0.6, 0.2, 0.2]], dtype=np.float32)
+        tp = np.zeros((1, 225), dtype=np.float32)
+        tp[0, 19] = 1.0
+
+        with tempfile.TemporaryDirectory() as td:
+            s_dir = os.path.join(td, "search")
+            c_dir = os.path.join(td, "cache")
+            foreign_dir = os.path.join(td, "foreign")
+            os.makedirs(s_dir)
+            os.makedirs(c_dir)
+            os.makedirs(foreign_dir)
+            np.savez(os.path.join(s_dir, "clean_0000.npz"),
+                     binaryInputNCHWPacked=b, globalInputNC=gi, globalTargetsNC=gt, policyTargetsNCMove=pt)
+            teacher_file = os.path.join(c_dir, "teacher.npz")
+            np.savez(teacher_file, binaryInputNCHWPacked=b, teacher_wld=tw, teacher_pol=tp)
+            foreign_file = os.path.join(foreign_dir, "unrelated.npz")
+            np.savez(foreign_file, binaryInputNCHWPacked=b)
+
+            # 1. output_dir == teacher_cache_dir with --overwrite MUST FAIL and keep teacher.npz intact!
+            argv1 = ["blend", "--search-dir", s_dir, "--teacher-cache-dir", c_dir, "--output-dir", c_dir, "--overwrite"]
+            with mock.patch.object(sys, "argv", argv1):
+                with self.assertRaises(ValueError):
+                    blend_teacher.main()
+            self.assertTrue(os.path.isfile(teacher_file))
+
+            # 2. output_dir has foreign .npz without blend_manifest.json -> --overwrite MUST FAIL!
+            argv2 = ["blend", "--search-dir", s_dir, "--teacher-cache-dir", c_dir, "--output-dir", foreign_dir, "--overwrite"]
+            with mock.patch.object(sys, "argv", argv2):
+                with self.assertRaises(FileExistsError):
+                    blend_teacher.main()
+            self.assertTrue(os.path.isfile(foreign_file))
+
+    def test_teacher_index_order_independent_nan_and_low_mass_conflict_and_blend_alphas(self):
+        """Closes Round 4 P0-3.2 & P0-3.3 + restores blend alpha/30000 quantization coverage."""
+        own0, opp0 = self._make_board([(3, 4), (5, 8)], [(4, 4), (6, 5)])
+        t_bin = np.stack([_pack_board(own0, opp0)], axis=0)
+        b2 = np.concatenate([t_bin, t_bin], axis=0)
+        w2 = np.array([[0.5, 0.3, 0.2], [0.5, 0.3, 0.2]], dtype=np.float32)
+
+        p_ok = np.zeros(225, dtype=np.float32)
+        p_ok[0] = 1.0
+        p_nan = p_ok.copy()
+        p_nan[1] = np.nan
+        # BOTH [valid, NaN] AND [NaN, valid] MUST raise ValueError!
+        for pair in ([p_ok, p_nan], [p_nan, p_ok]):
+            with self.assertRaises(ValueError):
+                blend_teacher.TeacherContentIndex.build(b2, w2, np.stack(pair, axis=0), self.perms, self.inv_perms)
+
+        # Two low-mass (0.0001) opposite policies MUST raise conflict in BOTH orders!
+        p_lo0 = np.zeros(225, dtype=np.float32)
+        p_lo0[0] = 0.0001
+        p_lo2 = np.zeros(225, dtype=np.float32)
+        p_lo2[2] = 0.0001
+        for pair in ([p_lo0, p_lo2], [p_lo2, p_lo0]):
+            with self.assertRaises(ValueError):
+                blend_teacher.TeacherContentIndex.build(b2, w2, np.stack(pair, axis=0), self.perms, self.inv_perms)
+
+        # Invalid blend alphas (NaN, >1, <0) MUST raise ValueError!
+        gt = np.zeros((2, 64), dtype=np.float32)
+        gt[0, 16:19] = [0.60, 0.30, 0.10]  # midgame -> val_kd_alpha
+        gt[1, 16:19] = [0.995, 0.005, 0.0]  # high-conf mate -> mate_val_kd_alpha=0.0
+        sp = np.zeros((2, 225), dtype=np.float32)
+        sp[:, 0] = 1.0
+        tp = np.zeros((2, 225), dtype=np.float32)
+        tp[:, 2] = 1.0
+        tw = np.array([[0.20, 0.70, 0.10], [0.10, 0.80, 0.10]], dtype=np.float32)
+
+        for bad_kw in (
+            {"val_kd_alpha": float("nan")},
+            {"val_kd_alpha": 2.0},
+            {"mate_val_kd_alpha": -0.1},
+            {"pol_kd_alpha": float("inf")},
+        ):
+            with self.assertRaises(ValueError):
+                blend_teacher.blend_shard(b2, gt, sp, tw, tp, **bad_kw)
+
+        # Restored coverage: exact blend alpha (non-mate vs high-conf protection) + exact 30000 quantization
+        gt_out, pt_out, vmask = blend_teacher.blend_shard(
+            b2, gt, sp, tw, tp, val_kd_alpha=0.10, mate_val_kd_alpha=0.0, pol_kd_alpha=0.70, policy_sum=30000
+        )
+        self.assertEqual(vmask.tolist(), [True, True])
+        np.testing.assert_allclose(gt_out[0, 16:19], 0.90 * gt[0, 16:19] + 0.10 * tw[0], atol=1e-5)
+        np.testing.assert_allclose(gt_out[1, 16:19], gt[1, 16:19], atol=1e-5)
+        self.assertEqual(int(pt_out[0, 0, :225].sum()), 30000)
+        self.assertEqual((int(pt_out[0, 0, 0]), int(pt_out[0, 0, 2])), (9000, 21000))
+
     def test_teacher_index_detects_conflicts_unverified_and_rotates_90deg(self):
         rng = np.random.default_rng(2026)
         own0, opp0 = self._make_board([(3, 4), (5, 8)], [(4, 4), (6, 5)])
@@ -564,7 +752,18 @@ class TestTeacherCacheHardened(unittest.TestCase):
 
 
 class TestOracleAndNnueBenchHardened(unittest.TestCase):
-    def test_oracle_rejects_missing_stm_and_occupied_moves(self):
+    def test_oracle_rejects_duplicate_ids_missing_stm_occupied_duplicate_and_empty_policy(self):
+        # Restored coverage: load_unique_positions rejects duplicate IDs
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
+            tf.write(json.dumps({"id": "dup1", "bucket": "mid", "moves": ["7,7"]}) + "\n")
+            tf.write(json.dumps({"id": "dup1", "bucket": "mid", "moves": ["7,8"]}) + "\n")
+            dup_path = tf.name
+        try:
+            with self.assertRaises(ValueError):
+                oracle_bench.load_unique_positions(dup_path)
+        finally:
+            os.unlink(dup_path)
+
         src = {"id": "p1", "bucket": "mid", "moves": ["7,7", "7,8"]}
         # Missing currentPlayer MUST fail
         with self.assertRaises(RuntimeError):
@@ -577,8 +776,22 @@ class TestOracleAndNnueBenchHardened(unittest.TestCase):
                 src, {"id": "p1", "rootInfo": {"currentPlayer": "B", "winrate": 0.5},
                       "moveInfos": [{"move": "H8", "visits": 10, "drawrate": 0.1}]}
             )
+        # Duplicate move in moveInfos MUST fail
+        with self.assertRaises(ValueError):
+            oracle_bench.parse_oracle_response(
+                src, {"id": "p1", "rootInfo": {"currentPlayer": "B", "winrate": 0.5},
+                      "moveInfos": [
+                          {"move": "H6", "visits": 5, "drawrate": 0.1},
+                          {"move": "H6", "visits": 5, "drawrate": 0.1},
+                      ]}
+            )
+        # Empty legal MCTS policy MUST fail
+        with self.assertRaises(ValueError):
+            oracle_bench.parse_oracle_response(
+                src, {"id": "p1", "rootInfo": {"currentPlayer": "B", "winrate": 0.5}, "moveInfos": []}
+            )
 
-    def test_nnue_bench_nonnegative_kl_and_all_row_nnue_check(self):
+    def test_nnue_bench_nonnegative_kl_and_strict_uci_validation(self):
         # Astra Round 3 negative-KL counterexamples must now be strictly >= 0.0!
         o_rows = [{
             "oracle_wdl_stm": [0.99998, 0.00002, 0.0],
@@ -595,20 +808,45 @@ class TestOracleAndNnueBenchHardened(unittest.TestCase):
         self.assertGreaterEqual(res["wld_kl_3class"], 0.0)
         self.assertGreaterEqual(res["pol_kl_with_other"], 0.0)
 
-        # Second row falling back to nnue 0 MUST fail!
-        fake_stdout = (
-            "info eval cp 10 wdl 500 200 300 nnue 1\n"
-            "info policy nnue 1 7,6:500\n"
-            "info eval cp 10 wdl 500 200 300 nnue 0\n"
-            "info policy nnue 0 7,6:500\n"
-        )
         with tempfile.NamedTemporaryFile(suffix=".bin.lz4", delete=False) as tf:
             wpath = tf.name
         try:
-            with mock.patch.object(nnue_bench.subprocess, "run") as m_run:
-                m_run.return_value = mock.Mock(stdout=fake_stdout)
-                with self.assertRaises(RuntimeError):
-                    nnue_bench.probe_momoku_weight("momoku", wpath, [{"moves": ["7,7"]}, {"moves": ["7,8"]}])
+            bad_cases = [
+                # 1. Second row falling back to nnue 0 MUST fail
+                (RuntimeError, (
+                    "info eval cp 10 wdl 500 200 300 nnue 1\n"
+                    "info policy nnue 1 7,6:500\n"
+                    "info eval cp 10 wdl 500 200 300 nnue 0\n"
+                    "info policy nnue 0 7,6:500\n"
+                ), [{"moves": ["7,7"]}, {"moves": ["7,8"]}]),
+                # 2. nnue 10 MUST NOT pass as nnue 1
+                (RuntimeError, (
+                    "info eval cp 10 wdl 500 200 300 nnue 10\n"
+                    "info policy nnue 10 7,6:500\n"
+                ), [{"moves": ["7,7"]}]),
+                # 3. Out-of-bounds policy coord, negative weight, empty policy, occupied move MUST fail
+                (ValueError, (
+                    "info eval cp 10 wdl 500 200 300 nnue 1\n"
+                    "info policy nnue 1 15,0:500\n"
+                ), [{"moves": ["7,7"]}]),
+                (ValueError, (
+                    "info eval cp 10 wdl 500 200 300 nnue 1\n"
+                    "info policy nnue 1 7,6:-5\n"
+                ), [{"moves": ["7,7"]}]),
+                (ValueError, (
+                    "info eval cp 10 wdl 500 200 300 nnue 1\n"
+                    "info policy nnue 1\n"
+                ), [{"moves": ["7,7"]}]),
+                (ValueError, (
+                    "info eval cp 10 wdl 500 200 300 nnue 1\n"
+                    "info policy nnue 1 7,7:500\n"
+                ), [{"moves": ["7,7"]}]),
+            ]
+            for exc_t, fake_stdout, pos_list in bad_cases:
+                with mock.patch.object(nnue_bench.subprocess, "run") as m_run:
+                    m_run.return_value = mock.Mock(stdout=fake_stdout)
+                    with self.assertRaises(exc_t):
+                        nnue_bench.probe_momoku_weight("momoku", wpath, pos_list)
         finally:
             os.unlink(wpath)
 

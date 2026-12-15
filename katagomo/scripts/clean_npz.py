@@ -5,8 +5,9 @@ Outputs standard KataGomo-schema .npz shards directly consumable by
 `pytorch-nnue-trainer` (`dataset_type: batched_katago_numpy`).
 
 Hardened v8 cleaning stages:
-  1. Strict valid-row filter: targetWeight > 0, hasPolicyTarget0 > 0, finite valid WLD
-     probabilities in [0, 1] with sum ~ 1.0 for BOTH TD0 (`0:3`) and TD4 (`16:19`),
+  1. Strict valid-row filter: targetWeight > 0, hasPolicyTarget0 > 0, finite WLD within
+     simplex tolerance (`tol=1e-5`, `sum_tol=1e-3`, clipped & renormalized to `[0, 1]`)
+     for BOTH TD0 (`0:3`) and TD4 (`16:19`), full 225-bit board mask (plane 0 all 1s),
      non-negative finite policy, no stone overlap (`own & opp == 0`), positive legal mass.
   2. Unified occupied-cell masking & zero-mass rejection on EVERY row (both
      singletons and duplicate groups — never backfills argmax onto index 0).
@@ -46,8 +47,43 @@ def _build_d4_tables():
     return perms, inv_perms
 
 
+def valid_board_mask(bin_arr: np.ndarray) -> np.ndarray:
+    """Return boolean mask for (N, 3, 29) uint8 boards whose plane 0 has all 225 on-board bits set.
+
+    Matches `pytorch-nnue-trainer`'s `dataset/raw_npz.py` requirement (`np.all(planes[:, 0])`).
+    """
+    if bin_arr.dtype != np.uint8 or bin_arr.ndim != 3 or bin_arr.shape[1:] != (3, 29):
+        raise ValueError(
+            f"Expected uint8 (N, 3, 29) binaryInputNCHWPacked, got dtype={bin_arr.dtype}, shape={bin_arr.shape}"
+        )
+    return (bin_arr[:, 0, :28] == 0xFF).all(axis=1) & ((bin_arr[:, 0, 28] & 0x80) == 0x80)
+
+
+def validate_npz_shard_schema(
+    bn: np.ndarray,
+    gi: np.ndarray,
+    gt: np.ndarray,
+    pt: np.ndarray,
+    label: str,
+) -> None:
+    """Validate mandatory KataGomo NPZ shard shapes, dtypes, and aligned row counts."""
+    if bn.dtype != np.uint8 or bn.ndim != 3 or bn.shape[1] < 3 or bn.shape[2] != 29:
+        raise ValueError(f"Shard {label}: bad binaryInputNCHWPacked dtype={bn.dtype}, shape={bn.shape}")
+    if gi.ndim != 2:
+        raise ValueError(f"Shard {label}: bad globalInputNC shape={gi.shape}")
+    if gt.ndim != 2 or gt.shape[1] < 27:
+        raise ValueError(f"Shard {label}: bad globalTargetsNC shape={gt.shape}, expected >=27 cols")
+    if pt.ndim != 3 or pt.shape[1] < 1 or pt.shape[2] < 225:
+        raise ValueError(f"Shard {label}: bad policyTargetsNCMove shape={pt.shape}, expected (N, >=1, >=225)")
+    n = len(bn)
+    if not (len(gi) == n and len(gt) == n and len(pt) == n):
+        raise ValueError(
+            f"Shard {label}: row count mismatch bn={len(bn)}, gi={len(gi)}, gt={len(gt)}, pt={len(pt)}"
+        )
+
+
 def valid_wld_mask(x: np.ndarray, tol: float = 1e-5, sum_tol: float = 1e-3) -> np.ndarray:
-    """Return boolean mask for valid (N, 3) probability simplex WLD rows."""
+    """Return boolean mask for (N, 3) WLD rows within float tolerance `tol` of the probability simplex."""
     if x.ndim != 2 or x.shape[1] != 3:
         raise ValueError(f"Expected (N, 3) WLD array, got shape {x.shape}")
     return (
@@ -458,6 +494,8 @@ def main():
         raise ValueError(f"--max-draw-frac must be finite in (0, 1], got {args.max_draw_frac}")
     if args.shard_size <= 0:
         raise ValueError(f"--shard-size must be > 0, got {args.shard_size}")
+    if args.policy_sum < 1 or args.policy_sum > 32767:
+        raise ValueError(f"--policy-sum must be in [1, 32767], got {args.policy_sum}")
 
     if args.source_stage != "raw_mcts" and abs(alpha - 1.0) > 1e-6 and not args.allow_reblend:
         raise ValueError(
@@ -499,20 +537,34 @@ def main():
     raw_total = 0
     dropped_invalid = 0
     dropped_bad_wld = 0
+    dropped_bad_mask = 0
 
     for f in files:
         with np.load(f, allow_pickle=False) as d:
             gt = d["globalTargetsNC"]
             pt = d["policyTargetsNCMove"]
-            bn = d["binaryInputNCHWPacked"][:, :3, :]
+            gi = d["globalInputNC"]
+            bn_full = d["binaryInputNCHWPacked"]
+            validate_npz_shard_schema(bn_full, gi, gt, pt, f)
+            bn = bn_full[:, :3, :]
+            ok_mask = valid_board_mask(bn)
             no_overlap = (bn[:, 1, :] & bn[:, 2, :]).sum(axis=1) == 0
             ok_td0 = valid_wld_mask(gt[:, 0:3])
             ok_td4 = valid_wld_mask(gt[:, 16:19])
             ok_wld = ok_td0 & ok_td4
             p_raw = pt[:, 0, :225]
             nonneg_p = np.isfinite(p_raw).all(axis=1) & (p_raw >= 0).all(axis=1)
-            valid = (gt[:, 25] > 0.0) & (gt[:, 26] > 0.0) & no_overlap & ok_wld & nonneg_p & (p_raw.sum(axis=1) > 0)
+            valid = (
+                (gt[:, 25] > 0.0)
+                & (gt[:, 26] > 0.0)
+                & ok_mask
+                & no_overlap
+                & ok_wld
+                & nonneg_p
+                & (p_raw.sum(axis=1) > 0)
+            )
             raw_total += len(gt)
+            dropped_bad_mask += int((~ok_mask).sum())
             dropped_bad_wld += int((~ok_wld).sum())
             dropped_invalid += int((~valid).sum())
             if not np.any(valid):
@@ -521,14 +573,14 @@ def main():
             gt_v[:, 0:3] = clip_and_renorm_wld(gt_v[:, 0:3])
             gt_v[:, 16:19] = clip_and_renorm_wld(gt_v[:, 16:19])
             bin_list.append(bn[valid].copy())
-            gi_list.append(d["globalInputNC"][valid].copy())
+            gi_list.append(gi[valid].copy())
             gt_list.append(gt_v)
             pt_list.append(pt[valid, :1, :226].copy())
 
     if not bin_list:
         raise RuntimeError(
             f"No valid rows survived initial filtering across {len(files)} file(s) "
-            f"(raw={raw_total:,}, bad_wld={dropped_bad_wld:,})"
+            f"(raw={raw_total:,}, bad_mask={dropped_bad_mask:,}, bad_wld={dropped_bad_wld:,})"
         )
 
     bin_arr = np.concatenate(bin_list, axis=0)
@@ -540,7 +592,7 @@ def main():
     n0 = len(gt_arr)
     print(
         f"Loaded {len(files)} files: raw={raw_total:,}, dropped_invalid={dropped_invalid:,} "
-        f"(bad_wld={dropped_bad_wld:,}), valid={n0:,} ({time.time()-t0:.1f}s)"
+        f"(bad_mask={dropped_bad_mask:,}, bad_wld={dropped_bad_wld:,}), valid={n0:,} ({time.time()-t0:.1f}s)"
     )
 
     t_h = time.time()
@@ -667,15 +719,16 @@ def main():
         idx = perm[i * args.shard_size : min(n_final, (i + 1) * args.shard_size)]
         pt_shard = np.zeros((len(idx), 2, 226), dtype=np.int16)
         pt_shard[:, 0, :225] = q_pol[idx]
-        tmp_path = os.path.join(args.output_dir, f"clean_{i:04d}.tmp.npz")
         out_path = os.path.join(args.output_dir, f"clean_{i:04d}.npz")
-        np.savez_compressed(
-            tmp_path,
-            binaryInputNCHWPacked=bin_arr[idx],
-            globalInputNC=gi_arr[idx],
-            globalTargetsNC=gt_arr[idx],
-            policyTargetsNCMove=pt_shard,
-        )
+        tmp_path = out_path + ".tmp"
+        with open(tmp_path, "wb") as tf:
+            np.savez_compressed(
+                tf,
+                binaryInputNCHWPacked=bin_arr[idx],
+                globalInputNC=gi_arr[idx],
+                globalTargetsNC=gt_arr[idx],
+                policyTargetsNCMove=pt_shard,
+            )
         os.replace(tmp_path, out_path)
         written_paths.add(os.path.realpath(out_path))
 

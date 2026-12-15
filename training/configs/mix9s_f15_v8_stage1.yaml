@@ -3,7 +3,7 @@
 # Checkpoints saved at 12k / 24k / 36k / 48k / 60k / 72k.
 # Apply patches/trainer-d4-hard-symmetry.patch to pytorch-nnue-trainer@3aaf991 first.
 # Note: On 256+ GiB RAM 4x4090 hosts, set `data_pipeline` explicitly (e.g.
-# `decoded_cache_bytes: 120GiB`) to prevent adaptive-cache reload thrashing.
+# `host_memory_budget: 120GiB`) to prevent adaptive-cache reload thrashing.
 rundir: run_dirs/momoku_mix9s_v8
 model_type: mix9s
 model_args:

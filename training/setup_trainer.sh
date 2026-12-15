@@ -43,6 +43,7 @@ pip install pybind11 accelerate configargparse pyyaml tqdm tensorboard lz4
 
 python -m py_compile \
   train.py export.py \
+  dataset/pipeline/line_encoding.py \
   model/layers/directional.py \
   model/layers/convolution.py \
   model/layers/linear.py \

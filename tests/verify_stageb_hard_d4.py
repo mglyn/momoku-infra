@@ -24,6 +24,7 @@ Hardened against all Astra Round 3 B-03/B-04 findings:
 """
 
 import argparse
+import contextlib
 import io
 import os
 import struct
@@ -74,40 +75,38 @@ def build_batch(boards_np: np.ndarray, device: torch.device) -> dict:
     }
 
 
+def _has_nnue_1(line: str) -> bool:
+    toks = line.split()
+    for i in range(len(toks) - 1):
+        if toks[i] == "nnue" and toks[i + 1] == "1":
+            return True
+    return False
+
+
 def _unpack_10bit_codebook(buf: bytes, n_entries: int = 65536 * 64) -> np.ndarray:
-    """Decode Momoku/Rapfi 10-bit signed packed codebook stream back to int16."""
-    words = np.frombuffer(buf, dtype="<u8")
-    out = np.empty(n_entries, dtype=np.int16)
-    bit_pos = 0
-    word_idx = 0
-    mask = np.uint64(0x3FF)
-    for i in range(n_entries):
-        if 64 - bit_pos >= 10:
-            v = int((words[word_idx] >> np.uint64(bit_pos)) & mask)
-            bit_pos += 10
-            if bit_pos == 64:
-                bit_pos = 0
-                word_idx += 1
-        else:
-            lo_bits = 64 - bit_pos
-            lo = words[word_idx] >> np.uint64(bit_pos)
-            word_idx += 1
-            hi = words[word_idx] << np.uint64(lo_bits)
-            v = int((lo | hi) & mask)
-            bit_pos = 10 - lo_bits
-        if v >= 512:
-            v -= 1024
-        out[i] = v
-    return out.reshape(65536, 64)
+    """Vectorized decoder for Momoku/Rapfi 10-bit signed packed codebook stream back to int16."""
+    assert n_entries % 4 == 0 and len(buf) == (n_entries * 10) // 8, (
+        f"Unexpected 10-bit codebook buffer size {len(buf)} for {n_entries} entries"
+    )
+    b = np.frombuffer(buf, dtype=np.uint8).reshape(-1, 5).astype(np.uint16)
+    e0 = b[:, 0] | ((b[:, 1] & 0x03) << 8)
+    e1 = (b[:, 1] >> 2) | ((b[:, 2] & 0x0F) << 6)
+    e2 = (b[:, 2] >> 4) | ((b[:, 3] & 0x3F) << 4)
+    e3 = (b[:, 3] >> 6) | (b[:, 4] << 2)
+    vals = np.stack((e0, e1, e2, e3), axis=1).reshape(-1).astype(np.int16)
+    vals = np.where(vals >= 512, vals - 1024, vals).astype(np.int16)
+    return vals.reshape(65536, 64)
 
 
+@torch.no_grad()
 def decode_and_verify_exported_bin(
     raw_payload: bytes,
     rev_idx: np.ndarray,
     valid_mask: np.ndarray,
     model=None,
+    serializer=None,
 ) -> dict:
-    """Strictly parse and verify Mix9sVQ binary payload (rejects degenerate/all-zero payloads!)."""
+    """Strictly parse and bit-verify EVERY section of the 12,409,180-byte Mix9sVQ payload."""
     assert len(raw_payload) == EXPECTED_MIX9SVQ_PAYLOAD_BYTES, (
         f"Payload size mismatch: got {len(raw_payload)}, expected {EXPECTED_MIX9SVQ_PAYLOAD_BYTES}"
     )
@@ -119,9 +118,9 @@ def decode_and_verify_exported_bin(
     cb1_raw = raw_payload[pos : pos + cb_bytes_each]
     pos += cb_bytes_each
 
-    # Verify non-zero 10-bit codebooks (fast byte check + full decode of first/active entries)
-    assert any(b != 0 for b in cb0_raw), "Exported codebook 0 is all zeros!"
-    assert any(b != 0 for b in cb1_raw), "Exported codebook 1 is all zeros!"
+    # Full 10-bit decode of BOTH codebooks (no skipped bytes!)
+    cb0 = _unpack_10bit_codebook(cb0_raw)
+    cb1 = _unpack_10bit_codebook(cb1_raw)
 
     shape_num = 442503
     mi_bytes = shape_num * 2
@@ -137,9 +136,19 @@ def decode_and_verify_exported_bin(
     assert eq0 == 1.0, f"mapping_index[0] reverse match {eq0:.6f} != 1.0"
     assert eq1 == 1.0, f"mapping_index[1] reverse match {eq1:.6f} != 1.0"
 
-    u0 = int(len(np.unique(mi0[valid_mask])))
-    u1 = int(len(np.unique(mi1[valid_mask])))
+    active0 = np.unique(mi0[valid_mask])
+    active1 = np.unique(mi1[valid_mask])
+    u0, u1 = int(len(active0)), int(len(active1))
     assert u0 > 1 and u1 > 1, f"Degenerate mapping_index unique codes: u0={u0}, u1={u1}"
+
+    # Verify active 10-bit codebooks are non-zero, non-collapsed, and unused codes are zeroed
+    for k, (cb, active_ids) in enumerate(((cb0, active0), (cb1, active1))):
+        active_rows = cb[active_ids]
+        assert np.any(active_rows != 0), f"Exported codebook {k} active rows are all zeros!"
+        assert len(np.unique(active_rows, axis=0)) > 1, f"Exported codebook {k} active rows collapsed to 1 vector!"
+        used_flag = np.zeros(65536, dtype=bool)
+        used_flag[active_ids] = True
+        assert not np.any(cb[~used_flag] != 0), f"Exported codebook {k} has non-zero unused rows!"
 
     dw_w = np.frombuffer(raw_payload, dtype="<i2", count=9 * 32, offset=pos).reshape(9, 32)
     pos += 9 * 32 * 2
@@ -153,13 +162,53 @@ def decode_and_verify_exported_bin(
     for e_idx in (3, 5, 7):
         assert np.array_equal(dw_w[1], dw_w[e_idx]), f"DWConv edge mismatch between 1 and {e_idx}"
 
-    pos += (64 * 64) + (64 * 4)
-    pos += ((16 * 32 + 16) * 64) + ((16 * 32 + 16) * 4)
-    star_bytes = 2 * (128 * 64 + 128 * 4) + (64 * 64 + 64 * 4)
-    pos += 4 * star_bytes
+    pol_l1_w = np.frombuffer(raw_payload, dtype="<i1", count=64 * 64, offset=pos).reshape(64, 64)
+    pos += 64 * 64
+    pol_l1_b = np.frombuffer(raw_payload, dtype="<i4", count=64, offset=pos)
+    pos += 64 * 4
+    pol_l2_w = np.frombuffer(raw_payload, dtype="<i1", count=528 * 64, offset=pos).reshape(528, 64)
+    pos += 528 * 64
+    pol_l2_b = np.frombuffer(raw_payload, dtype="<i4", count=528, offset=pos)
+    pos += 528 * 4
+
+    star_decoded = {}
+    for sb_name in ("value_corner", "value_edge", "value_center", "value_quad"):
+        w0 = np.frombuffer(raw_payload, dtype="<i1", count=128 * 64, offset=pos).reshape(128, 64)
+        pos += 128 * 64
+        b0 = np.frombuffer(raw_payload, dtype="<i4", count=128, offset=pos)
+        pos += 128 * 4
+        w1 = np.frombuffer(raw_payload, dtype="<i1", count=128 * 64, offset=pos).reshape(128, 64)
+        pos += 128 * 64
+        b1 = np.frombuffer(raw_payload, dtype="<i4", count=128, offset=pos)
+        pos += 128 * 4
+        w2 = np.frombuffer(raw_payload, dtype="<i1", count=64 * 64, offset=pos).reshape(64, 64)
+        pos += 64 * 64
+        b2 = np.frombuffer(raw_payload, dtype="<i4", count=64, offset=pos)
+        pos += 64 * 4
+        star_decoded[sb_name] = (w0, b0, w1, b1, w2, b2)
 
     val_l1_w = np.frombuffer(raw_payload, dtype="<i1", count=64 * 320, offset=pos).reshape(64, 320)
     pos += 64 * 320
+    val_l1_b = np.frombuffer(raw_payload, dtype="<i4", count=64, offset=pos)
+    pos += 64 * 4
+    val_l2_w = np.frombuffer(raw_payload, dtype="<i1", count=64 * 64, offset=pos).reshape(64, 64)
+    pos += 64 * 64
+    val_l2_b = np.frombuffer(raw_payload, dtype="<i4", count=64, offset=pos)
+    pos += 64 * 4
+    val_l3_w = np.frombuffer(raw_payload, dtype="<i1", count=4 * 64, offset=pos).reshape(4, 64)
+    pos += 4 * 64
+    val_l3_b = np.frombuffer(raw_payload, dtype="<i4", count=4, offset=pos)
+    pos += 4 * 4
+
+    pol_out_w = np.frombuffer(raw_payload, dtype="<f4", count=16, offset=pos)
+    pos += 16 * 4
+    pol_out_b = np.frombuffer(raw_payload, dtype="<f4", count=1, offset=pos)
+    pos += 4
+    tail_pad = np.frombuffer(raw_payload, dtype="<i1", count=44, offset=pos)
+    pos += 44
+    assert pos == EXPECTED_MIX9SVQ_PAYLOAD_BYTES, f"Decoder cursor mismatch: {pos} != {EXPECTED_MIX9SVQ_PAYLOAD_BYTES}"
+    assert not np.any(tail_pad != 0), "Trailing 44-byte padding must be all zeros!"
+
     assert np.any(val_l1_w != 0), "Exported value_l1 weight is all zeros!"
     q0 = val_l1_w[:, 64:128]
     q1 = val_l1_w[:, 128:192]
@@ -170,13 +219,57 @@ def decode_and_verify_exported_bin(
     )
 
     if model is not None:
+        # 1. Bit-exact 10-bit codebooks against model VQ codebooks (with unused codes zeroed)
+        for k, (cb_dec, active_ids) in enumerate(((cb0, active0), (cb1, active1))):
+            raw_cb = model.vq_layers[k].codebook[0].detach().cpu().numpy()
+            exp_cb = np.around(np.clip(raw_cb, -16.0, 511.0 / 32.0) * 32.0).astype(np.int16)
+            used_flag = np.zeros(65536, dtype=bool)
+            used_flag[active_ids] = True
+            exp_cb[~used_flag] = 0
+            assert np.array_equal(cb_dec, exp_cb), f"Unpacked 10-bit codebook {k} does not match model!"
+
+        # 2. Bit-exact DWConv weight & bias
         exp_dw = model.feature_dwconv.effective_weight().detach().cpu().numpy().reshape(32, 9).T
         exp_dw_q = np.clip(np.around(np.clip(exp_dw, -32768 / 65536, 32767 / 65536) * 65536), -32768, 32767).astype(np.int16)
-        assert np.array_equal(dw_w, exp_dw_q), "Exported DWConv int16 does not match model effective_weight()!"
+        assert np.array_equal(dw_w, exp_dw_q), "Exported DWConv int16 weight does not match model!"
 
-        exp_vl1 = model.value_linear[0].effective_weight().detach().cpu().numpy()
-        exp_vl1_q = np.clip(np.around(exp_vl1 * 128), -128, 127).astype(np.int8)
-        assert np.array_equal(val_l1_w, exp_vl1_q), "Exported value_l1 int8 does not match model effective_weight()!"
+        if serializer is not None:
+            with contextlib.redirect_stdout(io.StringIO()):
+                _, exp_dw_b = serializer._export_feature_dwconv(model)
+                ep1w, ep1b, ep2w, ep2b, epow, epob = serializer._export_policy_pwconv(model)
+                esb_map = {
+                    sb_name: serializer._export_star_block(model, sb_name)
+                    for sb_name in ("value_corner", "value_edge", "value_center", "value_quad")
+                }
+                el1w, el1b, el2w, el2b, el3w, el3b = serializer._export_value(model)
+
+            assert np.array_equal(dw_b, exp_dw_b.astype("<i2")), "Exported DWConv bias mismatch!"
+            assert np.array_equal(pol_l1_w, ep1w.astype("<i1")), "Exported policy_pwconv_l1 weight mismatch!"
+            assert np.array_equal(pol_l1_b, ep1b.astype("<i4")), "Exported policy_pwconv_l1 bias mismatch!"
+            assert np.array_equal(pol_l2_w, ep2w.astype("<i1")), "Exported policy_pwconv_l2 weight mismatch!"
+            assert np.array_equal(pol_l2_b, ep2b.astype("<i4")), "Exported policy_pwconv_l2 bias mismatch!"
+            assert np.array_equal(pol_out_w, epow.astype("<f4")), "Exported policy_output weight mismatch!"
+            assert np.array_equal(pol_out_b, epob.astype("<f4")), "Exported policy_output bias mismatch!"
+
+            for sb_name, esb in esb_map.items():
+                dsb = star_decoded[sb_name]
+                for part_i, dt in enumerate(("<i1", "<i4", "<i1", "<i4", "<i1", "<i4")):
+                    assert np.array_equal(dsb[part_i], esb[part_i].astype(dt)), (
+                        f"Exported StarBlock {sb_name} part {part_i} mismatch!"
+                    )
+
+            el3w_pad = np.concatenate([el3w, np.zeros_like(el3w[:1])], axis=0)
+            el3b_pad = np.concatenate([el3b, np.zeros_like(el3b[:1])], axis=0)
+            assert np.array_equal(val_l1_w, el1w.astype("<i1")), "Exported value_l1 weight mismatch!"
+            assert np.array_equal(val_l1_b, el1b.astype("<i4")), "Exported value_l1 bias mismatch!"
+            assert np.array_equal(val_l2_w, el2w.astype("<i1")), "Exported value_l2 weight mismatch!"
+            assert np.array_equal(val_l2_b, el2b.astype("<i4")), "Exported value_l2 bias mismatch!"
+            assert np.array_equal(val_l3_w, el3w_pad.astype("<i1")), "Exported value_l3 weight mismatch!"
+            assert np.array_equal(val_l3_b, el3b_pad.astype("<i4")), "Exported value_l3 bias mismatch!"
+        else:
+            exp_vl1 = model.value_linear[0].effective_weight().detach().cpu().numpy()
+            exp_vl1_q = np.clip(np.around(exp_vl1 * 128), -128, 127).astype(np.int8)
+            assert np.array_equal(val_l1_w, exp_vl1_q), "Exported value_l1 int8 does not match model effective_weight()!"
 
     return {
         "payload_bytes": len(raw_payload),
@@ -184,10 +277,13 @@ def decode_and_verify_exported_bin(
         "mapping_index1_rev_eq": eq1,
         "mapping0_unique_codes": u0,
         "mapping1_unique_codes": u1,
+        "codebook0_active_unique_quant": int(len(np.unique(cb0[active0], axis=0))),
+        "codebook1_active_unique_quant": int(len(np.unique(cb1[active1], axis=0))),
         "dwconv_corners_exact": True,
         "dwconv_edges_exact": True,
         "value_l1_quads_exact": True,
         "dwconv_nonzero_ch": dw_nonzero_ch,
+        "full_section_verified": serializer is not None,
     }
 
 
@@ -221,10 +317,10 @@ def verify_momoku_8sym(momoku_bin: str, weight_path: str, n_boards: int = 20) ->
     pol_lines = [l.strip() for l in proc.stdout.splitlines() if l.startswith("info policy ")]
     assert len(eval_lines) == n_boards * 8 and len(pol_lines) == n_boards * 8
 
-    # Enforce nnue 1 on EVERY single eval and policy line!
+    # Enforce exact token `nnue 1` (rejects `nnue 10`, `nnue 0`, etc.) on EVERY eval and policy line!
     for i, (el, pl) in enumerate(zip(eval_lines, pol_lines)):
-        assert " nnue 1" in el, f"Row {i} eval did not use NNUE: {el}"
-        assert " nnue 1" in pl, f"Row {i} policy did not use NNUE: {pl}"
+        assert _has_nnue_1(el), f"Row {i} eval did not use NNUE (exact token nnue 1): {el}"
+        assert _has_nnue_1(pl), f"Row {i} policy did not use NNUE (exact token nnue 1): {pl}"
 
     max_groups = 0
     group_counts = []
@@ -247,8 +343,13 @@ def verify_momoku_8sym(momoku_bin: str, weight_path: str, n_boards: int = 20) ->
             for tok in pp:
                 if ":" not in tok:
                     continue
-                sq, pm = tok.split(":")
-                rx, ry = map(int, sq.split(","))
+                sq, pm_s = tok.split(":", 1)
+                parts = sq.split(",")
+                assert len(parts) == 2, f"Board {b} sym {s} malformed policy coord {sq!r}"
+                rx, ry = int(parts[0]), int(parts[1])
+                assert 0 <= rx < 15 and 0 <= ry < 15, f"Board {b} sym {s} out-of-bounds policy coord {(rx, ry)}"
+                pm_val = int(pm_s)
+                assert pm_val >= 0, f"Board {b} sym {s} negative policy weight {pm_val} at {sq!r}"
                 x, y = rx, ry
                 if flip:
                     x = 14 - x
@@ -256,7 +357,8 @@ def verify_momoku_8sym(momoku_bin: str, weight_path: str, n_boards: int = 20) ->
                     x, y = y, 14 - x
                 sq0 = f"{x},{y}"
                 assert sq0 not in occ0, f"Board {b} sym {s} returned policy on occupied cell {sq0}!"
-                cur_map[sq0] = int(pm)
+                assert sq0 not in cur_map, f"Board {b} sym {s} returned duplicate policy cell {sq0}!"
+                cur_map[sq0] = pm_val
             assert len(cur_map) > 0, f"Board {b} sym {s} returned EMPTY policy!"
             assert sum(cur_map.values()) > 0, f"Board {b} sym {s} returned zero-mass policy!"
             if s == 0:
@@ -466,7 +568,26 @@ def main():
         f"Expected >= 4 post-init steps, got inited_at={inited_both_at}, post={post_init_steps}"
     )
     assert len(seen_schemas) == 1, f"Metric schema mutated across kmeans_init: {seen_schemas}"
-    print(f"[3/6] S2 uninit-guard + kmeans_init (step {inited_both_at}) + {post_init_steps} post-init steps + fixed schema PASS")
+
+    # Verify bool line_encoding AND invalid encoding ID (177154) are rejected loudly!
+    s2_kmeans_probe.eval()
+    bad_b = build_batch(make_random_boards(1, rng), device)
+    bad_bool = dict(bad_b, line_encoding=torch.zeros_like(bad_b["line_encoding"], dtype=torch.bool))
+    try:
+        with torch.no_grad():
+            s2_kmeans_probe(bad_bool)
+        raise AssertionError("bool line_encoding was NOT rejected!")
+    except TypeError:
+        pass
+    bad_hole = dict(bad_b, line_encoding=bad_b["line_encoding"].clone())
+    bad_hole["line_encoding"].fill_(177154)
+    try:
+        with torch.no_grad():
+            s2_kmeans_probe(bad_hole)
+        raise AssertionError("Invalid encoding hole 177154 was NOT rejected!")
+    except ValueError:
+        pass
+    print(f"[3/6] S2 uninit-guard + kmeans_init (step {inited_both_at}) + {post_init_steps} post-init steps + bool/hole guards PASS")
 
     # 4. Anti-false-positive self-test: all-zero 12,409,180-byte payload MUST fail decode_and_verify_exported_bin!
     try:
@@ -507,8 +628,39 @@ def main():
     with torch.no_grad():
         ser.serialize(buf, s2_export, device)
     raw_payload = buf.getvalue()
-    bin_stats = decode_and_verify_exported_bin(raw_payload, rev_idx, valid_mask, model=s2_export)
-    print(f"[5/6] Real Mix9svqNetSerializer 12,409,180B binary & bit-exact model match PASS: {bin_stats}")
+    bin_stats = decode_and_verify_exported_bin(raw_payload, rev_idx, valid_mask, model=s2_export, serializer=ser)
+
+    # Single-byte mutation negative tests across EVERY serialized section (zero false positives!)
+    cb_bytes_each = (65536 * 64 * 10 + 63) // 64 * 8
+    mi_bytes = 442503 * 2
+    dw_off = 2 * cb_bytes_each + 2 * mi_bytes
+    pol_l1_off = dw_off + 9 * 32 * 2 + 32 * 2
+    star_off = pol_l1_off + 64 * 64 + 64 * 4 + 528 * 64 + 528 * 4
+    val_l1_off = star_off + 4 * (2 * (128 * 64 + 128 * 4) + 64 * 64 + 64 * 4)
+    val_l2_off = val_l1_off + 64 * 320 + 64 * 4
+    pol_out_off = val_l2_off + 64 * 64 + 64 * 4 + 4 * 64 + 4 * 4
+    tail_off = EXPECTED_MIX9SVQ_PAYLOAD_BYTES - 1
+    for sec_name, byte_off in (
+        ("codebook0", 17),
+        ("codebook1", cb_bytes_each + 17),
+        ("mapping0", 2 * cb_bytes_each + 2),
+        ("dwconv", dw_off + 3),
+        ("policy_pwconv", pol_l1_off + 5),
+        ("star_block", star_off + 9),
+        ("value_l1", val_l1_off + 11),
+        ("value_l2", val_l2_off + 7),
+        ("policy_output", pol_out_off + 1),
+        ("tail_padding", tail_off),
+    ):
+        mut = bytearray(raw_payload)
+        mut[byte_off] ^= 0x01
+        try:
+            decode_and_verify_exported_bin(bytes(mut), rev_idx, valid_mask, model=s2_export, serializer=ser)
+            raise AssertionError(f"Single-byte mutation in section {sec_name!r} at offset {byte_off} was NOT caught!")
+        except AssertionError as ae:
+            if "NOT caught" in str(ae):
+                raise
+    print(f"[5/6] Real Mix9svqNetSerializer 12,409,180B full bit-exact + 10-section mutation tests PASS: {bin_stats}")
 
     # 6. Write real LZ4 weight + optional Momoku C++ AVX2 8-sym check
     if args.export_out or args.momoku_bin:

@@ -24,6 +24,8 @@ import multiprocessing as mp
 import os
 import queue
 import random
+import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -159,33 +161,60 @@ def is_trusted_exact_ab(
     )
 
 
+def _is_strict_int(x) -> bool:
+    return type(x) is int
+
+
 def extract_game_bound_array(g: dict) -> tuple[int, list[str], list[int]]:
     """Validate and extract (record_version, bounds, perturbed) from one AB game JSON.
 
     - Legacy v1 records lacking `bd` return `record_version=1`, `bd=["?"] * len(sc)`.
-    - v2+ records MUST supply `bd`, `pt`, `dp` with exact length == `len(sc)` and `pt` in `{0, 1}`.
-    - If `mv` and `op` are present, enforces `len(mv) == op + len(sc)`, valid non-overlapping
-      coordinates in [0, 14], and `w` in `{"B", "W", "D"}`.
+    - v2+ records MUST supply `mv`, `op`, `w`, `bd`, `pt`, `dp`, `sc` with strict integer types
+      (`type(x) is int`, rejecting floats like `0.9` or booleans), exact lengths, `pt` in `{0, 1}`,
+      `len(mv) == op + len(sc)`, valid non-overlapping coordinates in `[0, 14]`, and `w` in `{"B", "W", "D"}`.
     """
     if "sc" not in g or "dp" not in g:
         raise ValueError("Malformed AB record: missing 'sc' or 'dp'")
     scs = g["sc"]
     dps = g["dp"]
+    if not isinstance(scs, list) or not isinstance(dps, list):
+        raise ValueError("Malformed AB record: 'sc' and 'dp' must be lists")
     n = len(scs)
     if len(dps) != n:
         raise ValueError(f"Malformed AB record: len(dp)={len(dps)} != len(sc)={n}")
+    if any(not _is_strict_int(x) for x in scs):
+        raise ValueError("Malformed AB record: 'sc' elements must be strict integers")
+    if any(not _is_strict_int(x) for x in dps):
+        raise ValueError("Malformed AB record: 'dp' elements must be strict integers")
+
+    raw_ver = g.get("v", 1)
+    if not _is_strict_int(raw_ver) or raw_ver < 1:
+        raise ValueError(f"Malformed AB record: invalid version v={raw_ver!r}")
+    rec_ver = raw_ver
+
+    if rec_ver >= 2:
+        for req_key in ("mv", "op", "w", "bd", "pt"):
+            if req_key not in g or g[req_key] is None:
+                raise ValueError(f"Malformed v2 AB record: missing required {req_key!r}")
 
     if "w" in g and g["w"] not in ("B", "W", "D"):
         raise ValueError(f"Malformed AB record: invalid winner {g['w']!r}")
 
-    if "mv" in g and "op" in g:
+    if "mv" in g or "op" in g:
+        if "mv" not in g or "op" not in g:
+            raise ValueError("Malformed AB record: 'mv' and 'op' must both be present")
         mvs = g["mv"]
-        op = int(g["op"])
-        if op < 0 or len(mvs) != op + n:
+        raw_op = g["op"]
+        if not isinstance(mvs, list) or not _is_strict_int(raw_op) or raw_op < 0:
+            raise ValueError(f"Malformed AB record: invalid 'mv' or 'op'={raw_op!r}")
+        op = raw_op
+        if len(mvs) != op + n:
             raise ValueError(f"Malformed AB record: len(mv)={len(mvs)} != op({op}) + len(sc)({n})")
         seen_cells = set()
         for sq in mvs:
-            parts = str(sq).split(",")
+            if not isinstance(sq, str):
+                raise ValueError(f"Malformed AB coordinate: {sq!r}")
+            parts = sq.split(",")
             if len(parts) != 2:
                 raise ValueError(f"Malformed AB coordinate: {sq!r}")
             x, y = int(parts[0]), int(parts[1])
@@ -196,29 +225,22 @@ def extract_game_bound_array(g: dict) -> tuple[int, list[str], list[int]]:
                 raise ValueError(f"Duplicate AB move at cell {cell}")
             seen_cells.add(cell)
 
-    rec_ver = int(g.get("v", 1))
     pts = g.get("pt")
-    if rec_ver >= 2:
-        if pts is None:
-            raise ValueError("Malformed v2 AB record: missing required 'pt' perturbation array")
-        if "bd" not in g or g["bd"] is None:
-            raise ValueError("Malformed v2 AB record: missing required 'bd' bound array")
-
     if pts is None:
         pts_list = [0] * n
     else:
-        if len(pts) != n:
-            raise ValueError(f"Malformed AB record: len(pt)={len(pts)} != len(sc)={n}")
-        pts_list = [int(x) for x in pts]
-        if any(v not in (0, 1) for v in pts_list):
-            raise ValueError("Malformed AB record: 'pt' values must be in {0, 1}")
+        if not isinstance(pts, list) or len(pts) != n:
+            raise ValueError(f"Malformed AB record: len(pt)={len(pts) if isinstance(pts, list) else type(pts)} != len(sc)={n}")
+        if any(not (_is_strict_int(x) and x in (0, 1)) for x in pts):
+            raise ValueError("Malformed AB record: 'pt' values must be strict int in {0, 1}")
+        pts_list = list(pts)
 
     if "bd" not in g or g["bd"] is None:
         return 1, ["?"] * n, pts_list
 
     bds = g["bd"]
-    if len(bds) != n:
-        raise ValueError(f"Malformed AB record: len(bd)={len(bds)} != len(sc)={n}")
+    if not isinstance(bds, list) or len(bds) != n:
+        raise ValueError(f"Malformed AB record: len(bd)={len(bds) if isinstance(bds, list) else type(bds)} != len(sc)={n}")
 
     return rec_ver, [str(x) for x in bds], pts_list
 
@@ -348,6 +370,8 @@ def clean_policy_arr(
     policy_sum: int = 30000,
 ) -> np.ndarray:
     """Mask occupied cells, apply optional min_prob/temp, and quantize by largest remainder."""
+    if not _is_strict_int(policy_sum) or policy_sum < 1 or policy_sum > 32767:
+        raise ValueError(f"policy_sum must be an int in [1, 32767], got {policy_sum!r}")
     if not np.isfinite(row).all() or float(row.min()) < 0.0:
         return np.zeros(225, dtype=np.int16)
     p = row.astype(np.float64, copy=True)
@@ -401,6 +425,13 @@ def clean_policy_arr(
 
 
 def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
+    n_total = len(items)
+    if n_total == 0:
+        raise ValueError(f"GPU {gpu_id} received 0 items to relabel; refusing silent empty success.")
+    policy_sum = args_dict["policy_sum"]
+    if not _is_strict_int(policy_sum) or policy_sum < 1 or policy_sum > 32767:
+        raise ValueError(f"policy_sum must be an int in [1, 32767], got {policy_sum!r}")
+
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
 
@@ -414,16 +445,27 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
         cfg_path = tf.name
 
     t_gpu = time.time()
-    n_total = len(items)
-    shard_size = args_dict["shard_size"]
+    shard_size = int(args_dict["shard_size"])
+    if shard_size <= 0:
+        raise ValueError(f"shard_size must be > 0, got {shard_size}")
     n_shards = (n_total + shard_size - 1) // shard_size
     written_rows = 0
     ab_cp_temp = float(args_dict["ab_cp_temp"])
     raw_pol_w = float(args_dict["raw_policy_weight"])
     raw_pol_max_top1 = float(args_dict["raw_policy_max_top1"])
-    policy_sum = int(args_dict["policy_sum"])
     resp_timeout = float(args_dict.get("response_timeout", 120.0))
     prefix = args_dict["shard_prefix"]
+
+    # Stage shards privately; NEVER publish into output_dir until stdin closed, stdout drained to EOF, and rc == 0!
+    external_staging = args_dict.get("staging_dir")
+    if external_staging:
+        staging_dir = external_staging
+        own_staging = False
+    else:
+        os.makedirs(args_dict["output_dir"], exist_ok=True)
+        staging_dir = tempfile.mkdtemp(prefix=f".staging_g{gpu_id}_", dir=args_dict["output_dir"])
+        own_staging = True
+    staged_files: list[tuple[str, str]] = []
 
     diag = {
         "requested_rows": n_total,
@@ -438,6 +480,16 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
     }
 
     proc = None
+
+    def _on_term(_signum, _frame):
+        raise SystemExit(143)
+
+    if threading.current_thread() is threading.main_thread():
+        try:
+            signal.signal(signal.SIGTERM, _on_term)
+        except Exception:
+            pass
+
     try:
         proc = subprocess.Popen(
             [args_dict["katago"], "analysis", "-model", args_dict["model"], "-config", cfg_path],
@@ -639,16 +691,19 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
                     f"GPU {gpu_id} shard {shard_idx} produced 0 valid rows out of {m} requested; refusing to write empty NPZ."
                 )
 
-            tmp_path = os.path.join(args_dict["output_dir"], f"{prefix}_g{gpu_id}_{shard_idx:04d}.tmp.npz")
-            out_path = os.path.join(args_dict["output_dir"], f"{prefix}_g{gpu_id}_{shard_idx:04d}.npz")
-            np.savez_compressed(
-                tmp_path,
-                binaryInputNCHWPacked=bin_arr,
-                globalInputNC=gi_arr,
-                globalTargetsNC=gt_arr,
-                policyTargetsNCMove=pt_arr,
-            )
-            os.replace(tmp_path, out_path)
+            shard_name = f"{prefix}_g{gpu_id}_{shard_idx:04d}.npz"
+            staged_path = os.path.join(staging_dir, shard_name)
+            tmp_path = staged_path + ".tmp"
+            with open(tmp_path, "wb") as tf:
+                np.savez_compressed(
+                    tf,
+                    binaryInputNCHWPacked=bin_arr,
+                    globalInputNC=gi_arr,
+                    globalTargetsNC=gt_arr,
+                    policyTargetsNCMove=pt_arr,
+                )
+            os.replace(tmp_path, staged_path)
+            staged_files.append((staged_path, os.path.join(args_dict["output_dir"], shard_name)))
             written_rows += len(gt_arr)
             diag["written_rows"] = written_rows
             el = time.time() - t_gpu
@@ -662,9 +717,30 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
             )
 
         proc.stdin.close()
+        # Drain stdout completely to EOF and reject any trailing errors or unexpected extra lines
+        eof_deadline = time.monotonic() + min(resp_timeout, 60.0)
+        while True:
+            rem = max(0.05, eof_deadline - time.monotonic())
+            try:
+                trailing = resp_q.get(timeout=rem)
+            except queue.Empty as exc:
+                raise TimeoutError(f"GPU {gpu_id} timed out waiting for KataGomo stdout EOF") from exc
+            if trailing is None:
+                break
+            if trailing.strip():
+                raise RuntimeError(
+                    f"GPU {gpu_id} received unexpected trailing KataGomo output after final response: "
+                    f"{trailing.strip()[:200]!r}"
+                )
+
         rc = proc.wait(timeout=60)
         if rc != 0:
             raise RuntimeError(f"GPU {gpu_id} KataGomo analysis exited with non-zero code {rc}")
+
+        # Publish locally staged shards ONLY after KataGomo closed cleanly with rc == 0
+        if own_staging:
+            for src_p, dst_p in staged_files:
+                os.replace(src_p, dst_p)
     finally:
         if proc is not None and proc.poll() is None:
             try:
@@ -680,6 +756,8 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
             os.remove(cfg_path)
         except OSError:
             pass
+        if own_staging and os.path.isdir(staging_dir):
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
     ret_queue.put((gpu_id, written_rows, n_shards, diag))
 
@@ -710,8 +788,30 @@ def main():
     ap.add_argument("--analysis-threads", type=int, default=128)
     ap.add_argument("--nn-threads", type=int, default=2)
     ap.add_argument("--exclude-json", nargs="*", default=[])
+    ap.add_argument("--overwrite", action="store_true", default=False, help="Replace existing same-prefix shards")
+    ap.add_argument(
+        "--skip-corrupt-shards",
+        action="store_true",
+        default=False,
+        help="Atomically discard & skip corrupt input .jsonl.gz shards instead of failing",
+    )
     ap.add_argument("--seed", type=int, default=20261215)
     args = ap.parse_args()
+
+    if not _is_strict_int(args.policy_sum) or args.policy_sum < 1 or args.policy_sum > 32767:
+        raise ValueError(f"--policy-sum must be an int in [1, 32767], got {args.policy_sum!r}")
+    if args.visits <= 0:
+        raise ValueError(f"--visits must be > 0, got {args.visits}")
+    if args.shard_size <= 0:
+        raise ValueError(f"--shard-size must be > 0, got {args.shard_size}")
+    if not (math.isfinite(args.ab_cp_temp) and args.ab_cp_temp > 0.0):
+        raise ValueError(f"--ab-cp-temp must be finite and > 0, got {args.ab_cp_temp}")
+    if not (math.isfinite(args.raw_policy_weight) and 0.0 <= args.raw_policy_weight <= 1.0):
+        raise ValueError(f"--raw-policy-weight must be finite in [0, 1], got {args.raw_policy_weight}")
+    if not (math.isfinite(args.policy_temp) and args.policy_temp > 0.0):
+        raise ValueError(f"--policy-temp must be finite and > 0, got {args.policy_temp}")
+    if not (math.isfinite(args.policy_min_prob) and 0.0 <= args.policy_min_prob < 1.0):
+        raise ValueError(f"--policy-min-prob must be finite in [0, 1), got {args.policy_min_prob}")
 
     gpu_ids = [int(x.strip()) for x in args.gpu_ids.split(",") if x.strip() != ""]
     if not gpu_ids or len(set(gpu_ids)) != len(gpu_ids):
@@ -720,6 +820,13 @@ def main():
     t0 = time.time()
     rng = random.Random(args.seed)
     os.makedirs(args.output_dir, exist_ok=True)
+    existing_prefix = sorted(glob.glob(os.path.join(args.output_dir, f"{args.shard_prefix}_g*_*.npz")))
+    if existing_prefix and not args.overwrite:
+        raise FileExistsError(
+            f"Output dir {args.output_dir} already has {len(existing_prefix)} shard(s) matching "
+            f"{args.shard_prefix}_g*_*.npz; pass --overwrite or use a fresh output directory."
+        )
+
     excluded = load_excluded_keys(args.exclude_json)
     print(f"Loaded {len(excluded):,} excluded held-out D4 keys.", flush=True)
 
@@ -738,6 +845,13 @@ def main():
     dedup_skipped = 0
 
     for fp in files:
+        file_items = []
+        file_keys: set[int] = set()
+        file_games = 0
+        file_rejected = 0
+        file_legacy = 0
+        file_raw_plies = 0
+        file_dedup = 0
         try:
             with gzip.open(fp, "rt", encoding="utf-8") as gz:
                 for line in gz:
@@ -745,13 +859,13 @@ def main():
                         continue
                     try:
                         g = json.loads(line)
-                        total_games += 1
+                        file_games += 1
                         rec_ver, bds, pts_arr = extract_game_bound_array(g)
                     except (ValueError, KeyError, json.JSONDecodeError):
-                        rejected_games += 1
+                        file_rejected += 1
                         continue
                     if rec_ver < 2:
-                        legacy_games += 1
+                        file_legacy += 1
 
                     mvs = g["mv"]
                     op = int(g["op"])
@@ -781,15 +895,15 @@ def main():
                         if ply >= args.late_ply and rng.random() > args.late_keep_prob:
                             continue
 
-                        raw_plies += 1
+                        file_raw_plies += 1
                         stm_is_b = (ply % 2 == 0)
                         own = b_pts if stm_is_b else w_pts
                         opp = w_pts if stm_is_b else b_pts
                         key = d4_key(own, opp)
-                        if key in seen:
-                            dedup_skipped += 1
+                        if key in seen or key in file_keys:
+                            file_dedup += 1
                             continue
-                        seen.add(key)
+                        file_keys.add(key)
 
                         if w_game == "D":
                             out_wld = (0.0, 0.0, 1.0)
@@ -799,7 +913,7 @@ def main():
                             out_wld = (0.0, 1.0, 0.0)
 
                         is_priority = 1 if ("cand" in matchup or "v4" in matchup or "v5" in matchup or (8 <= ply <= 48)) else 0
-                        items.append(
+                        file_items.append(
                             (
                                 bytes(idxs[:ply]),
                                 stm_is_b,
@@ -813,7 +927,18 @@ def main():
                             )
                         )
         except Exception as e:
-            print(f"WARN skipping corrupt shard {fp}: {e}", flush=True)
+            if not args.skip_corrupt_shards:
+                raise RuntimeError(f"Failed reading input shard {fp}: {e}") from e
+            print(f"WARN atomically discarding corrupt shard {fp}: {e}", flush=True)
+            continue
+
+        seen.update(file_keys)
+        items.extend(file_items)
+        total_games += file_games
+        rejected_games += file_rejected
+        legacy_games += file_legacy
+        raw_plies += file_raw_plies
+        dedup_skipped += file_dedup
 
     print(
         f"Extracted {len(items):,} unique AB positions from {total_games:,} games "
@@ -821,6 +946,8 @@ def main():
         f"raw_in_range={raw_plies:,}, d4_dedup_skipped={dedup_skipped:,}) in {time.time()-t0:.1f}s.",
         flush=True,
     )
+    if not items:
+        raise RuntimeError("Extracted 0 unique AB positions to relabel; refusing silent empty success.")
 
     if args.max_positions > 0 and len(items) > args.max_positions:
         pri = [x for x in items if x[8] == 1]
@@ -836,9 +963,12 @@ def main():
     del seen
 
     n_gpus = len(gpu_ids)
-    args_dict = vars(args)
+    active_slices = [(gid, items[k::n_gpus]) for k, gid in enumerate(gpu_ids) if items[k::n_gpus]]
+    staging_dir = tempfile.mkdtemp(prefix=f".staging_{args.shard_prefix}_", dir=args.output_dir)
+    args_dict = dict(vars(args))
+    args_dict["staging_dir"] = staging_dir
     print(
-        f"Launching {n_gpus} GPU worker(s) {gpu_ids} | visits={args.visits} | "
+        f"Launching {len(active_slices)} GPU worker(s) {[g for g, _ in active_slices]} | visits={args.visits} | "
         f"T_cp={args.ab_cp_temp} | raw_pol_w={args.raw_policy_weight} | pol_sum={args.policy_sum}",
         flush=True,
     )
@@ -846,36 +976,60 @@ def main():
     t_run = time.time()
     ret_q = mp.Queue()
     procs = []
-    for k, gid in enumerate(gpu_ids):
-        sub = items[k::n_gpus]
-        p = mp.Process(target=gpu_worker, args=(gid, sub, args_dict, ret_q))
-        p.start()
-        procs.append(p)
+    try:
+        for gid, sub in active_slices:
+            p = mp.Process(target=gpu_worker, args=(gid, sub, args_dict, ret_q))
+            p.start()
+            procs.append(p)
 
-    tot_rows = 0
-    tot_shards = 0
-    received = 0
-    agg_diag = {}
-    while received < len(gpu_ids):
-        try:
-            gid, r_cnt, s_cnt, w_diag = ret_q.get(timeout=5.0)
-            tot_rows += r_cnt
-            tot_shards += s_cnt
-            received += 1
-            for k, v in w_diag.items():
-                agg_diag[k] = agg_diag.get(k, 0) + v
-        except queue.Empty:
-            for p in procs:
-                if not p.is_alive() and p.exitcode not in (0, None):
-                    for q_p in procs:
-                        if q_p.is_alive():
-                            q_p.terminate()
-                    raise RuntimeError(f"GPU worker pid={p.pid} died with exit code {p.exitcode}")
+        tot_rows = 0
+        tot_shards = 0
+        received = 0
+        agg_diag = {}
+        while received < len(active_slices):
+            try:
+                gid, r_cnt, s_cnt, w_diag = ret_q.get(timeout=2.0)
+                tot_rows += r_cnt
+                tot_shards += s_cnt
+                received += 1
+                for k, v in w_diag.items():
+                    agg_diag[k] = agg_diag.get(k, 0) + v
+            except queue.Empty:
+                for p in procs:
+                    if not p.is_alive() and p.exitcode not in (0, None):
+                        raise RuntimeError(f"GPU worker pid={p.pid} died with exit code {p.exitcode}")
 
-    for p in procs:
-        p.join(timeout=30)
-        if p.exitcode != 0:
-            raise RuntimeError(f"GPU worker exited with code {p.exitcode}")
+        for p in procs:
+            p.join(timeout=30)
+            if p.exitcode != 0:
+                raise RuntimeError(f"GPU worker exited with code {p.exitcode}")
+
+        staged_shards = sorted(glob.glob(os.path.join(staging_dir, f"{args.shard_prefix}_g*_*.npz")))
+        if not staged_shards or tot_rows == 0:
+            raise RuntimeError("Relabel workers produced 0 shards/rows; refusing to publish.")
+
+        published = set()
+        for src_p in staged_shards:
+            dst_p = os.path.join(args.output_dir, os.path.basename(src_p))
+            os.replace(src_p, dst_p)
+            published.add(os.path.realpath(dst_p))
+
+        for old_f in existing_prefix:
+            if os.path.realpath(old_f) not in published and os.path.exists(old_f):
+                os.remove(old_f)
+    except BaseException:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+        for p in procs:
+            p.join(timeout=5)
+            if p.is_alive():
+                p.kill()
+                p.join(timeout=5)
+        raise
+    finally:
+        if os.path.isdir(staging_dir):
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
     el = time.time() - t_run
     print(

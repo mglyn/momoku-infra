@@ -20,6 +20,13 @@ import sys
 import tempfile
 import threading
 import time
+from pathlib import Path
+
+_DATAGEN_DIR = str(Path(__file__).resolve().parents[1] / "datagen")
+if _DATAGEN_DIR not in sys.path:
+    sys.path.insert(0, _DATAGEN_DIR)
+
+from relabel_ab_to_npz import parse_katagomo_wdl  # noqa: E402
 
 GTP_COLS = "ABCDEFGHJKLMNOP"  # 15 columns (skips 'I')
 
@@ -82,78 +89,42 @@ def parse_oracle_response(src: dict, resp: dict, top_k_policy: int = 24, default
 
     ri = resp["rootInfo"]
     expected_stm = "B" if (len(src["moves"]) % 2 == 0) else "W"
-    got_stm = ri.get("currentPlayer")
-    if got_stm is None:
-        raise RuntimeError(f"Oracle response id={pid!r} missing mandatory rootInfo.currentPlayer")
-    if got_stm != expected_stm:
-        raise RuntimeError(
-            f"Oracle STM mismatch on id={pid!r}: len(moves)={len(src['moves'])} expects {expected_stm}, got {got_stm}"
-        )
-    stm = expected_stm
-
-    if "winrate" not in ri:
-        raise ValueError(f"Oracle response id={pid!r} missing rootInfo.winrate")
-    stm_wr = float(ri["winrate"])
-    if not math.isfinite(stm_wr) or stm_wr < -1e-4 or stm_wr > 1.0 + 1e-4:
-        raise ValueError(f"Oracle response id={pid!r} has invalid winrate={stm_wr}")
-    stm_wr = max(0.0, min(1.0, stm_wr))
-
     move_infos = resp.get("moveInfos", [])
+    try:
+        stm_w, stm_l, clamped_draw, wdl_diag = parse_katagomo_wdl(ri, move_infos, expected_stm)
+    except ValueError as ve:
+        if "currentPlayer" in str(ve) or "STM mismatch" in str(ve):
+            raise RuntimeError(f"Oracle id={pid!r}: {ve}") from ve
+        raise ValueError(f"Oracle id={pid!r}: {ve}") from ve
+
+    stm = expected_stm
+    stm_wdl = [stm_w, clamped_draw, stm_l]
     total_v = sum(int(m.get("visits", 0)) for m in move_infos)
 
-    missing_dr_moves = 0
-    if "drawrate" in ri:
-        raw_draw = float(ri["drawrate"])
-        draw_source = "root_drawrate"
-    elif total_v > 0:
-        acc_d = 0.0
-        v_with_dr = 0
-        for m in move_infos:
-            v = int(m.get("visits", 0))
-            if v <= 0:
-                continue
-            if "drawrate" in m:
-                acc_d += v * float(m["drawrate"])
-                v_with_dr += v
-            else:
-                missing_dr_moves += 1
-        if v_with_dr == 0:
-            raw_draw = 0.0
-            draw_source = "missing_all_move_drawrate"
-        elif missing_dr_moves > 0:
-            raw_draw = acc_d / float(v_with_dr)
-            draw_source = "moveInfos_partial_drawrate"
-        else:
-            raw_draw = acc_d / float(total_v)
-            draw_source = "moveInfos_weighted_drawrate"
-    else:
-        raw_draw = 0.0
-        draw_source = "missing_zero_visits"
-
-    if not math.isfinite(raw_draw):
-        raise ValueError(f"Oracle response id={pid!r} has non-finite drawrate={raw_draw}")
-
-    max_feasible_draw = 2.0 * min(stm_wr, 1.0 - stm_wr)
-    clamped_draw = max(0.0, min(max_feasible_draw, raw_draw))
-    draw_clamped = abs(clamped_draw - raw_draw) > 1e-7
-
-    stm_w = stm_wr - 0.5 * clamped_draw
-    stm_l = 1.0 - stm_wr - 0.5 * clamped_draw
-    stm_wdl = [stm_w, clamped_draw, stm_l]
-
     pol_visits = []
+    seen_policy_moves: set[str] = set()
     if total_v > 0:
         for m in move_infos:
             v = int(m.get("visits", 0))
+            if v < 0:
+                raise ValueError(f"Oracle response id={pid!r} has negative visits={v}")
             xy = gtp_to_xy(m["move"])
             if xy is not None and v > 0:
                 if xy in occupied:
                     raise ValueError(
                         f"Oracle response id={pid!r} returned occupied move {m['move']} ({xy}) in moveInfos!"
                     )
+                if xy in seen_policy_moves:
+                    raise ValueError(
+                        f"Oracle response id={pid!r} returned duplicate move {m['move']} ({xy}) in moveInfos!"
+                    )
+                seen_policy_moves.add(xy)
                 pol_visits.append((xy, v / float(total_v)))
         pol_visits.sort(key=lambda t: t[1], reverse=True)
         pol_visits = pol_visits[:top_k_policy]
+
+    if not pol_visits:
+        raise ValueError(f"Oracle response id={pid!r} produced empty legal MCTS policy!")
 
     raw_pol = []
     if "policy" in resp and len(resp["policy"]) >= 225:
@@ -183,10 +154,10 @@ def parse_oracle_response(src: dict, resp: dict, top_k_policy: int = 24, default
         "oracle_raw_policy": [[sq, round(pr, 6)] for sq, pr in raw_pol],
         "is_only_move": is_only_move,
         "draw_diag": {
-            "source": draw_source,
-            "missing_moves": missing_dr_moves,
-            "clamped": draw_clamped,
-            "raw_draw": round(raw_draw, 6),
+            "source": wdl_diag["source"],
+            "missing_moves": wdl_diag["missing_moves"],
+            "clamped": wdl_diag["clamped"],
+            "raw_draw": round(wdl_diag["raw_draw"], 6),
             "root_noResult": round(float(ri["noResult"]), 6) if "noResult" in ri else None,
         },
     }
@@ -328,6 +299,17 @@ def main():
         wt.join(timeout=30)
         if writer_err:
             raise RuntimeError(f"Oracle writer thread failed: {writer_err[0]}") from writer_err[0]
+        eof_deadline = time.monotonic() + min(args.response_timeout, 60.0)
+        while True:
+            rem = max(0.05, eof_deadline - time.monotonic())
+            try:
+                trailing = resp_q.get(timeout=rem)
+            except queue.Empty as exc:
+                raise TimeoutError("KataGomo Oracle timed out waiting for stdout EOF") from exc
+            if trailing is None:
+                break
+            if trailing.strip():
+                raise RuntimeError(f"Unexpected trailing KataGomo Oracle output: {trailing.strip()[:200]!r}")
         rc = proc.wait(timeout=30)
         if rc != 0:
             raise RuntimeError(f"KataGomo analysis exited with non-zero code {rc}")

@@ -43,7 +43,11 @@ def _kl_divergence(p: list[float], q: list[float], eps: float = 1e-6) -> float:
 
 
 def probe_momoku_weight(
-    engine_bin: str, nnue_path: str, positions: list[dict], allow_classical: bool = False
+    engine_bin: str,
+    nnue_path: str,
+    positions: list[dict],
+    allow_classical: bool = False,
+    timeout: float = 600.0,
 ) -> list[dict]:
     """Run Momoku UCI `eval` and `policy` across all positions in a single subprocess."""
     is_classical = (not nnue_path) or (nnue_path in ("<internal>", "default"))
@@ -68,6 +72,7 @@ def probe_momoku_weight(
         capture_output=True,
         text=True,
         check=True,
+        timeout=timeout,
     )
     eval_lines = [l.strip() for l in proc.stdout.splitlines() if l.startswith("info eval ")]
     pol_lines = [l.strip() for l in proc.stdout.splitlines() if l.startswith("info policy ")]
@@ -86,17 +91,37 @@ def probe_momoku_weight(
                 )
 
     out = []
-    for ev_l, pol_l in zip(eval_lines, pol_lines):
+    for row_idx, (pos, ev_l, pol_l) in enumerate(zip(positions, eval_lines, pol_lines)):
         ep = ev_l.split()
         cp = int(ep[ep.index("cp") + 1])
         wi = ep.index("wdl")
         w, d, l = int(ep[wi + 1]) / 1000.0, int(ep[wi + 2]) / 1000.0, int(ep[wi + 3]) / 1000.0
+        occ = set(pos.get("moves", []))
         pp = pol_l.split()
         pol = []
+        seen_sq = set()
         for tok in pp[4:]:
-            if ":" in tok:
-                sq, pm = tok.split(":")
-                pol.append((sq, int(pm) / 1000.0))
+            if ":" not in tok:
+                continue
+            sq, pm_s = tok.split(":", 1)
+            parts = sq.split(",")
+            if len(parts) != 2:
+                raise ValueError(f"Row {row_idx}: malformed policy coordinate {sq!r}")
+            x, y = int(parts[0]), int(parts[1])
+            if not (0 <= x < 15 and 0 <= y < 15):
+                raise ValueError(f"Row {row_idx}: out-of-bounds policy coordinate {(x, y)}")
+            norm_sq = f"{x},{y}"
+            if norm_sq in occ:
+                raise ValueError(f"Row {row_idx}: policy contains occupied cell {norm_sq!r}")
+            if norm_sq in seen_sq:
+                raise ValueError(f"Row {row_idx}: duplicate policy coordinate {norm_sq!r}")
+            pm_val = int(pm_s)
+            if pm_val < 0:
+                raise ValueError(f"Row {row_idx}: negative policy weight {pm_val} at {norm_sq!r}")
+            seen_sq.add(norm_sq)
+            pol.append((norm_sq, pm_val / 1000.0))
+        if not pol or sum(pr for _, pr in pol) <= 0.0:
+            raise ValueError(f"Row {row_idx}: empty or zero-mass policy line: {pol_l!r}")
         out.append({"cp": cp, "wdl": (w, d, l), "policy": pol})
     return out
 
@@ -242,6 +267,7 @@ def main():
     ap.add_argument("--oracle", required=True, help="Path to oracle_bench.jsonl")
     ap.add_argument("--weights", nargs="+", required=True, help="List of LABEL=PATH or PATH .bin.lz4 weights")
     ap.add_argument("--allow-classical", action="store_true", default=False)
+    ap.add_argument("--timeout", type=float, default=600.0, help="Subprocess timeout in seconds per weight")
     ap.add_argument("--json-out", default="", help="Optional path to save full JSON report")
     args = ap.parse_args()
 
@@ -272,7 +298,9 @@ def main():
             label = os.path.basename(path)
         if label in all_reports:
             raise ValueError(f"Duplicate weight label: {label!r}")
-        preds = probe_momoku_weight(args.engine, path, oracle_rows, allow_classical=args.allow_classical)
+        preds = probe_momoku_weight(
+            args.engine, path, oracle_rows, allow_classical=args.allow_classical, timeout=args.timeout
+        )
         rep = {"overall": score_subset(oracle_rows, preds), "buckets": {}}
         for b in buckets:
             idx = [i for i, r in enumerate(oracle_rows) if r["bucket"] == b]
