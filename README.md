@@ -37,7 +37,7 @@ Two-Stage NNUE Training (training/scripts/train_mix9svq.sh, 1×5090D v2 or 4×40
 | **`v3`** (+Swap1 + `rotation_trick`) | `2.83M` (`0% / 100%`) | 0.189 | 0.8702 (0.818) | 1.037 / 50.0% | `-243.1 ± 64.7` |
 | **`v4`** (+Gold Superset 100k) | `5.86M` (`0% / 100%`) | 0.183 | 0.8751 (0.824) | 1.029 / **50.6%** | `-208.2 ± 52.6` |
 | **`v5`** (+0.97M `100v` Momoku AB) | `6.53M` (`15% / 85%`) | **0.162** | **0.9060** (**0.864**) | **1.003** / 48.6% | **`-158.5 ± 45.9`** |
-| **`v6`** *(in progress)* | **`~11.5M` (`~41% / ~59%`)** | *TBD* | *TBD* | *TBD* | *TBD* |
+| **`v6`** (+4.72M `128v` AB + low-draw MCTS) | **`11.57M` (`41% / 59%`)** | **`0.150`** | **`0.9150`** (`0.878`) | **`0.962`** / `50.4%` (`Mid`/`End` 🏆) | **`-141.7 ± 36.2`** (`+94.6` vs `v5`; **Value-Only `-21.7`**) |
 
 Full recipes, losses, codebook stats, and per-bucket breakdowns live in [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).
 

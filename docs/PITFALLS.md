@@ -70,6 +70,13 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
 - **Symptom**: Attempting to oversample an AB shard folder by symlinking/hardlinking a second directory (`tdata_ab_x2`) crashes `batched_katago_numpy` dataset planning on duplicate `file_sha256`.
 - **Solution**: Never duplicate `.npz` files via links/copies to change mix weights. Instead scale the underlying unique data (or split/balance shard counts naturally) so every shard has a unique SHA256.
 
+### 2.9 4-GPU DDP `Inductor max-autotune` Cache Race & `decoded_cache_bytes` Thrashing (`4.28×` Fix!)
+- **Symptom 1**: Running `accelerate launch --num_processes 4 --dynamo_backend inductor --dynamo_mode max-autotune` on PyTorch 2.13 caused ranks 2–3 to crash on iteration 1 with `RuntimeError: Cannot access data pointer of Tensor (e.g. FakeTensor)` due to concurrent `/tmp/torchinductor_root` autotune cache races.
+- **Symptom 2**: With `data_pipeline: {}` (default adaptive mode) on a 384 GiB RAM 4×4090 host, `decoded_cache_bytes` started at `1.34 GB` and thrashed **`1,055` shard reloads** per 1,000 iterations (`data_wait = 21%`), throttling 4×4090 down to **`15.4k samples/s`** (slower than 1× 5090D v2!).
+- **Solution**:
+  1. Use `--dynamo_backend inductor --dynamo_mode default` for 4-GPU DDP (zero race, ~30s compile).
+  2. Pin the entire decoded dataset in host RAM via `data_pipeline: {host_memory_budget: 240GiB, data_cpu_budget: 48, adaptation: manual, advanced: {decoded_cache_bytes: 160GiB, decode_workers: 48, decode_chunk_batches: 8, ready_queue_batches: 128, pin_memory: true}}`. Result: `cache_reloads_max = 0`, `data_wait = 1.97%`, throughput jumped **`15.4k → 67.3k samples/s` (`4.28×`)**!
+
 ---
 
 ## 3. Data & Target Label Pitfalls (Highest Elo Impact!)
@@ -112,6 +119,14 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
 - **Symptom**: Reading `r["rootInfo"].get("drawrate", 0.0)` from KataGomo `analysis` mode always returns `0.0`, silently corrupting W/L/D decomposition.
 - **Root cause**: In `KataGomo/cpp/search/searchresults.cpp`, `rootInfo` only outputs `winrate` (`W + 0.5*D`); `drawrate` is emitted per-move inside `moveInfos[i]["drawrate"]`.
 - **Solution**: Compute `root_draw = sum(m["visits"] * m["drawrate"]) / sum(m["visits"])` across `moveInfos`, then derive `W = clip(winrate - 0.5 * draw, 0, 1)` and `L = clip(1 - W - draw, 0, 1)`.
+
+### 3.8 `--policy-min-prob 0.005` Collapses Tail Move Ordering (`#4–#25`) & Raw Policy Bias Drift
+- **Symptom**: In `v6` (`11.57M` rows), `v6` tied Official on Value-Only (`-21.7 ± 60.3 Elo`) and beat Official on Midgame `Pol_KL` (`0.945 vs 0.958`) and all Endgame metrics, yet lost **`-130.7 Elo` (`-0.26 ply`)** as soon as NNUE Policy Ordering turned on (`PolicyLmrMax=0`) and **`-141.7 Elo` (`-0.46 ply`)** with full Policy-LMR.
+- **Root causes**:
+  1. Pruning policy targets below `0.005` zeroed out moves `#10–#225`, starving the policy head of rank-ordering gradients on secondary refutation/defense moves (`Midgame RawTail(4-10)@15 = 64.7% vs 66.2%`, `Opening Raw24_KL = 0.757 vs 0.667`).
+  2. Direct `.bin.lz4` weight inspection showed `Official policy_output_bias = +3.742` vs `v6 +0.910`, shifting Momoku's unnormalized `Policy-LMR` baseline.
+  3. Direct single-orientation `128v/400v` supervision left `v6` with **2× higher D4 symmetry jitter** (`19.1 cp` vs Official `9.6 cp`).
+- **Solution (`v7`)**: Use **decoupled offline 8-symmetry dense `b24c256h8tflrs` teacher inference** (`min_prob = 0`, `sum = 30000` `int16` precision = `3.3e-5`), stored separately from raw search labels for 30-second CPU re-blending across any `kd_alpha`.
 
 ---
 

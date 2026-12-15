@@ -12,7 +12,7 @@ All Momoku matches use `bench/openings/stc_tune_256.json` (`ltc_validate_256.jso
 | **`v3`** | `2.83M` clean (`0% / 100%`) | +Swap1/edge-corner 30k SGF pool, `Inductor` (`2.93×`), `Cosine` LR, VQ `rotation_trick` + `kmeans 4×` | 1×5090D v2: S1 `22k` + S2 `10k` (`bs=2048`) | 0.189 | 0.8702 (0.818) | 31.9 | 1.037 / 50.0% | **`+94.6 ± 55.5`** | `-243.1 ± 64.7` |
 | **`v4`** | `5.86M` clean (`0% / 100%`) | +`3.84M` calibrated 100k Gold Superset (`65/25/10`, `mean_wr=0.498`), low-RAM chunked `clean_npz.py` | 1×5090D v2: S1 `36k` + S2 `14k` (`bs=2048`) | 0.183 | 0.8751 (0.824) | 31.8 | 1.029 / **50.6%** | **`+65.9 ± 51.2`** | `-208.2 ± 52.6` |
 | **`v5`** | `6.53M` clean (**`14.9%`** / `85.1%`) | **Breakthrough**: +`0.97M` Momoku 50k-node AB (Batch 1, `100v` relabel, `T_cp=200`, `0.55/0.35/0.10`), MCTS `max_draw=0.35` | 1×5090D v2: S1 `50k` + S2 `18k` (`bs=2048`) | **0.162** | **0.9060** (**0.864**) | 44.3 *(overshot)* | **1.003** / 48.6% *(100v noise)* | **`+60.3 ± 47.0`** | **`-158.5 ± 45.9`** (`+202.4` vs `v1`) |
-| **`v6`** *(running)* | **`~11.5M`** clean (**`~41%`** / `~59%`) | **`4.72M` calibrated `128v` AB** (B1 + 5.01M-ply B2 w/ `v5`, `T_cp=260`, `0.65/0.25/0.10`, adaptive `0.20 raw_NN` pol, `T=0.88`, `ply≥55` 25% keep) + **`~6.8M` low-draw MCTS** (incl. fresh tightened-draw Gold shards) | **4×RTX 4090 DDP `bf16`**: S1 `50k` + S2 `16k` (`bs=4096`, `270M` samples seen) | *TBD* | *TBD* | *target ~39–40* | *target ≤0.97 / ≥51%* | *TBD* | *TBD* |
+| **`v6`** | **`11.57M`** clean (**`40.8%`** / `59.2%`) | **`4.72M` calibrated `128v` AB** (B1 + 5.01M-ply B2 w/ `v5`, `T_cp=260`, `0.65/0.25/0.10`, adaptive `0.20 raw_NN` pol, `T=0.88`, `ply≥55` 25% keep) + **`6.85M` low-draw MCTS** (`+1.29M` fresh `37.2%`-draw Gold shards) | **4×RTX 4090 DDP `bf16`** (`160GiB` RAM cache): S1 `50k` (`52m`, `67.3k/s`) + S2 `16k` (`34m`, `33.8k/s`) | **`0.150`** | **`0.9150`** (`0.878`) | **`40.2`** 🎯 *(Off `39.4`)* | **`0.962`** / `50.4%` (`Mid Pol_KL 0.945` 🏆, `End` all 🏆) | **`+94.6 ± 57.3`** (`LOS 100%`) | **`-141.7 ± 36.2`** (`25k nodes`, 256g; **Value-Only `-21.7 ± 60.3`**!) |
 
 ---
 
@@ -192,25 +192,48 @@ All Momoku matches use `bench/openings/stc_tune_256.json` (`ltc_validate_256.jso
 
 ---
 
-## v6 — 5× Scaled Calibrated `128v` AB + Low-Draw Gold MCTS + 4×4090 DDP (`momoku_mix9svq_v6.bin.lz4`) *[In Progress]*
+## v6 — 5× Scaled Calibrated `128v` AB + Low-Draw Gold MCTS + 4×4090 DDP (`momoku_mix9svq_v6.bin.lz4`)
 
-- **Goal**: Close the remaining `-158.5 Elo` gap to Official `Mix9sVQ` by scaling Momoku Alpha-Beta tactical data **~5×** (`0.97M → 4.72M` unique train rows, raising AB share from `14.9% → ~41%`) while fixing the two exact side effects exposed by `v5` (`Slope` overshoot `44.3` vs `39.4`, and `100v` visit-noise `Top-1` dip `50.6% → 48.6%`).
-- **Raw Data Generation**:
+- **Goal**: Close the remaining `-158.5 Elo` gap to Official `Mix9sVQ` by scaling Momoku Alpha-Beta tactical data **~5×** (`0.97M → 4.72M` unique train rows, raising AB share from `14.9% → 40.8%`) while fixing the two side effects exposed by `v5` (`Slope` overshoot `44.3` vs `39.4`, and `100v` visit-noise `Top-1` dip `50.6% → 48.6%`).
+- **Dataset (`11,566,591` clean train rows = `40.8%` AB + `59.2%` MCTS; dual val `182,490` rows)**:
   - **Batch 1 AB**: `145` shards (`21,750` games, `50k` nodes/move, median depth 24, `Official` + `v4`).
   - **Batch 2 AB (Aliyun 32 physical-core EPYC Zen 4 `AVX512VNNI`, `3h 05m`, `0` errors)**: `1,965` shards, **`97,540` games / `5,008,299` search plies** (`1,627,476 plies/h`, `31,650 games/h`), matchup `55% Official-Official / 35% Official-v5 / 10% v5-v5`, `10%` top-K policy perturbation (`ply < 28`), tightened early-draw (`draw_min_ply=65, draw_consec=6, draw_max_cp=25, draw_max_ply=95`).
-  - **Fresh Gold Superset MCTS (`whj` RTX 5090D v2)**: `+42–43` new Gold Superset `.npz` shards (`~220 MB`, including tightened `maxMovesPerGame=110, earlyDrawThreshold=0.85, earlyDrawConsecTurns=4`) cleaned incrementally (`--max-draw-frac 0.35`, excluding `vdata` + `stc_tune_256` + `ltc_validate_256`) and appended to `v5`'s `5.56M` clean MCTS rows (`~6.8M` clean MCTS total).
-- **Calibrated `v6` 4-GPU Relabeling (`datagen/relabel_ab_to_npz.py` on 4× RTX 4090, `367 pos/s` aggregate)**:
-  - **Value Calibration**: `visits=128`, `T_cp=260.0` (up from `200.0` to heal `v5` `Slope=44.3 → ~39.5`), non-mate blend `0.65 MCTS + 0.25 AB + 0.10 outcome` (vs `v5` `0.55 / 0.35 / 0.10`), forced mate `|sc| >= 20000` blend `0.70 AB_mate + 0.30 MCTS`.
-  - **Policy Calibration**: Adaptive `0.80 MCTS + 0.20 raw_NN` whenever `top1_mcts < 0.85` (denoises 128v visit variance while preserving `100% MCTS` on sharp forced tactics), `min_prob=0.005`, `policy_temp=0.88`.
-  - **Horizon & Anti-Leakage**: `ply 5..80` with `ply >= 55` subsampled at `25%` (`late_keep_prob=0.25`); strict D4 exclusion of all `12,994` keys from `stc_tune_256.json` + `ltc_validate_256.json`.
-  - **Wave 1 (Done, `96.1 min`)**: `752` shards (`B1 145 + B2 607`) → **`2,116,103` unique AB rows** (`44` shards, `136.3 MB`, `td4 W/L/D = 0.388 / 0.368 / 0.244`).
-  - **Wave 2 (Running, ETA `~122 min`)**: remaining `1,358` B2 shards → **`2,704,714` unique AB rows** (`~56` shards; `2` shards ≈ `100k` rows held out as independent `vdata_ab`).
-- **Planned Training (4× RTX 4090 DDP, `BF16`, `accelerate launch --num_processes 4`)**:
-  - **Total clean train mix**: `4.72M` calibrated `128v` AB + `~6.8M` clean MCTS ≈ **`~11.5M` rows (`~41% AB / ~59% MCTS`)**.
-  - **Dual Validation**: Held-out Gold MCTS `vdata` (`82k`) + held-out Momoku AB `vdata_ab` (`100k`).
-  - **Stage 1 (`Mix9s`)**: Global `BS=4096` (`1024/GPU`), `AdamW`, `lr=0.0025`, `Cosine`, `ema_decay=0.999`, `50,000 iters` (`204.8M` samples seen ≈ `18 epochs`).
-  - **Stage 2 (`Mix9sVQ`)**: Global `BS=4096`, `lr=0.0006`, `Cosine`, `kmeans_init` (`4×`), `rotation_trick=true`, `16,000 iters` (`65.5M` samples seen ≈ `5.7 epochs`).
-- **L1 Oracle & L2 Momoku Results**: *Pending completion of Wave 2 relabeling + 4×4090 DDP training (~15:30 CST).*
+  - **Calibrated `v6` 4-GPU Relabeling (`datagen/relabel_ab_to_npz.py` on 4× RTX 4090, `366 pos/s` aggregate)**: `visits=128`, `T_cp=260.0`, `0.65 MCTS + 0.25 AB + 0.10 outcome` (`0.70 AB_mate + 0.30 MCTS` for `|sc|>=20000`), adaptive `0.80 MCTS + 0.20 raw_NN` when `top1_mcts < 0.85`, `min_prob=0.005`, `policy_temp=0.88`, `ply 5..80` (`ply>=55` keep 25%), strict D4 exclusion of `stc_tune_256.json` + `ltc_validate_256.json` (`12,994` keys).
+    - Wave 1 (`96.1 min`): `2,116,103` unique AB rows (`44` shards, `136.3 MB`, `td4 W/L/D = 0.388/0.368/0.244`).
+    - Wave 2 (`123.6 min`): `2,704,714` unique AB rows (`56` shards, `174.4 MB`, `td4 W/L/D = 0.383/0.371/0.245`); held out `2` shards (`100k` rows) as independent `vdata_ab` → **`4,720,817` AB train rows**.
+  - **Low-Draw MCTS (`6,845,774` train rows)**: `5,560,472` (`cleaned_v5/tdata_mcts`, `112` shards) + **`1,285,302`** from `40` fresh tightened-draw Gold Superset shards (`raw draw rate = 37.2%` down from `58.9%` in `v1`!, cleaned in `46.9 s` to `26` shards, `W=0.333/L=0.311/D=0.356`) + `82,490` held-out Gold `vdata`.
+- **Training (4× RTX 4090 DDP, `BF16`, `86.2 min` total, `160 GiB` manual `decoded_cache_bytes` → `0` cache reloads)**:
+  - Stage 1 (`Mix9s`, 50k steps @ global `BS=4096`, `lr=0.0025`, `Cosine`, `Inductor default`, **`51.98 min`**, **`67,338 samples/s`**): Dual Val (`182,490` rows) dropped monotonically `0.7636 → 0.7407 → 0.7216 → 0.7085 → 0.7047` (`v=0.1766, p=1.0551`, Train `0.7298`, zero overfitting).
+  - Stage 2 (`Mix9sVQ`, 16k steps @ global `BS=4096`, `lr=0.0006`, `kmeans 4×`, `rotation_trick=true`, **`34.26 min`**, **`33,750 samples/s`**): Dual Val **`0.7192`** (**`v=0.1760, p=1.0538`** — beat Stage 1 on both value & policy!).
+  - Export: `10.76 MB` (`11,287,385` bytes, `ArchHashBase = 0x84a071fe`, `SHA256 = C98C3E8D...`), codebook utilization **`96.1%` (`mapping 1`, 2,529 unused) / `89.1%` (`mapping 2`, 7,117 unused)**.
+- **L1 Oracle Benchmark (`1,600` positions, KataGomo `b24c256` @ 1,600 visits, zero noise, 8-sym)**:
+
+| Bucket | Weight | `WDL_KL` ↓ | `WR_MSE` ↓ | `Val AUC` ↑ | `Val_r` ↑ | `Slope` | `Pol_KL` ↓ | `Top-1` ↑ | `Top-3` ↑ | `Only@3` ↑ |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Overall (1,600)** | Official `Mix9sVQ` | **0.138** | **0.0483** | **0.9317** | **0.364** | 39.4 | **0.947** | **51.9%** | **77.0%** | **87.1%** |
+| | Self `v5` (+0.97M `100v` AB) | 0.162 | 0.0576 | 0.9060 | 0.362 | 44.3 | 1.003 | 48.6% | 72.8% | 83.3% |
+| | **Self `v6` (+4.72M `128v` AB)** | **0.150** | **0.0533** | **0.9150** | 0.332 | **40.2** 🎯 | **0.962** | **50.4%** | **76.7%** | **85.3%** |
+| Midgame 13–45 (800) | Official / `v5` / **`v6`** | 0.204 / 0.246 / **0.226** | 0.071 / 0.087 / **0.080** | 0.907 / 0.864 / **0.878** | — | — | 0.958 / 0.980 / **`0.945` 🏆** | 50.1 / 48.5 / **49.0%** | 74.4 / 71.6 / **`74.6%` 🏆** | 86.3 / 81.8 / **84.4%** |
+| Endgame 46+ (300) | Official / `v5` / **`v6`** | 0.110 / 0.112 / **`0.098` 🏆** | 0.032 / 0.034 / **`0.030` 🏆** | 0.992 / 0.989 / **`0.9924` 🏆** | — | — | 0.705 / 0.669 / **`0.651` 🏆** | 53.0 / 51.0 / **`53.3%` 🏆** | 72.0 / 67.0 / **`73.3%` 🏆** | 89.8 / 91.8 / **`90.5%` 🏆** |
+| Opening 5–12 (500) | Official / `v5` / **`v6`** | 0.048 / 0.058 / 0.058 | 0.022 / 0.025 / **0.024** | — | — | — | 1.073 / 1.241 / **1.177** | 54.2 / 47.4 / **51.0%** | 84.2 / 78.2 / **82.0%** | 86.9 / 81.8 / **84.3%** |
+
+- **L2 Momoku Matches & 3-Way Ablation (`stc_tune_256.json`, `verify-games` PASS)**:
+
+| Match / Ablation | Budget | Games | W / D / L | Score | Pentanomial `[LL,LD,WL/DD,WD,WW]` | Elo (95% CI) | Mean Depth (`v6` vs Base) |
+|---|---|---:|---|---:|---|---:|---|
+| **`v6` vs `v5`** (head-to-head) | `100ms` | 128 | **`68 / 26 / 34`** | **63.28%** | `[6, 5, 20, 15, 18]` | **`+94.6 ± 57.3`** (`LOS 100.0%`) | `18.30 vs 18.35` (`-0.05`) |
+| **`v6` vs Official (Value-Only, `NNUEPolicyWeight=0`)** | `25k nodes` | 128 | **`59 / 2 / 67`** | **46.88%** | `[18, 0, 31, 2, 13]` | **`-21.7 ± 60.3`** *(virtually tied!)* | `15.66 vs 15.72` (`-0.06`) |
+| **`v6` vs Official (Policy Ordering, `PolicyLmrMax=0`)** | `25k nodes` | 128 | `31 / 20 / 77` | 32.03% | `[19, 12, 29, 4, 0]` | **`-130.7 ± 47.3`** | `15.34 vs 15.61` (`-0.26`) |
+| **`v6` vs Official (Full, deterministic)** | `25k nodes` | 256 | `45 / 67 / 144` | 30.66% | `[37, 40, 39, 9, 3]` | **`-141.7 ± 36.2`** | `19.92 vs 20.38` (`-0.46`) |
+| `v6` vs Official (initial `100ms`, laptop thermal drop) | `100ms` | 192 | `27 / 44 / 121` | 25.52% | `[42, 25, 18, 7, 4]` | `-186.1 ± 52.6` | — |
+
+- **Forensic Root-Cause Diagnosis of the Final `-141.7 Elo`**:
+  1. **Value head is already within ~22 Elo of Official (`-21.7 ± 60.3`)** and `v6` crushes `v5` by **`+94.6 Elo` (`LOS 100%`)**, beating Official on Midgame `Pol_KL`/`Top-3` and **every single Endgame metric** while hitting `Slope = 40.2` (vs Official `39.4`) dead-on.
+  2. **Tail Policy Collapse from `--policy-min-prob 0.005`**: Zeroing out `<0.5%` candidate moves erased rank-ordering supervision on moves `#4–#25` (`Midgame RawTail(4-10)@15 = 64.7% vs Official 66.2%`, `Opening Raw24_KL = 0.757 vs 0.667`, `30.0` printed moves vs Official `20.4`), costing **`-0.26 ply`** search depth even with `PolicyLmrMax=0`.
+  3. **Raw Policy Logit Offset (`policy_output_bias`)**: Direct `.bin.lz4` inspection revealed `Official bias = +3.742, ||pw||_2 = 2.97e-6` vs `v6 bias = +0.910, ||pw||_2 = 1.34e-6`, adding an extra `-0.20 ply` depth penalty (`-11 Elo`) in Momoku's unnormalized `Policy-LMR`.
+  4. **2× D4 8-Way Symmetry Jitter**: On 50 midgame positions, `Official mean_std = 9.56 cp (median range 29 cp, max 72 cp)` vs `v6 mean_std = 19.12 cp (median range 58 cp, max 180 cp)`, plus `2.9%` remaining sign-accuracy gap on winning midgames (`82.5% vs 85.4%`, `|cp| 479 vs 379`).
+  5. **Next (`v7`)**: **Decoupled Offline 8-Symmetry Dense Teacher Distillation using KataGomo `b24c256h8tflrs`** (pure forward pass, zero MCTS search, zero `0.005` truncation, full 225-square smooth policy + 8-sym smoothed value cached separately from raw search labels so `kd_alpha` can be re-blended in 30s on CPU!).
+
 
 
 
