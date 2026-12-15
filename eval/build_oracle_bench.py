@@ -108,18 +108,23 @@ def parse_oracle_response(src: dict, resp: dict, top_k_policy: int = 24, default
             v = int(m.get("visits", 0))
             if v < 0:
                 raise ValueError(f"Oracle response id={pid!r} has negative visits={v}")
+            if v == 0:
+                continue
             xy = gtp_to_xy(m["move"])
-            if xy is not None and v > 0:
-                if xy in occupied:
-                    raise ValueError(
-                        f"Oracle response id={pid!r} returned occupied move {m['move']} ({xy}) in moveInfos!"
-                    )
-                if xy in seen_policy_moves:
-                    raise ValueError(
-                        f"Oracle response id={pid!r} returned duplicate move {m['move']} ({xy}) in moveInfos!"
-                    )
-                seen_policy_moves.add(xy)
-                pol_visits.append((xy, v / float(total_v)))
+            if xy is None:
+                raise ValueError(
+                    f"Oracle response id={pid!r} returned invalid/unparseable move {m['move']!r} with visits={v}!"
+                )
+            if xy in occupied:
+                raise ValueError(
+                    f"Oracle response id={pid!r} returned occupied move {m['move']} ({xy}) in moveInfos!"
+                )
+            if xy in seen_policy_moves:
+                raise ValueError(
+                    f"Oracle response id={pid!r} returned duplicate move {m['move']} ({xy}) in moveInfos!"
+                )
+            seen_policy_moves.add(xy)
+            pol_visits.append((xy, v / float(total_v)))
         pol_visits.sort(key=lambda t: t[1], reverse=True)
         pol_visits = pol_visits[:top_k_policy]
 
@@ -230,11 +235,14 @@ def main():
 
         resp_q: queue.Queue[str | None] = queue.Queue(maxsize=1024)
         writer_err: list[BaseException] = []
+        reader_err: list[BaseException] = []
 
         def _reader():
             try:
                 for ln in proc.stdout:
                     resp_q.put(ln)
+            except BaseException as exc:
+                reader_err.append(exc)
             finally:
                 resp_q.put(None)
 
@@ -277,6 +285,8 @@ def main():
                     f"KataGomo Oracle timed out after {args.response_timeout:.1f}s ({len(results)}/{len(positions)})"
                 ) from exc
             if line is None:
+                if reader_err:
+                    raise RuntimeError(f"Oracle stdout reader failed: {reader_err[0]}") from reader_err[0]
                 raise RuntimeError(f"KataGomo analysis terminated unexpectedly ({len(results)}/{len(positions)})")
             if not line.strip():
                 continue
@@ -307,6 +317,8 @@ def main():
             except queue.Empty as exc:
                 raise TimeoutError("KataGomo Oracle timed out waiting for stdout EOF") from exc
             if trailing is None:
+                if reader_err:
+                    raise RuntimeError(f"Oracle stdout reader failed: {reader_err[0]}") from reader_err[0]
                 break
             if trailing.strip():
                 raise RuntimeError(f"Unexpected trailing KataGomo Oracle output: {trailing.strip()[:200]!r}")

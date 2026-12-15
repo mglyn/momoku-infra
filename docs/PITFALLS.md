@@ -46,7 +46,7 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
   - Iterations 0–3 buffer features until `65,536` samples are accumulated; `vq.forward` returns `(x, None)` (no `vq_loss` / `vq_*` aux metrics).
   - At the end of iteration 3, `_accumulate_input_batch` triggers `_init_embed` and sets `inited = True`, **but iteration 3 still returns the pre-init schema**.
   - On iteration 4, `vq.forward` emits `vq_loss` and `vq_*` metrics for the first time, tripping `_synchronize_step_validity`.
-- **Solution**: Apply `patches/trainer-vq-kmeans-schema.patch`, which allows the one-time schema promotion when `vq_loss` first appears on a model with VQ modules.
+- **Solution**: Apply `patches/trainer-d4-hard-symmetry.patch` (which overrides `Mix9sVQNet._empty_vq_outputs` so `vq_loss` and `vq_*` metrics keep a constant schema across pre-init and post-init steps, superseding the legacy schema patch).
 
 ### 2.4 Stage 2 VQ Under-Training & `rotation_trick` + `kmeans_sample_multiplier`
 - **Symptom**: Running Stage 2 for only 6,000 steps with `rotation_trick: false` and `kmeans_sample_multiplier: 1` left `mapping 1/2` with 14%–24% unused codebook entries (`9,401` / `15,855` dead codes in v2).

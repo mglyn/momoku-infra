@@ -66,15 +66,28 @@ def validate_npz_shard_schema(
     pt: np.ndarray,
     label: str,
 ) -> None:
-    """Validate mandatory KataGomo NPZ shard shapes, dtypes, and aligned row counts."""
+    """Validate mandatory KataGomo 15x15 NPZ shard shapes, dtypes, and aligned row counts.
+
+    Matches `pytorch-nnue-trainer` native schema requirements:
+      - `binaryInputNCHWPacked`: uint8 (N, >=3, 29)
+      - `globalInputNC`: 2D with width == 1 or >= 6 (contains STM column)
+      - `globalTargetsNC`: floating-point 2D with >= 27 cols (prevents int WLD truncation)
+      - `policyTargetsNCMove`: 3D (N, >=1, 226)
+    """
     if bn.dtype != np.uint8 or bn.ndim != 3 or bn.shape[1] < 3 or bn.shape[2] != 29:
         raise ValueError(f"Shard {label}: bad binaryInputNCHWPacked dtype={bn.dtype}, shape={bn.shape}")
-    if gi.ndim != 2:
-        raise ValueError(f"Shard {label}: bad globalInputNC shape={gi.shape}")
+    if gi.ndim != 2 or not (gi.shape[1] == 1 or gi.shape[1] >= 6):
+        raise ValueError(
+            f"Shard {label}: bad globalInputNC shape={gi.shape}, expected (N, 1) or (N, >=6) for STM"
+        )
+    if not np.issubdtype(gt.dtype, np.floating):
+        raise TypeError(
+            f"Shard {label}: globalTargetsNC must have floating dtype for continuous WLD, got {gt.dtype}"
+        )
     if gt.ndim != 2 or gt.shape[1] < 27:
         raise ValueError(f"Shard {label}: bad globalTargetsNC shape={gt.shape}, expected >=27 cols")
-    if pt.ndim != 3 or pt.shape[1] < 1 or pt.shape[2] < 225:
-        raise ValueError(f"Shard {label}: bad policyTargetsNCMove shape={pt.shape}, expected (N, >=1, >=225)")
+    if pt.ndim != 3 or pt.shape[1] < 1 or pt.shape[2] != 226:
+        raise ValueError(f"Shard {label}: bad policyTargetsNCMove shape={pt.shape}, expected (N, >=1, 226)")
     n = len(bn)
     if not (len(gi) == n and len(gt) == n and len(pt) == n):
         raise ValueError(
@@ -569,7 +582,7 @@ def main():
             dropped_invalid += int((~valid).sum())
             if not np.any(valid):
                 continue
-            gt_v = gt[valid].copy()
+            gt_v = gt[valid].astype(np.float32, copy=True)
             gt_v[:, 0:3] = clip_and_renorm_wld(gt_v[:, 0:3])
             gt_v[:, 16:19] = clip_and_renorm_wld(gt_v[:, 16:19])
             bin_list.append(bn[valid].copy())

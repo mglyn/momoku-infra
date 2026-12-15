@@ -1,0 +1,2 @@
+# Preserve exact upstream CRLF/LF bytes inside unified diff patches across Windows and Linux
+patches/*.patch -text

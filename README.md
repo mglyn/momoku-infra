@@ -54,7 +54,7 @@ Full recipes, losses, codebook stats, causal ablations, and per-bucket breakdown
 - `patches/`
   - `katagomo-sm120-fastcuda.patch`: FlashKataGomo SM 12.0 `int8` + 170-SM `microB=85` wave-alignment + kernel optimizations (base: `hzyhhzy/KataGomo@4f4b7dad`).
   - `katagomo-sm80-a100.patch`: A100 SM 8.0 guard (`__CUDA_ARCH__ >= 890`) + 108-SM `microB=54` wave alignment.
-  - `trainer-vq-kmeans-schema.patch`: Fix `dotb1ue/pytorch-nnue-trainer@3aaf991` `metric schema changed` crash on VQ `kmeans_init` completion.
+  - `trainer-d4-hard-symmetry.patch`: Native 3-layer hard-D4 symmetry, reverse line-encoding VQ folding, deterministic FP32 VQ search, and fixed pre-init VQ metric schema for `dotb1ue/pytorch-nnue-trainer@3aaf991`.
 - `katagomo/`
   - `setup_katagomo.sh`: Clone pinned `KataGomo`, apply patches, build `FASTCUDA` for `sm_120a` or `sm_80`.
   - `configs/`: Tuned Freestyle 15×15 selfplay configs for 5090D v2 and 2× A100 (both baseline and low-draw high-diversity v2).

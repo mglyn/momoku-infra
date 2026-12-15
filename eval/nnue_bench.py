@@ -96,13 +96,21 @@ def probe_momoku_weight(
         cp = int(ep[ep.index("cp") + 1])
         wi = ep.index("wdl")
         w, d, l = int(ep[wi + 1]) / 1000.0, int(ep[wi + 2]) / 1000.0, int(ep[wi + 3]) / 1000.0
-        occ = set(pos.get("moves", []))
+        if min(w, d, l) < 0.0 or abs((w + d + l) - 1.0) > 0.01:
+            raise ValueError(f"Row {row_idx}: invalid WDL {(w, d, l)} in {ev_l!r}")
+        occ = set()
+        for mv in pos.get("moves", []):
+            mx_s, my_s = mv.split(",")
+            occ.add(f"{int(mx_s)},{int(my_s)}")
         pp = pol_l.split()
+        if len(pp) < 4 or pp[0] != "info" or pp[1] != "policy" or pp[2] != "nnue":
+            raise ValueError(f"Row {row_idx}: malformed policy header in {pol_l!r}")
         pol = []
         seen_sq = set()
+        pm_total = 0
         for tok in pp[4:]:
             if ":" not in tok:
-                continue
+                raise ValueError(f"Row {row_idx}: unexpected non-policy token {tok!r} in {pol_l!r}")
             sq, pm_s = tok.split(":", 1)
             parts = sq.split(",")
             if len(parts) != 2:
@@ -116,12 +124,13 @@ def probe_momoku_weight(
             if norm_sq in seen_sq:
                 raise ValueError(f"Row {row_idx}: duplicate policy coordinate {norm_sq!r}")
             pm_val = int(pm_s)
-            if pm_val < 0:
-                raise ValueError(f"Row {row_idx}: negative policy weight {pm_val} at {norm_sq!r}")
+            if pm_val < 0 or pm_val > 1000:
+                raise ValueError(f"Row {row_idx}: out-of-range policy permille {pm_val} at {norm_sq!r}")
             seen_sq.add(norm_sq)
+            pm_total += pm_val
             pol.append((norm_sq, pm_val / 1000.0))
-        if not pol or sum(pr for _, pr in pol) <= 0.0:
-            raise ValueError(f"Row {row_idx}: empty or zero-mass policy line: {pol_l!r}")
+        if not pol or pm_total <= 0 or pm_total > 1005:
+            raise ValueError(f"Row {row_idx}: empty or invalid-sum (pm_total={pm_total}) policy line: {pol_l!r}")
         out.append({"cp": cp, "wdl": (w, d, l), "policy": pol})
     return out
 

@@ -424,6 +424,42 @@ def clean_policy_arr(
     return q
 
 
+def _publish_staged_batch_with_rollback(staged_pairs: list[tuple[str, str]]) -> set[str]:
+    """Publish staged shards into output_dir with best-effort rollback on any mid-batch replace failure."""
+    published_dsts: list[str] = []
+    backups: list[tuple[str, str]] = []
+    try:
+        for src_p, dst_p in staged_pairs:
+            if os.path.exists(dst_p):
+                bak_p = dst_p + ".rollback_bak"
+                os.replace(dst_p, bak_p)
+                backups.append((bak_p, dst_p))
+            os.replace(src_p, dst_p)
+            published_dsts.append(dst_p)
+    except BaseException:
+        for dst_p in reversed(published_dsts):
+            try:
+                if os.path.exists(dst_p):
+                    os.remove(dst_p)
+            except OSError:
+                pass
+        for bak_p, dst_p in reversed(backups):
+            try:
+                if os.path.exists(bak_p):
+                    os.replace(bak_p, dst_p)
+            except OSError:
+                pass
+        raise
+    else:
+        for bak_p, _ in backups:
+            try:
+                if os.path.exists(bak_p):
+                    os.remove(bak_p)
+            except OSError:
+                pass
+    return {os.path.realpath(d) for d in published_dsts}
+
+
 def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
     n_total = len(items)
     if n_total == 0:
@@ -456,14 +492,16 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
     resp_timeout = float(args_dict.get("response_timeout", 120.0))
     prefix = args_dict["shard_prefix"]
 
-    # Stage shards privately; NEVER publish into output_dir until stdin closed, stdout drained to EOF, and rc == 0!
+    # Stage shards OUTSIDE output_dir (sibling dir + non-.npz .staged suffix) so recursive consumers
+    # (e.g. Trainer os.walk) can NEVER discover unfinished shards!
     external_staging = args_dict.get("staging_dir")
     if external_staging:
         staging_dir = external_staging
         own_staging = False
     else:
-        os.makedirs(args_dict["output_dir"], exist_ok=True)
-        staging_dir = tempfile.mkdtemp(prefix=f".staging_g{gpu_id}_", dir=args_dict["output_dir"])
+        out_abs = os.path.abspath(args_dict["output_dir"])
+        os.makedirs(out_abs, exist_ok=True)
+        staging_dir = tempfile.mkdtemp(prefix=f".staging_relabel_g{gpu_id}_", dir=os.path.dirname(out_abs))
         own_staging = True
     staged_files: list[tuple[str, str]] = []
 
@@ -502,11 +540,14 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
         )
 
         resp_q: queue.Queue[str | None] = queue.Queue(maxsize=4096)
+        reader_err: list[BaseException] = []
 
         def _reader(stream, q_out):
             try:
                 for ln in stream:
                     q_out.put(ln)
+            except BaseException as exc:
+                reader_err.append(exc)
             finally:
                 q_out.put(None)
 
@@ -573,6 +614,8 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
                         f"({len(seen_ids)}/{m} responses received)"
                     ) from exc
                 if line is None:
+                    if reader_err:
+                        raise RuntimeError(f"GPU {gpu_id} stdout reader failed: {reader_err[0]}") from reader_err[0]
                     raise RuntimeError(
                         f"GPU {gpu_id} KataGomo analysis exited unexpectedly "
                         f"({len(seen_ids)}/{m} responses received)"
@@ -692,7 +735,7 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
                 )
 
             shard_name = f"{prefix}_g{gpu_id}_{shard_idx:04d}.npz"
-            staged_path = os.path.join(staging_dir, shard_name)
+            staged_path = os.path.join(staging_dir, shard_name + ".staged")
             tmp_path = staged_path + ".tmp"
             with open(tmp_path, "wb") as tf:
                 np.savez_compressed(
@@ -717,7 +760,7 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
             )
 
         proc.stdin.close()
-        # Drain stdout completely to EOF and reject any trailing errors or unexpected extra lines
+        # Drain stdout completely to EOF and reject reader exceptions, trailing errors, or extra lines
         eof_deadline = time.monotonic() + min(resp_timeout, 60.0)
         while True:
             rem = max(0.05, eof_deadline - time.monotonic())
@@ -726,6 +769,8 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
             except queue.Empty as exc:
                 raise TimeoutError(f"GPU {gpu_id} timed out waiting for KataGomo stdout EOF") from exc
             if trailing is None:
+                if reader_err:
+                    raise RuntimeError(f"GPU {gpu_id} stdout reader failed: {reader_err[0]}") from reader_err[0]
                 break
             if trailing.strip():
                 raise RuntimeError(
@@ -737,10 +782,9 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
         if rc != 0:
             raise RuntimeError(f"GPU {gpu_id} KataGomo analysis exited with non-zero code {rc}")
 
-        # Publish locally staged shards ONLY after KataGomo closed cleanly with rc == 0
+        # Publish locally staged shards ONLY after clean EOF and rc == 0 (with rollback on replace error)
         if own_staging:
-            for src_p, dst_p in staged_files:
-                os.replace(src_p, dst_p)
+            _publish_staged_batch_with_rollback(staged_files)
     finally:
         if proc is not None and proc.poll() is None:
             try:
@@ -964,7 +1008,8 @@ def main():
 
     n_gpus = len(gpu_ids)
     active_slices = [(gid, items[k::n_gpus]) for k, gid in enumerate(gpu_ids) if items[k::n_gpus]]
-    staging_dir = tempfile.mkdtemp(prefix=f".staging_{args.shard_prefix}_", dir=args.output_dir)
+    out_abs = os.path.abspath(args.output_dir)
+    staging_dir = tempfile.mkdtemp(prefix=f".staging_{args.shard_prefix}_", dir=os.path.dirname(out_abs))
     args_dict = dict(vars(args))
     args_dict["staging_dir"] = staging_dir
     print(
@@ -1004,15 +1049,15 @@ def main():
             if p.exitcode != 0:
                 raise RuntimeError(f"GPU worker exited with code {p.exitcode}")
 
-        staged_shards = sorted(glob.glob(os.path.join(staging_dir, f"{args.shard_prefix}_g*_*.npz")))
+        staged_shards = sorted(glob.glob(os.path.join(staging_dir, f"{args.shard_prefix}_g*_*.npz.staged")))
         if not staged_shards or tot_rows == 0:
             raise RuntimeError("Relabel workers produced 0 shards/rows; refusing to publish.")
 
-        published = set()
-        for src_p in staged_shards:
-            dst_p = os.path.join(args.output_dir, os.path.basename(src_p))
-            os.replace(src_p, dst_p)
-            published.add(os.path.realpath(dst_p))
+        staged_pairs = [
+            (src_p, os.path.join(args.output_dir, os.path.basename(src_p)[: -len(".staged")]))
+            for src_p in staged_shards
+        ]
+        published = _publish_staged_batch_with_rollback(staged_pairs)
 
         for old_f in existing_prefix:
             if os.path.realpath(old_f) not in published and os.path.exists(old_f):

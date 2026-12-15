@@ -260,6 +260,23 @@ class TestCleanNpzHardened(unittest.TestCase):
         arr = np.stack([good, bad, bad_last], axis=0)
         self.assertEqual(clean_npz.valid_board_mask(arr).tolist(), [True, False, False])
 
+    def test_validate_npz_shard_schema_enforces_float_gt_stm_gi_and_226_pt(self):
+        """Closes Astra Round 5 R5-04: rejects int globalTargetsNC, narrow globalInputNC, and 225-col policy."""
+        own, opp = self._make_asym_board()
+        bn = np.stack([_pack_board(own, opp)], axis=0)
+        gi_ok = np.zeros((1, 19), dtype=np.float32)
+        gt_ok = np.zeros((1, 64), dtype=np.float32)
+        pt_ok = np.zeros((1, 2, 226), dtype=np.int16)
+        clean_npz.validate_npz_shard_schema(bn, gi_ok, gt_ok, pt_ok, "ok")
+        clean_npz.validate_npz_shard_schema(bn, np.zeros((1, 1), dtype=np.float32), gt_ok, pt_ok, "ok_1col")
+
+        with self.assertRaises(TypeError):
+            clean_npz.validate_npz_shard_schema(bn, gi_ok, np.zeros((1, 64), dtype=np.int32), pt_ok, "int_gt")
+        with self.assertRaises(ValueError):
+            clean_npz.validate_npz_shard_schema(bn, np.zeros((1, 2), dtype=np.float32), gt_ok, pt_ok, "narrow_gi")
+        with self.assertRaises(ValueError):
+            clean_npz.validate_npz_shard_schema(bn, gi_ok, gt_ok, np.zeros((1, 2, 225), dtype=np.int16), "short_pt")
+
 
 class _FakeProc:
     def __init__(self, lines):
@@ -542,6 +559,54 @@ class TestRelabelAbHardened(unittest.TestCase):
             with self.assertRaises(ValueError):
                 relabel_ab.gpu_worker(0, [item], bad_ps, _q.Queue())
 
+            # 5. Reader OSError after final response with rc=0 MUST fail & publish ZERO shards (closes Round 5 R5-03!)
+            class _ErrAfterOkStream:
+                def __init__(self, first_line):
+                    self._lines = [first_line + "\n"]
+                    self._idx = 0
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    if self._idx < len(self._lines):
+                        ln = self._lines[self._idx]
+                        self._idx += 1
+                        return ln
+                    raise OSError("simulated broken stdout pipe")
+
+            err_proc = _MockKataProc([], rc=0)
+            err_proc.stdout = _ErrAfterOkStream(ok_line)
+            with mock.patch.object(relabel_ab.subprocess, "Popen", return_value=err_proc):
+                with self.assertRaises(RuntimeError) as ctx_r:
+                    relabel_ab.gpu_worker(0, [item], args_d, _q.Queue())
+            self.assertIn("stdout reader failed", str(ctx_r.exception))
+            self.assertEqual([f for f in os.listdir(td) if f.endswith(".npz")], [])
+
+            # 6. Mid-batch replace failure rolls back previously published shard (closes Round 5 R5-03!)
+            s1 = os.path.join(td, "a.staged")
+            s2 = os.path.join(td, "b.staged")
+            d1 = os.path.join(td, "a.npz")
+            d2 = os.path.join(td, "b.npz")
+            with open(s1, "wb") as f:
+                f.write(b"shard1")
+            with open(s2, "wb") as f:
+                f.write(b"shard2")
+            real_replace = os.replace
+            calls = {"n": 0}
+
+            def _fail_second_replace(src, dst):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise OSError("disk full on 2nd shard")
+                return real_replace(src, dst)
+
+            with mock.patch.object(relabel_ab.os, "replace", side_effect=_fail_second_replace):
+                with self.assertRaises(OSError):
+                    relabel_ab._publish_staged_batch_with_rollback([(s1, d1), (s2, d2)])
+            self.assertFalse(os.path.exists(d1))
+            self.assertFalse(os.path.exists(d2))
+
 
 class TestTeacherCacheHardened(unittest.TestCase):
     def setUp(self):
@@ -578,35 +643,35 @@ class TestTeacherCacheHardened(unittest.TestCase):
             with self.assertRaises(ValueError):
                 blend_teacher.load_authenticated_teacher_cache([cache_path], manifest_path="")
 
-            # 2. With valid SHA256 manifest -> PASSES!
-            blend_teacher.write_teacher_manifest(man_path, [(cache_path, in_path)])
+            # 2. Default write_teacher_manifest() produces post_hoc_unverified -> MUST FAIL (closes Round 5 R5-01!)
+            default_man = os.path.join(td, "default_manifest.json")
+            doc_def = blend_teacher.write_teacher_manifest(default_man, [(cache_path, in_path)])
+            self.assertEqual(doc_def["provenance"], "post_hoc_unverified")
+            with self.assertRaises(ValueError) as ctx_def:
+                blend_teacher.load_authenticated_teacher_cache([cache_path], manifest_path=default_man)
+            self.assertIn("provenance", str(ctx_def.exception))
+
+            # 3. With explicit generated_during_inference SHA256 manifest -> PASSES!
+            blend_teacher.write_teacher_manifest(
+                man_path, [(cache_path, in_path)], provenance="generated_during_inference"
+            )
             cb, cw, cp, info = blend_teacher.load_authenticated_teacher_cache([cache_path], manifest_path=man_path)
             self.assertEqual(len(cb), 2)
             self.assertEqual(info["auth_modes"]["manifest_sha256"], 1)
 
-            # 3. Swap rows in input shard (reproducing Astra A-01!) -> SHA256 mismatch MUST FAIL!
+            # 4. Swap rows in input shard (reproducing Astra A-01!) -> SHA256 mismatch MUST FAIL!
             np.savez(in_path, binaryInputNCHWPacked=b_swap)
             with self.assertRaises(ValueError) as ctx:
                 blend_teacher.load_authenticated_teacher_cache([cache_path], manifest_path=man_path)
             self.assertIn("SHA256 mismatch", str(ctx.exception))
 
-            # 4. Per-shard length mismatch masked across 2 shards (1+1 == 2+0) -> MUST FAIL!
+            # 5. Per-shard length mismatch masked across 2 shards (1+1 == 2+0) -> MUST FAIL!
             c1 = os.path.join(td, "c1.npz")
             c2 = os.path.join(td, "c2.npz")
             np.savez(c1, binaryInputNCHWPacked=b_orig[:1], teacher_wld=tw, teacher_pol=tp)
             np.savez(c2, binaryInputNCHWPacked=b_orig[1:], teacher_wld=tw[:0], teacher_pol=tp[:0])
             with self.assertRaises(ValueError):
                 blend_teacher.load_authenticated_teacher_cache([c1, c2])
-
-            # 5. Post-hoc unverified manifest provenance MUST be rejected (closes Round 4 P0-3.1!)
-            posthoc_man = os.path.join(td, "posthoc_manifest.json")
-            np.savez(in_path, binaryInputNCHWPacked=b_orig)
-            blend_teacher.write_teacher_manifest(
-                posthoc_man, [(cache_path, in_path)], provenance="post_hoc_unverified"
-            )
-            with self.assertRaises(ValueError) as ctx2:
-                blend_teacher.load_authenticated_teacher_cache([cache_path], manifest_path=posthoc_man)
-            self.assertIn("provenance", str(ctx2.exception))
 
     def test_blend_overwrite_overlap_and_foreign_dir_protection(self):
         """Closes Round 4 P0-2: blend --overwrite MUST NOT delete teacher cache or foreign .npz files."""
@@ -652,6 +717,22 @@ class TestTeacherCacheHardened(unittest.TestCase):
                     blend_teacher.main()
             self.assertTrue(os.path.isfile(foreign_file))
 
+            # 3. Replacing a previously generated same-name shard with an external NPZ -> --overwrite MUST FAIL (closes Round 5 R5-02!)
+            out_dir = os.path.join(td, "out")
+            argv3 = ["blend", "--search-dir", s_dir, "--teacher-cache-dir", c_dir, "--output-dir", out_dir]
+            with mock.patch.object(sys, "argv", argv3):
+                blend_teacher.main()
+            target_shard = os.path.join(out_dir, "clean_0000.npz")
+            external_bytes = b"EXTERNAL_USER_DATA_DO_NOT_OVERWRITE"
+            with open(target_shard, "wb") as ef:
+                ef.write(external_bytes)
+            with mock.patch.object(sys, "argv", argv3 + ["--overwrite"]):
+                with self.assertRaises(FileExistsError) as ctx_sha:
+                    blend_teacher.main()
+            self.assertIn("SHA256 mismatch", str(ctx_sha.exception))
+            with open(target_shard, "rb") as ef:
+                self.assertEqual(ef.read(), external_bytes)
+
     def test_teacher_index_order_independent_nan_and_low_mass_conflict_and_blend_alphas(self):
         """Closes Round 4 P0-3.2 & P0-3.3 + restores blend alpha/30000 quantization coverage."""
         own0, opp0 = self._make_board([(3, 4), (5, 8)], [(4, 4), (6, 5)])
@@ -676,6 +757,25 @@ class TestTeacherCacheHardened(unittest.TestCase):
         for pair in ([p_lo0, p_lo2], [p_lo2, p_lo0]):
             with self.assertRaises(ValueError):
                 blend_teacher.TeacherContentIndex.build(b2, w2, np.stack(pair, axis=0), self.perms, self.inv_perms)
+
+        # Low-mass policy with 89% occupied mass (9e-6 occupied vs 1.1e-6 legal) MUST be rejected (closes Round 5 R5-06!)
+        p_occ_hi = np.zeros(225, dtype=np.float32)
+        p_occ_hi[3 * 15 + 4] = 9.0e-6  # occupied own stone at (3, 4)!
+        p_occ_hi[0] = 1.1e-6           # legal empty cell
+        with self.assertRaises(ValueError):
+            blend_teacher.TeacherContentIndex.build(
+                t_bin, np.array([[0.5, 0.3, 0.2]], dtype=np.float32), p_occ_hi[None, :], self.perms, self.inv_perms
+            )
+
+        # Integer search_gt MUST be rejected by blend_shard (prevents zero-sum WLD truncation, closes Round 5 R5-04!)
+        gt_int = np.zeros((2, 64), dtype=np.int32)
+        gt_int[:, 16] = 1
+        sp0 = np.zeros((2, 225), dtype=np.float32)
+        sp0[:, 0] = 1.0
+        tp0 = np.zeros((2, 225), dtype=np.float32)
+        tp0[:, 2] = 1.0
+        with self.assertRaises(TypeError):
+            blend_teacher.blend_shard(b2, gt_int, sp0, w2, tp0)
 
         # Invalid blend alphas (NaN, >1, <0) MUST raise ValueError!
         gt = np.zeros((2, 64), dtype=np.float32)
@@ -790,6 +890,15 @@ class TestOracleAndNnueBenchHardened(unittest.TestCase):
             oracle_bench.parse_oracle_response(
                 src, {"id": "p1", "rootInfo": {"currentPlayer": "B", "winrate": 0.5}, "moveInfos": []}
             )
+        # Invalid move Z9 with visits > 0 MUST NOT be silently skipped (closes Round 5 R5-06!)
+        with self.assertRaises(ValueError):
+            oracle_bench.parse_oracle_response(
+                src, {"id": "p1", "rootInfo": {"currentPlayer": "B", "winrate": 0.5},
+                      "moveInfos": [
+                          {"move": "H6", "visits": 1, "drawrate": 0.1},
+                          {"move": "Z9", "visits": 99, "drawrate": 0.1},
+                      ]}
+            )
 
     def test_nnue_bench_nonnegative_kl_and_strict_uci_validation(self):
         # Astra Round 3 negative-KL counterexamples must now be strictly >= 0.0!
@@ -840,6 +949,19 @@ class TestOracleAndNnueBenchHardened(unittest.TestCase):
                 (ValueError, (
                     "info eval cp 10 wdl 500 200 300 nnue 1\n"
                     "info policy nnue 1 7,7:500\n"
+                ), [{"moves": ["7,7"]}]),
+                # 4. Leading-zero occupied move ("07,7" vs "7,7"), pm > 1000, and garbage token MUST fail (closes Round 5 R5-06!)
+                (ValueError, (
+                    "info eval cp 10 wdl 500 200 300 nnue 1\n"
+                    "info policy nnue 1 7,7:1000\n"
+                ), [{"moves": ["07,7"]}]),
+                (ValueError, (
+                    "info eval cp 10 wdl 500 200 300 nnue 1\n"
+                    "info policy nnue 1 7,6:1001\n"
+                ), [{"moves": ["7,7"]}]),
+                (ValueError, (
+                    "info eval cp 10 wdl 500 200 300 nnue 1\n"
+                    "info policy nnue 1 7,6:500 garbage\n"
                 ), [{"moves": ["7,7"]}]),
             ]
             for exc_t, fake_stdout, pos_list in bad_cases:

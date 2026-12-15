@@ -232,13 +232,13 @@ def write_teacher_manifest(
     manifest_out: str,
     shard_pairs: list[tuple[str, str]],
     teacher_model_sha256: str = "",
-    provenance: str = "generated_during_inference",
+    provenance: str = "post_hoc_unverified",
 ) -> dict:
-    """Build a SHA256-authenticated manifest binding each (cache_shard, teacher_input_shard) pair.
+    """Build a SHA256 manifest binding each (cache_shard, teacher_input_shard) pair.
 
-    IMPORTANT: Only call with `provenance="generated_during_inference"` during actual teacher
-    inference when row correspondence is guaranteed. Post-hoc pairing by row count cannot
-    prove historical row order and is rejected by `load_authenticated_teacher_cache()`.
+    Defaults to `provenance="post_hoc_unverified"` so ad-hoc post-hoc pairing can NEVER
+    silently pass authentication. Only an actual teacher-inference producer that owns row
+    correspondence may explicitly pass `provenance="generated_during_inference"`.
     """
     if provenance not in ("generated_during_inference", "post_hoc_unverified"):
         raise ValueError(f"Invalid manifest provenance: {provenance!r}")
@@ -334,7 +334,7 @@ class TeacherContentIndex:
             )
             raw_sum = pol_blk.sum(axis=1)
             occ_sum = np.where(occ_blk, pol_blk, 0.0).sum(axis=1)
-            bad_occ = (raw_sum <= 0.0) | (occ_sum > 1e-5 * np.maximum(1.0, raw_sum)) | (occ_sum > 1e-5)
+            bad_occ = (raw_sum <= 0.0) | (occ_sum > 1e-5 * raw_sum) | (occ_sum > 1e-5)
             if np.any(bad_occ):
                 bad = cs + int(np.flatnonzero(bad_occ)[0])
                 raise ValueError(
@@ -433,12 +433,15 @@ class TeacherContentIndex:
                 )
                 d4_hits += 1
 
-            # Strict raw Policy validation BEFORE stabilizer averaging (never mask negatives/illegal mass!)
+            # Strict raw Policy validation BEFORE stabilizer averaging (both relative & absolute occupied checks!)
             if not np.isfinite(pol).all() or float(pol.min()) < 0.0:
                 raise ValueError(f"Non-finite or negative raw teacher policy at target row {j}")
-            if float(pol[occ_j].sum()) > 1e-5:
+            raw_sum_j = float(pol.sum())
+            occ_mass_j = float(pol[occ_j].sum())
+            if raw_sum_j <= 0.0 or occ_mass_j > 1e-5 * raw_sum_j or occ_mass_j > 1e-5:
                 raise ValueError(
-                    f"Teacher orientation error at target row {j}: illegal occupied mass={float(pol[occ_j].sum()):.6f}"
+                    f"Teacher orientation error at target row {j}: "
+                    f"illegal occupied mass={occ_mass_j:.6g} / raw_sum={raw_sum_j:.6g}"
                 )
 
             if stabilizer_avg:
@@ -511,8 +514,12 @@ def blend_shard(
     _validate_blend_params(
         val_kd_alpha, mate_val_kd_alpha, pol_kd_alpha, policy_min_prob, policy_temp, policy_sum
     )
+    if not np.issubdtype(search_gt.dtype, np.floating):
+        raise TypeError(
+            f"search_gt must have floating-point dtype for continuous WLD blending, got {search_gt.dtype}"
+        )
     n = len(search_bin)
-    gt_out = search_gt.copy()
+    gt_out = search_gt.astype(np.float32, copy=True)
     pt_out = np.zeros((n, 2, 226), dtype=np.int16)
     valid_mask = np.zeros(n, dtype=bool)
 
@@ -575,6 +582,11 @@ def blend_shard(
             pt_out[i, 0, :225] = q
             valid_mask[i] = True
 
+    if np.any(valid_mask):
+        post_wld_ok = valid_wld_mask(gt_out[valid_mask, 16:19])
+        if not np.all(post_wld_ok):
+            raise ValueError("Post-blend WLD validation failed on output globalTargetsNC!")
+
     return gt_out, pt_out, valid_mask
 
 
@@ -631,7 +643,7 @@ def main():
 
     os.makedirs(args.output_dir, exist_ok=True)
     existing = sorted(glob.glob(os.path.join(args.output_dir, "*.npz")))
-    prev_owned_names: set[str] = set()
+    prev_owned_sha: dict[str, str] = {}
     prev_manifest_path = os.path.join(args.output_dir, "blend_manifest.json")
     if existing:
         if not args.overwrite:
@@ -645,13 +657,25 @@ def main():
             )
         with open(prev_manifest_path, "r", encoding="utf-8") as pmf:
             prev_man = json.load(pmf)
-        prev_owned_names = set(prev_man.get("written_files", []))
-        foreign = [os.path.basename(p) for p in existing if os.path.basename(p) not in prev_owned_names]
-        if foreign:
+        prev_owned_sha = prev_man.get("written_file_sha256")
+        if not isinstance(prev_owned_sha, dict) or not prev_owned_sha:
             raise FileExistsError(
-                f"Refusing --overwrite on {args.output_dir}: found {len(foreign)} .npz file(s) not created by "
-                f"prior blend run (e.g. {foreign[0]!r}). Use a fresh output directory."
+                f"Refusing --overwrite on {args.output_dir}: prior blend_manifest.json lacks "
+                f"SHA256 ownership records ('written_file_sha256'). Use a fresh output directory."
             )
+        for p in existing:
+            bname = os.path.basename(p)
+            if bname not in prev_owned_sha:
+                raise FileExistsError(
+                    f"Refusing --overwrite on {args.output_dir}: found foreign .npz file {bname!r} "
+                    f"not owned by prior blend run. Use a fresh output directory."
+                )
+            got_sha = file_sha256(p)
+            if got_sha != prev_owned_sha[bname]:
+                raise FileExistsError(
+                    f"Refusing --overwrite on {args.output_dir}: existing file {bname!r} SHA256 mismatch "
+                    f"(expected {prev_owned_sha[bname]}, got {got_sha}); file was modified or replaced externally!"
+                )
 
     perms, inv_perms = _build_d4_tables()
     t0 = time.time()
@@ -682,6 +706,7 @@ def main():
     tot_d4 = 0
     tot_unverified = 0
     written_paths = set()
+    written_file_sha256: dict[str, str] = {}
 
     for sf in search_files:
         with np.load(sf, allow_pickle=False) as sd:
@@ -742,12 +767,13 @@ def main():
             )
         os.replace(tmp_path, out_path)
         written_paths.add(os.path.realpath(out_path))
+        written_file_sha256[os.path.basename(out_path)] = file_sha256(out_path)
         tot_written += n_ok
 
-    # Remove stale trailing .npz files ONLY if they were owned by the previous blend_manifest.json
+    # Remove stale trailing .npz files ONLY if they were SHA256-verified owned by prior blend_manifest.json
     for old_f in existing:
         if (
-            os.path.basename(old_f) in prev_owned_names
+            os.path.basename(old_f) in prev_owned_sha
             and os.path.realpath(old_f) not in written_paths
             and os.path.exists(old_f)
         ):
@@ -763,7 +789,8 @@ def main():
         "d4_hits": tot_d4,
         "unverified_teacher_rows": tot_unverified,
         "auth_info": auth_info,
-        "written_files": sorted(os.path.basename(p) for p in written_paths),
+        "written_files": sorted(written_file_sha256.keys()),
+        "written_file_sha256": written_file_sha256,
         "val_kd_alpha": args.val_kd_alpha,
         "mate_val_kd_alpha": args.mate_val_kd_alpha,
         "pol_kd_alpha": args.pol_kd_alpha,

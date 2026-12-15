@@ -105,6 +105,7 @@ def decode_and_verify_exported_bin(
     valid_mask: np.ndarray,
     model=None,
     serializer=None,
+    expected_mi: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> dict:
     """Strictly parse and bit-verify EVERY section of the 12,409,180-byte Mix9sVQ payload."""
     assert len(raw_payload) == EXPECTED_MIX9SVQ_PAYLOAD_BYTES, (
@@ -234,7 +235,13 @@ def decode_and_verify_exported_bin(
         assert np.array_equal(dw_w, exp_dw_q), "Exported DWConv int16 weight does not match model!"
 
         if serializer is not None:
+            dev = next(model.parameters()).device
             with contextlib.redirect_stdout(io.StringIO()):
+                if expected_mi is None:
+                    _, exp_mi0 = serializer._export_feature_codebook(model, dev, 1)
+                    _, exp_mi1 = serializer._export_feature_codebook(model, dev, 2)
+                else:
+                    exp_mi0, exp_mi1 = expected_mi
                 _, exp_dw_b = serializer._export_feature_dwconv(model)
                 ep1w, ep1b, ep2w, ep2b, epow, epob = serializer._export_policy_pwconv(model)
                 esb_map = {
@@ -243,6 +250,8 @@ def decode_and_verify_exported_bin(
                 }
                 el1w, el1b, el2w, el2b, el3w, el3b = serializer._export_value(model)
 
+            assert np.array_equal(mi0, exp_mi0.reshape(-1).astype("<u2")), "Exported mapping_index[0] mismatch vs model!"
+            assert np.array_equal(mi1, exp_mi1.reshape(-1).astype("<u2")), "Exported mapping_index[1] mismatch vs model!"
             assert np.array_equal(dw_b, exp_dw_b.astype("<i2")), "Exported DWConv bias mismatch!"
             assert np.array_equal(pol_l1_w, ep1w.astype("<i1")), "Exported policy_pwconv_l1 weight mismatch!"
             assert np.array_equal(pol_l1_b, ep1b.astype("<i4")), "Exported policy_pwconv_l1 bias mismatch!"
@@ -341,15 +350,14 @@ def verify_momoku_8sym(momoku_bin: str, weight_path: str, n_boards: int = 20) ->
             flip = (s % 2) == 1
             cur_map = {}
             for tok in pp:
-                if ":" not in tok:
-                    continue
+                assert ":" in tok, f"Board {b} sym {s} unexpected non-policy token {tok!r}"
                 sq, pm_s = tok.split(":", 1)
                 parts = sq.split(",")
                 assert len(parts) == 2, f"Board {b} sym {s} malformed policy coord {sq!r}"
                 rx, ry = int(parts[0]), int(parts[1])
                 assert 0 <= rx < 15 and 0 <= ry < 15, f"Board {b} sym {s} out-of-bounds policy coord {(rx, ry)}"
                 pm_val = int(pm_s)
-                assert pm_val >= 0, f"Board {b} sym {s} negative policy weight {pm_val} at {sq!r}"
+                assert 0 <= pm_val <= 1000, f"Board {b} sym {s} out-of-range policy weight {pm_val} at {sq!r}"
                 x, y = rx, ry
                 if flip:
                     x = 14 - x
@@ -360,7 +368,7 @@ def verify_momoku_8sym(momoku_bin: str, weight_path: str, n_boards: int = 20) ->
                 assert sq0 not in cur_map, f"Board {b} sym {s} returned duplicate policy cell {sq0}!"
                 cur_map[sq0] = pm_val
             assert len(cur_map) > 0, f"Board {b} sym {s} returned EMPTY policy!"
-            assert sum(cur_map.values()) > 0, f"Board {b} sym {s} returned zero-mass policy!"
+            assert 0 < sum(cur_map.values()) <= 1005, f"Board {b} sym {s} invalid policy sum {sum(cur_map.values())}!"
             if s == 0:
                 pol0_map = cur_map
             elif cur_map != pol0_map:
@@ -628,12 +636,21 @@ def main():
     with torch.no_grad():
         ser.serialize(buf, s2_export, device)
     raw_payload = buf.getvalue()
-    bin_stats = decode_and_verify_exported_bin(raw_payload, rev_idx, valid_mask, model=s2_export, serializer=ser)
+    # Compute expected mapping indices independently from model for bit-exact verification & mutation checks
+    with torch.no_grad(), contextlib.redirect_stdout(io.StringIO()):
+        _, exp_mi0 = ser._export_feature_codebook(s2_export, device, 1)
+        _, exp_mi1 = ser._export_feature_codebook(s2_export, device, 2)
+    expected_mi = (exp_mi0, exp_mi1)
+    bin_stats = decode_and_verify_exported_bin(
+        raw_payload, rev_idx, valid_mask, model=s2_export, serializer=ser, expected_mi=expected_mi
+    )
 
-    # Single-byte mutation negative tests across EVERY serialized section (zero false positives!)
+    # Single-byte mutation negative tests across EVERY serialized section (including palindrome encoding 0!)
     cb_bytes_each = (65536 * 64 * 10 + 63) // 64 * 8
     mi_bytes = 442503 * 2
-    dw_off = 2 * cb_bytes_each + 2 * mi_bytes
+    mi0_off = 2 * cb_bytes_each
+    mi1_off = mi0_off + mi_bytes
+    dw_off = mi1_off + mi_bytes
     pol_l1_off = dw_off + 9 * 32 * 2 + 32 * 2
     star_off = pol_l1_off + 64 * 64 + 64 * 4 + 528 * 64 + 528 * 4
     val_l1_off = star_off + 4 * (2 * (128 * 64 + 128 * 4) + 64 * 64 + 64 * 4)
@@ -643,7 +660,10 @@ def main():
     for sec_name, byte_off in (
         ("codebook0", 17),
         ("codebook1", cb_bytes_each + 17),
-        ("mapping0", 2 * cb_bytes_each + 2),
+        ("mapping0_pal0", mi0_off),
+        ("mapping0_other", mi0_off + 2),
+        ("mapping1_pal0", mi1_off),
+        ("mapping1_other", mi1_off + 2),
         ("dwconv", dw_off + 3),
         ("policy_pwconv", pol_l1_off + 5),
         ("star_block", star_off + 9),
@@ -655,12 +675,14 @@ def main():
         mut = bytearray(raw_payload)
         mut[byte_off] ^= 0x01
         try:
-            decode_and_verify_exported_bin(bytes(mut), rev_idx, valid_mask, model=s2_export, serializer=ser)
+            decode_and_verify_exported_bin(
+                bytes(mut), rev_idx, valid_mask, model=s2_export, serializer=ser, expected_mi=expected_mi
+            )
             raise AssertionError(f"Single-byte mutation in section {sec_name!r} at offset {byte_off} was NOT caught!")
         except AssertionError as ae:
             if "NOT caught" in str(ae):
                 raise
-    print(f"[5/6] Real Mix9svqNetSerializer 12,409,180B full bit-exact + 10-section mutation tests PASS: {bin_stats}")
+    print(f"[5/6] Real Mix9svqNetSerializer 12,409,180B full bit-exact + 13-section mutation tests PASS: {bin_stats}")
 
     # 6. Write real LZ4 weight + optional Momoku C++ AVX2 8-sym check
     if args.export_out or args.momoku_bin:
