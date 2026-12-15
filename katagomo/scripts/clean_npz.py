@@ -88,6 +88,65 @@ def d4_canonical_key_and_sym_from_packed(bin_arr: np.ndarray, chunk_size: int = 
     return stones, best_h, best_sym
 
 
+def merge_d4_duplicate_groups(
+    bin_arr: np.ndarray,
+    gt_arr: np.ndarray,
+    pt_f: np.ndarray,
+    hashes: np.ndarray,
+    syms: np.ndarray,
+    perms: list[np.ndarray],
+    inv_perms: list[np.ndarray],
+):
+    """Merge D4-equivalent board positions by canonicalizing policy targets into each group's
+    representative frame and averaging both soft values and policies.
+
+    Note on permutation direction:
+      `d4_canonical_key_and_sym_from_packed` computes `<x, R_s w> = <R_s^{-1} x, w>`, where
+      `perms[s]` applies `R_s`. Thus mapping board/policy `x` to the canonical frame requires
+      `inv_perms[s]`, and mapping canonical back to representative `rep` requires `perms[rep_sym]`.
+    """
+    n0 = len(hashes)
+    order = np.argsort(hashes, kind="mergesort")
+    h_sorted = hashes[order]
+    is_new = np.empty(n0, dtype=bool)
+    is_new[0] = True
+    is_new[1:] = h_sorted[1:] != h_sorted[:-1]
+    group_starts = np.flatnonzero(is_new)
+    group_counts = np.diff(np.append(group_starts, n0))
+    rep_idx = order[group_starts]
+    multi_groups = np.flatnonzero(group_counts > 1)
+
+    if len(multi_groups) > 0:
+        for g in multi_groups:
+            st = group_starts[g]
+            cnt = group_counts[g]
+            members = order[st : st + cnt]
+            rep = members[0]
+            rep_sym = int(syms[rep])
+            gt_arr[rep, 16:19] = gt_arr[members, 16:19].mean(axis=0)
+            gt_arr[rep, 0:3] = gt_arr[members, 0:3].mean(axis=0)
+
+            acc_canon = np.zeros(225, dtype=np.float32)
+            for m in members:
+                acc_canon += pt_f[m][inv_perms[int(syms[m])]]
+            acc_canon /= float(cnt)
+            merged_pol = acc_canon[perms[rep_sym]]
+
+            # Guarantee zero policy mass on occupied squares of `rep` (also protects symmetric stabilizers).
+            rep_occ = np.unpackbits(
+                bin_arr[rep, 1, :] | bin_arr[rep, 2, :], bitorder="big"
+            )[:225].astype(bool)
+            merged_pol[rep_occ] = 0.0
+            s_pol = float(merged_pol.sum())
+            if s_pol > 0.0:
+                merged_pol /= s_pol
+            pt_f[rep] = merged_pol
+
+    keep_mask = np.zeros(n0, dtype=bool)
+    keep_mask[rep_idx] = True
+    return keep_mask, len(multi_groups), n0 - len(group_starts)
+
+
 def clean_policy_batch(pt_float: np.ndarray, min_prob: float, temp: float, chunk_size: int = 200000) -> np.ndarray:
     """Prune low-visit noise tail and apply optional temperature scaling, return int16 (sum~10000)."""
     n = len(pt_float)
@@ -215,48 +274,16 @@ def main():
     # Step 2: D4 canonical dedup + target averaging (canonicalizes duplicate policies into rep's frame!)
     if args.dedup:
         t1 = time.time()
-        order = np.argsort(hashes, kind="mergesort")
-        h_sorted = hashes[order]
+        keep_mask, n_multi, n_dups = merge_d4_duplicate_groups(
+            bin_arr, gt_arr, pt_f, hashes, syms, perms, inv_perms
+        )
         del hashes
-        # Find group boundaries
-        is_new = np.empty(len(h_sorted), dtype=bool)
-        is_new[0] = True
-        is_new[1:] = h_sorted[1:] != h_sorted[:-1]
-        group_starts = np.flatnonzero(is_new)
-        group_counts = np.diff(np.append(group_starts, len(h_sorted)))
-        n_uniq = len(group_starts)
-        n_dups = n0 - n_uniq
-
-        # Representative index for each unique board (first occurrence)
-        rep_idx = order[group_starts]
-        # For groups with count > 1, average vt_blend and symmetry-aligned policy!
-        multi_groups = np.flatnonzero(group_counts > 1)
-        if len(multi_groups) > 0:
-            for g in multi_groups:
-                st = group_starts[g]
-                cnt = group_counts[g]
-                members = order[st : st + cnt]
-                rep = members[0]
-                rep_sym = int(syms[rep])
-                # Map canonical -> rep frame: inv_perms[rep_sym]
-                # Average value targets
-                gt_arr[rep, 16:19] = gt_arr[members, 16:19].mean(axis=0)
-                gt_arr[rep, 0:3] = gt_arr[members, 0:3].mean(axis=0)
-                # Align each member's policy to canonical frame, average, then map back to rep frame
-                acc_canon = np.zeros(225, dtype=np.float32)
-                for m in members:
-                    acc_canon += pt_f[m][perms[int(syms[m])]]
-                acc_canon /= float(cnt)
-                pt_f[rep] = acc_canon[inv_perms[rep_sym]]
-
-        keep_mask = np.zeros(n0, dtype=bool)
-        keep_mask[rep_idx] = True
         bin_arr = bin_arr[keep_mask]
         gi_arr = gi_arr[keep_mask]
         gt_arr = gt_arr[keep_mask]
         pt_f = pt_f[keep_mask]
         stones = stones[keep_mask]
-        print(f"D4 Dedup: {n0:,} -> {len(gt_arr):,} unique (merged {n_dups:,} dups across {len(multi_groups):,} groups in {time.time()-t1:.1f}s)")
+        print(f"D4 Dedup: {n0:,} -> {len(gt_arr):,} unique (merged {n_dups:,} dups across {n_multi:,} groups in {time.time()-t1:.1f}s)")
 
     # Step 3: Dead late-game garbage subsampling
     n_cur = len(gt_arr)

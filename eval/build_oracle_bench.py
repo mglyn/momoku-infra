@@ -146,14 +146,21 @@ def main():
                 stm = ri.get("currentPlayer", "B" if len(src["moves"]) % 2 == 0 else "W")
                 # With reportAnalysisWinratesAs = SIDETOMOVE, rootInfo["winrate"] is exact STM W + 0.5*D.
                 stm_wr = max(0.0, min(1.0, float(ri.get("winrate", 0.5))))
-                raw_draw = max(0.0, min(1.0, float(ri.get("drawrate", ri.get("noResult", 0.0)))))
-                stm_w = max(0.0, min(1.0, stm_wr - 0.5 * raw_draw))
-                stm_l = max(0.0, min(1.0, 1.0 - raw_draw - stm_w))
-                stm_wdl = [stm_w, raw_draw, stm_l]
-
-                # Build visit-count MCTS policy from `moveInfos`
+                # Build visit-count MCTS policy from `moveInfos` (and derive visit-weighted drawrate,
+                # since KataGomo `rootInfo` omits `drawrate` — see docs/PITFALLS.md §3.7).
                 move_infos = resp.get("moveInfos", [])
                 total_v = sum(m.get("visits", 0) for m in move_infos)
+                if "drawrate" in ri or "noResult" in ri:
+                    raw_draw = float(ri.get("drawrate", ri.get("noResult", 0.0)))
+                elif total_v > 0:
+                    raw_draw = sum(m.get("visits", 0) * float(m.get("drawrate", 0.0)) for m in move_infos) / float(total_v)
+                else:
+                    raw_draw = 0.0
+                # Clamp draw to [0, 2 * min(WR, 1 - WR)] so W + 0.5*D == stm_wr holds identically.
+                raw_draw = max(0.0, min(2.0 * min(stm_wr, 1.0 - stm_wr), raw_draw))
+                stm_w = stm_wr - 0.5 * raw_draw
+                stm_l = 1.0 - stm_wr - 0.5 * raw_draw
+                stm_wdl = [stm_w, raw_draw, stm_l]
                 pol_visits = []
                 for m in move_infos:
                     v = m.get("visits", 0)

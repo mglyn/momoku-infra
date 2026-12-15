@@ -82,6 +82,53 @@ def check_five(board: list[int], x: int, y: int, color: int) -> bool:
     return False
 
 
+def parse_uci_info_line(line: str) -> dict | None:
+    """Parse a UCI `info` line, preserving score bound (`lowerbound`/`upperbound`),
+    depth, seldepth, and first PV move so aspiration bounds are never mistaken for exact scores."""
+    s = line.strip()
+    if not s.startswith("info "):
+        return None
+    toks = s.split()
+    out: dict = {"depth": None, "seldepth": None, "score": None, "bound": None, "pv_first": None}
+    i = 1
+    n = len(toks)
+    while i < n:
+        tok = toks[i]
+        if tok == "depth" and i + 1 < n:
+            try:
+                out["depth"] = int(toks[i + 1])
+            except ValueError:
+                pass
+            i += 2
+        elif tok == "seldepth" and i + 1 < n:
+            try:
+                out["seldepth"] = int(toks[i + 1])
+            except ValueError:
+                pass
+            i += 2
+        elif tok == "score" and i + 2 < n:
+            kind = toks[i + 1]
+            try:
+                val = int(toks[i + 2])
+                if kind == "cp":
+                    out["score"] = val
+                elif kind == "mate":
+                    out["score"] = (32000 - abs(val)) if val > 0 else -(32000 - abs(val))
+            except ValueError:
+                pass
+            if i + 3 < n and toks[i + 3] in ("lowerbound", "upperbound"):
+                out["bound"] = toks[i + 3]
+                i += 4
+            else:
+                i += 3
+        elif tok == "pv" and i + 1 < n:
+            out["pv_first"] = toks[i + 1]
+            break
+        else:
+            i += 1
+    return out
+
+
 class PersistentMomoku:
     """Thin persistent UCI wrapper around a single Momoku process."""
 
@@ -145,38 +192,68 @@ class PersistentMomoku:
                         out.append((sq, int(pm) / 1000.0))
                 return out
 
-    def search_nodes(self, moves: list[str], nodes: int) -> tuple[str, int, int]:
+    def search_nodes(self, moves: list[str], nodes: int) -> dict:
+        """Run a fixed-node search and return exact-vs-bound score metadata.
+
+        When aspiration search finishes on a `lowerbound` or `upperbound`, prefer the latest
+        unbounded (exact) score whose PV starts with `bestmove` (recorded with `bound="exact_prev"`);
+        otherwise preserve the raw bound (`"lowerbound"` / `"upperbound"`) explicitly so downstream
+        draw adjudication and relabelers never treat an aspiration bound as an exact centipawn score.
+        """
         pos = "position startpos moves " + " ".join(moves) if moves else "position startpos"
         self._send(pos)
         self._send(f"go nodes {nodes}")
         last_depth = 0
+        last_seldepth = 0
         last_score = 0
+        last_bound: str | None = None
+        last_pv_first: str | None = None
+        last_exact_depth = 0
+        last_exact_score: int | None = None
+        last_exact_pv_first: str | None = None
         while True:
             line = self.proc.stdout.readline()
             if not line:
                 raise RuntimeError("Momoku exited during go nodes")
             s = line.strip()
             if s.startswith("info "):
-                toks = s.split()
-                for i in range(len(toks) - 1):
-                    if toks[i] == "depth":
-                        try:
-                            last_depth = int(toks[i + 1])
-                        except ValueError:
-                            pass
-                    elif toks[i] == "score" and i + 2 < len(toks):
-                        kind = toks[i + 1]
-                        try:
-                            val = int(toks[i + 2])
-                            if kind == "cp":
-                                last_score = val
-                            elif kind == "mate":
-                                last_score = (32000 - abs(val)) if val > 0 else -(32000 - abs(val))
-                        except ValueError:
-                            pass
+                parsed = parse_uci_info_line(s)
+                if parsed is not None:
+                    if parsed["depth"] is not None:
+                        last_depth = parsed["depth"]
+                    if parsed["seldepth"] is not None:
+                        last_seldepth = parsed["seldepth"]
+                    if parsed["score"] is not None:
+                        last_score = parsed["score"]
+                        last_bound = parsed["bound"]
+                        last_pv_first = parsed["pv_first"]
+                        if parsed["bound"] is None:
+                            last_exact_score = parsed["score"]
+                            last_exact_depth = last_depth
+                            last_exact_pv_first = parsed["pv_first"]
             elif s.startswith("bestmove "):
                 bm = s.split()[1]
-                return bm, last_score, last_depth
+                if last_bound is None:
+                    eff_score, eff_depth, eff_bound = last_score, last_depth, ""
+                elif (
+                    last_exact_score is not None
+                    and (last_exact_pv_first is None or last_exact_pv_first == bm)
+                ):
+                    eff_score, eff_depth, eff_bound = last_exact_score, last_exact_depth, "E"
+                else:
+                    eff_score = last_score
+                    eff_depth = last_depth
+                    eff_bound = "L" if last_bound == "lowerbound" else "U"
+                return {
+                    "move": bm,
+                    "score": eff_score,
+                    "depth": eff_depth,
+                    "seldepth": last_seldepth,
+                    "bound": eff_bound,
+                    "raw_score": last_score,
+                    "raw_bound": last_bound,
+                    "pv_first": last_pv_first,
+                }
 
     def close(self):
         if self.proc is not None:
@@ -225,6 +302,7 @@ def play_one_game(
 
     scores = []
     depths = []
+    bounds = []
     perturbed = []
     consec_draw = 0
     winner = "D"
@@ -240,6 +318,7 @@ def play_one_game(
         chosen = None
         sc = 0
         dp = 0
+        bd = ""
 
         if (
             perturb_prob > 0.0
@@ -272,7 +351,8 @@ def play_one_game(
                     did_perturb = True
 
         if not did_perturb:
-            chosen, sc, dp = eng.search_nodes(moves, nodes)
+            sr = eng.search_nodes(moves, nodes)
+            chosen, sc, dp, bd = sr["move"], sr["score"], sr["depth"], sr["bound"]
 
         x, y = map(int, chosen.split(","))
         if not (0 <= x < BOARD_SIZE and 0 <= y < BOARD_SIZE) or board[y * BOARD_SIZE + x] != 0:
@@ -282,6 +362,7 @@ def play_one_game(
         moves.append(chosen)
         scores.append(sc)
         depths.append(dp)
+        bounds.append(bd)
         perturbed.append(1 if did_perturb else 0)
 
         if check_five(board, x, y, color):
@@ -289,8 +370,9 @@ def play_one_game(
             end_reason = "five"
             break
 
-        # Draw adjudication
-        if not did_perturb and len(moves) >= draw_min_ply and abs(sc) <= draw_max_cp:
+        # Draw adjudication: only exact scores (never raw lowerbound/upperbound) count toward draw_score
+        is_exact_score = (bd in ("", "E"))
+        if not did_perturb and is_exact_score and len(moves) >= draw_min_ply and abs(sc) <= draw_max_cp:
             consec_draw += 1
             if consec_draw >= draw_consec:
                 winner = "D"
@@ -316,6 +398,7 @@ def play_one_game(
         "mv": moves,
         "sc": scores,
         "dp": depths,
+        "bd": bounds,
         "pt": perturbed,
     }
 

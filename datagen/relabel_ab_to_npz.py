@@ -217,7 +217,7 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
 
             def writer(batch):
                 buf = []
-                for loc_i, (mv_bytes, _stm, _sc, _dp, _out, _pri) in enumerate(batch):
+                for loc_i, (mv_bytes, _stm, _sc, _dp, _bd, _out, _pri) in enumerate(batch):
                     gtp_mvs = []
                     for k, cell in enumerate(mv_bytes):
                         y, x = divmod(cell, 15)
@@ -256,7 +256,7 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
                     got += 1
                     continue
                 loc_i = int(r["id"])
-                mv_bytes, stm_is_b, sc, dp, out_wld, _pri = chunk[loc_i]
+                mv_bytes, stm_is_b, sc, dp, sc_bound, out_wld, _pri = chunk[loc_i]
 
                 b_pts = list(mv_bytes[0::2])
                 w_pts = list(mv_bytes[1::2])
@@ -273,22 +273,26 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
                     mcts_d = sum(mi.get("visits", 0) * float(mi.get("drawrate", 0.0)) for mi in move_infos) / float(tot_v)
                 else:
                     mcts_d = 0.0
-                mcts_d = max(0.0, min(1.0, mcts_d))
-                mcts_w = max(0.0, min(1.0, mcts_wr - 0.5 * mcts_d))
-                mcts_l = max(0.0, min(1.0, 1.0 - mcts_d - mcts_w))
+                # Clamp draw to [0, 2 * min(WR, 1 - WR)] so W + 0.5*D == mcts_wr holds identically.
+                mcts_d = max(0.0, min(2.0 * min(mcts_wr, 1.0 - mcts_wr), mcts_d))
+                mcts_w = mcts_wr - 0.5 * mcts_d
+                mcts_l = 1.0 - mcts_wr - 0.5 * mcts_d
 
-                # Calibrated v6 Value fusion (MCTS + AB(T_cp=260) + outcome)
+                # Calibrated v6 Value fusion (MCTS + AB(T_cp=260) + outcome).
+                # Skip AB cp blending if `sc_bound` is an unresolved aspiration lower/upper bound ("L"/"U").
                 ow, ol, od = out_wld
-                if abs(sc) >= 20000:
+                is_exact_ab = (sc_bound not in ("L", "U"))
+                if abs(sc) >= 20000 and is_exact_ab:
                     ab_w, ab_l, ab_d = (1.0, 0.0, 0.0) if sc > 0 else (0.0, 1.0, 0.0)
                     bw = 0.70 * ab_w + 0.30 * mcts_w
                     bl = 0.70 * ab_l + 0.30 * mcts_l
                     bd = 0.70 * ab_d + 0.30 * mcts_d
-                elif dp > 0:
+                elif dp > 0 and is_exact_ab:
                     wr_ab = sigmoid(sc / ab_cp_temp)
                     ab_d = mcts_d * (1.0 - abs(2.0 * wr_ab - 1.0))
-                    ab_w = max(0.0, min(1.0, wr_ab - 0.5 * ab_d))
-                    ab_l = max(0.0, min(1.0, 1.0 - ab_d - ab_w))
+                    ab_d = max(0.0, min(2.0 * min(wr_ab, 1.0 - wr_ab), ab_d))
+                    ab_w = wr_ab - 0.5 * ab_d
+                    ab_l = 1.0 - wr_ab - 0.5 * ab_d
                     bw = 0.65 * mcts_w + 0.25 * ab_w + 0.10 * ow
                     bl = 0.65 * mcts_l + 0.25 * ab_l + 0.10 * ol
                     bd = 0.65 * mcts_d + 0.25 * ab_d + 0.10 * od
@@ -434,6 +438,7 @@ def main():
                     op = int(g["op"])
                     scs = g["sc"]
                     dps = g["dp"]
+                    bds = g.get("bd", [""] * len(scs))
                     w_game = g["w"]
                     matchup = g.get("m", "off_vs_off")
 
@@ -476,7 +481,8 @@ def main():
                             out_wld = (0.0, 1.0, 0.0)
 
                         is_priority = 1 if ("v4" in matchup or "v5" in matchup or (8 <= ply <= 48)) else 0
-                        items.append((bytes(idxs[:ply]), stm_is_b, int(scs[step]), int(dps[step]), out_wld, is_priority))
+                        sc_bd = bds[step] if step < len(bds) else ""
+                        items.append((bytes(idxs[:ply]), stm_is_b, int(scs[step]), int(dps[step]), sc_bd, out_wld, is_priority))
         except Exception as e:
             print(f"WARN skipping corrupt shard {fp}: {e}", flush=True)
 
@@ -487,8 +493,8 @@ def main():
     )
 
     if args.max_positions > 0 and len(items) > args.max_positions:
-        pri = [x for x in items if x[5] == 1]
-        oth = [x for x in items if x[5] == 0]
+        pri = [x for x in items if x[6] == 1]
+        oth = [x for x in items if x[6] == 0]
         rng.shuffle(pri)
         rng.shuffle(oth)
         items = pri[: args.max_positions] if len(pri) >= args.max_positions else (pri + oth[: args.max_positions - len(pri)])
