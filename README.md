@@ -27,26 +27,27 @@ Two-Stage NNUE Training (training/scripts/train_mix9svq.sh, 1×5090D v2 or 4×40
         │  L3: Momoku SPRT + NNUE interface param recalibration on held-out ltc_validate_256.json
 ```
 
-## Version Progression (`v1 → v6`)
+## Version Progression (`v1 → v7`)
 
-| Version | Clean Data (AB / MCTS) | L1 `WDL_KL` ↓ | L1 `Val AUC` (Mid) ↑ | L1 `Pol_KL` ↓ / `Top-1` ↑ | L2 Elo vs Official `Mix9sVQ` |
+| Version | Clean Data (AB / MCTS) | L1 `WR_MSE` ↓ | L1 `Val AUC` (Mid) ↑ | L1 `Pol_KL` ↓ / `Top-1` ↑ | L2 Elo vs Official `Mix9sVQ` |
 |---|---|---:|---:|---|---:|
-| **Official `Mix9sVQ`** | Reference | **0.138** | **0.9317** (**0.907**) | **0.947** / **51.9%** | `0.0` |
-| **`v1`** (raw `td0`) | `2.30M` (`0% / 100%`) | 0.203 | 0.8407 (0.776) | 1.071 / 48.5% | `-360.9 ± 68.9` |
-| **`v2`** (clean + `td4`) | `1.51M` (`0% / 100%`) | 0.187 | 0.8744 (0.825) | 1.049 / 48.8% | `-338.0 ± 69.2` |
-| **`v3`** (+Swap1 + `rotation_trick`) | `2.83M` (`0% / 100%`) | 0.189 | 0.8702 (0.818) | 1.037 / 50.0% | `-243.1 ± 64.7` |
-| **`v4`** (+Gold Superset 100k) | `5.86M` (`0% / 100%`) | 0.183 | 0.8751 (0.824) | 1.029 / **50.6%** | `-208.2 ± 52.6` |
-| **`v5`** (+0.97M `100v` Momoku AB) | `6.53M` (`15% / 85%`) | **0.162** | **0.9060** (**0.864**) | **1.003** / 48.6% | **`-158.5 ± 45.9`** |
-| **`v6`** (+4.72M `128v` AB + low-draw MCTS) | **`11.57M` (`41% / 59%`)** | **`0.150`** | **`0.9150`** (`0.878`) | **`0.962`** / `50.4%` (`Mid`/`End` 🏆) | **`-141.7 ± 36.2`** (`+94.6` vs `v5`; **Value-Only `-21.7`**) |
+| **Official `Mix9sVQ`** | Reference | **0.0483** | **0.9417** (**0.917**) | **0.947** / **51.9%** | `0.0` |
+| **`v1`** (raw `td0`) | `2.30M` (`0% / 100%`) | 0.0733 | 0.8407 (0.776) | 1.071 / 48.5% | `-360.9 ± 68.9` |
+| **`v2`** (clean + `td4`) | `1.51M` (`0% / 100%`) | 0.0672 | 0.8744 (0.825) | 1.049 / 48.8% | `-338.0 ± 69.2` |
+| **`v3`** (+Swap1 + `rotation_trick`) | `2.83M` (`0% / 100%`) | 0.0675 | 0.8702 (0.818) | 1.037 / 50.0% | `-243.1 ± 64.7` |
+| **`v4`** (+Gold Superset 100k) | `5.86M` (`0% / 100%`) | 0.0656 | 0.8751 (0.824) | 1.029 / **50.6%** | `-208.2 ± 52.6` |
+| **`v5`** (+0.97M `100v` Momoku AB) | `6.53M` (`15% / 85%`) | 0.0576 | 0.9060 (0.864) | 1.003 / 48.6% | `-158.5 ± 45.9` |
+| **`v6`** (+4.72M `128v` AB + low-draw MCTS) | `11.57M` (`41% / 59%`) | **0.0533** | **0.9246** (**0.885**) | **0.962** / 50.4% (`Mid`/`End` 🏆) | `-141.7 ± 36.2` (**Value-Only `-21.7`**, Policy `-120.0`) |
+| **`v7`** (+`b24c256` 8-sym dense KD, 0 trunc) | **`12.89M` (`37% / 63%`)** | 0.0546 | 0.9230 (`0.885`) | 0.974 / `50.5%` (`Mid Top-1 50.9%` 🏆) | **`-121.4 ± 38.9`** (Value-Only `-83.0`, **Policy `+81.6` gain → `-38.4`!**) |
 
-Full recipes, losses, codebook stats, and per-bucket breakdowns live in [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).
+Full recipes, losses, codebook stats, causal ablations, and per-bucket breakdowns live in [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).
 
 ## Directory Layout
 
 - `docs/`
   - [`PITFALLS.md`](docs/PITFALLS.md): Verified hardware, CUDA, PyKeOps, VQ trainer, cross-paradigm data-label, and ops pitfalls.
   - [`BENCHMARKS.md`](docs/BENCHMARKS.md): FlashKataGomo SM 12.0 (RTX 5090D v2) & SM 8.0 (2× A100) throughput and quantization accuracy records.
-  - [`EXPERIMENTS.md`](docs/EXPERIMENTS.md): Versioned `v1–v6` NNUE training ledger (recipes, losses, codebook utilization, L1 Oracle & L2 Elo ablations).
+  - [`EXPERIMENTS.md`](docs/EXPERIMENTS.md): Versioned `v1–v7` NNUE training ledger (recipes, losses, codebook utilization, L1 Oracle & L2 Elo causal ablations, decisive-ply forensics).
 - `datagen/`
   - `momoku_ab_datagen.py`: Multi-worker persistent-UCI Momoku Alpha-Beta selfplay generator with KataGomo SGF openings, top-K perturbation, and tightened early-draw cutoffs.
   - `relabel_ab_to_npz.py`: Multi-GPU KataGomo `analysis` relabeler with D4 dedup, held-out opening exclusion, calibrated AB+MCTS value fusion, and adaptive MCTS+raw-NN policy fusion.

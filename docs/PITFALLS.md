@@ -77,6 +77,21 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
   1. Use `--dynamo_backend inductor --dynamo_mode default` for 4-GPU DDP (zero race, ~30s compile).
   2. Pin the entire decoded dataset in host RAM via `data_pipeline: {host_memory_budget: 240GiB, data_cpu_budget: 48, adaptation: manual, advanced: {decoded_cache_bytes: 160GiB, decode_workers: 48, decode_chunk_batches: 8, ready_queue_batches: 128, pin_memory: true}}`. Result: `cache_reloads_max = 0`, `data_wait = 1.97%`, throughput jumped **`15.4k → 67.3k samples/s` (`4.28×`)**!
 
+### 2.10 `batch_size` in `pytorch-nnue-trainer` Is Global (Divided Across DDP Ranks)
+- **Symptom**: Setting `batch_size: 1024` in a 4×4090 DDP YAML left GPUs at only `45–60%` utilization (`~2.4 GB` VRAM, `165 W`) and ran only `32k samples/s` (`256/GPU`) instead of `65k+ samples/s` (`1024/GPU`).
+- **Root cause**: `trainer/base.py:298` explicitly defines `batch_size` as the **global** batch size split across processes.
+- **Solution**: Always set `batch_size: 4096` for 4-GPU DDP (`1024` per GPU). Also note `Mix9s` is GDDR6X memory-bandwidth bound (`86–91%` mem-BW at `2700+ MHz`), so RTX 4090 power naturally plateaus around `~280–295 W` (not `450 W` TDP) at full `~65–67k samples/s` throughput.
+
+### 2.11 Eliminating `pykeops` / `g++` Dependency in `model/vq.py` (`kmeans` & `export.py`)
+- **Symptom**: On minimal cloud containers without `g++` (or slow apt mirrors), `Stage 2` `mix9svq` crashes on iteration 2 (`kmeans_init`) and `export.py` crashes in `_search_codebook` with `OSError: .../keops2.3/.../nvrtc_jit.so: cannot open shared object file`.
+- **Root cause**: All training steps use Triton `accelerated_l2_argmin` (`dim=32`), but `kmeans()` and CPU-side `export.py` fall back to `pykeops.torch.LazyTensor`.
+- **Solution**: Replace the `LazyTensor` argmin in `kmeans()` and non-stochastic `_search_codebook()` with a 12-line GPU-chunked `torch.matmul` squared-L2/cosine argmin (`chunk_size = 4096`, `||y||^2 - 2 x @ y.T`). Verified `100%` bit-identical to `torch.cdist`, runs in `<0.1s` per K-Means iter, exports in `~30s`, and removes all `g++` / `pykeops` runtime dependencies.
+
+### 2.12 `PipelineCapacityError` on Hosts with `<64 GiB` RAM
+- **Symptom**: Setting `decoded_cache_bytes: 28GiB` on a `47 GiB` WSL2 host fails `_setup_data()` with `PipelineCapacityError: required=36.1GB > budget=22.2GB`.
+- **Root cause**: The trainer caps per-rank host budget at `~0.55 × MemAvailable` and adds `~5–6 GB` of worker/queue/shuffle overhead on top of `decoded_cache_bytes`.
+- **Solution**: Size `decoded_cache_bytes` plus worker/queue overhead below `0.50 × MemAvailable` (e.g., `15GiB` with `decode_workers: 8, ready_queue_batches: 32` on a `47 GiB` single-GPU box).
+
 ---
 
 ## 3. Data & Target Label Pitfalls (Highest Elo Impact!)
@@ -127,6 +142,19 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
   2. Direct `.bin.lz4` weight inspection showed `Official policy_output_bias = +3.742` vs `v6 +0.910`, shifting Momoku's unnormalized `Policy-LMR` baseline.
   3. Direct single-orientation `128v/400v` supervision left `v6` with **2× higher D4 symmetry jitter** (`19.1 cp` vs Official `9.6 cp`).
 - **Solution (`v7`)**: Use **decoupled offline 8-symmetry dense `b24c256h8tflrs` teacher inference** (`min_prob = 0`, `sum = 30000` `int16` precision = `3.3e-5`), stored separately from raw search labels for 30-second CPU re-blending across any `kd_alpha`.
+- **Causal Verification in `v7`**:
+  1. Zero-truncation 8-sym Policy KD (`pol_kd_alpha = 0.70`) delivered **`+81.6 Elo` on Policy alone**, cutting the Policy gap vs Official by **3×** (`-120.0 → -38.4 Elo`)!
+  2. Patching ONLY the scalar `policy_output_bias` (`+0.365 → +3.742`) produced **`0.0 Elo`** (`-127.6` vs `-127.6` on the exact same 64 pairs, while dropping depth `-1.82 ply`), **cleanly falsifying** the scalar bias-offset hypothesis (the remaining `-38 Elo` Policy gap is distribution flatness `pol_H = 1.919 vs Official 1.761`, not scalar bias).
+
+### 3.9 Asymmetric Teacher Distillation Trap: 0-Search `b24c256` Helps Policy (`+81.6 Elo`) But Hurts Value (`-61.3 Elo`) at `val_kd_alpha = 0.60`
+- **Symptom**: While `v7` Policy jumped `+81.6 Elo` over `v6`, `v7` Value-Only (`NNUEPolicyWeight=0`) regressed **`-61.3 Elo`** (`-21.7 → -83.0 Elo`), masking most of the Policy gain (`-141.7 → -121.4 Elo` overall).
+- **Root cause**: A 0-search `b24c256` forward pass is near-optimal for dense 225-square Policy (`RawKL = 0.00038`), **but cannot see 6–14 ply non-VCF midgame tactics** already solved by `400v MCTS + depth-14 AB`. Setting `val_kd_alpha = 0.60` overwrote 60% of deep-search Value with 0-search raw Value, lowering `Midgame Edge` sign accuracy (`68.4% → 65.0%`) and inflating predicted draw probability (`mean_D 0.290 → 0.316` vs Official `0.271`; Opening `0.344 vs 0.262`).
+- **Solution (`v8`)**: Always use **asymmetric KD weights** when distilling from a 0-search teacher: strong Policy KD (`pol_kd_alpha = 0.70` + mild `pol_temp = 0.90`, zero truncation) paired with **search-dominant Value** (`val_kd_alpha = 0.10`, `mate_val_kd_alpha = 0.0`).
+
+### 3.10 Deep-Endgame Training Bloat (`ply 56+`) vs Real Match Decisive-Ply Distribution
+- **Symptom**: `v6` and `v7` repeatedly beat Official `Mix9sVQ` on every Endgame (`ply 46+`) L1 metric yet still lost `-121` to `-142 Elo` in real matches.
+- **Root cause**: Forensic analysis of `match_v6_vs_official_25k` (`256` games) proved **`78.5%` of losses (`113/144`) are irreversibly decided (`>=300 cp`) by `ply 45`** (`80.8%` of net losses occur in `ply 13–45`), whereas **`23.2%` (`3.00M` rows) of our `12.9M` training mix was `ply 46+`** (`13.2%` = `1.71M` rows in `ply 56–225`, with `mcts_v5` at `20.4%` in `ply 56+`). Memorizing late endgames steals precious `Mix9sVQ` codebook/trunk capacity from `ply 5–45`.
+- **Solution (`v8`)**: Downsample late endgames during CPU blending (`ply 0–50`: `100%`, `ply 51–80`: `35%`, `ply 81+`: `15%`), simultaneously removing excess MCTS draw inflation and raising AB tactical share to `43%+`.
 
 ---
 
