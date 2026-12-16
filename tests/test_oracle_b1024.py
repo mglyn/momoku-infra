@@ -31,6 +31,13 @@ class TestOracleAudit(unittest.TestCase):
 
 
 class TestB1024(unittest.TestCase):
+    def test_mapping_ablation(self):
+        for stage in (1, 2):
+            args = (Path("v7"), Path("run"), stage, False)
+            candidate = config(*args, reversal_pool=True)
+            self.assertTrue(candidate["model_args"].pop("reversal_pool"))
+            self.assertEqual(candidate, config(*args))
+
     def test_exposure_and_ema(self):
         for stage, steps in enumerate((48000, 14000), 1):
             cfg = config(Path("v7"), Path("run"), stage, False)

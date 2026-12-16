@@ -1,0 +1,73 @@
+--- a/model/mixnet_components.py
++++ b/model/mixnet_components.py
+@@ -72,4 +72,5 @@
+         normalization="none",
+         line_length=11,
++        reversal_pool=False,
+     ):
+         super().__init__()
+@@ -97,7 +98,15 @@
+         )
+         self.final_conv = PointwiseConv2d(dim_middle, dim_out)
++        self.reversal_pool = reversal_pool
++        if reversal_pool:
++            # Start at the symmetric mean, then learn a projection of the gap.
++            self.gap = nn.Parameter(torch.zeros(dim_out, dim_out))
+         self.activation = build_activation_layer(activation)
+
+     def forward(self, x, mask=None, dirs=[0, 1, 2, 3]):
++        if self.reversal_pool:
++            if mask is not None or self.norm is not None:
++                raise ValueError("Reversal pooling requires fixed boards and no mapping norm")
++            x = torch.cat((x, x.flip((-2, -1))), dim=0)
+         x = tuple((x if i in dirs else None) for i in range(4))
+         x = self.d_conv(x)
+@@ -108,5 +117,12 @@
+         x = _tuple_op(self.final_conv, x)
+         x = tuple(xi for xi in x if xi is not None)
+-        return torch.stack(x, dim=1)  # [B, <=4, dim_out, H, W]
++        y = torch.stack(x, dim=1)  # [B, <=4, dim_out, H, W]
++        if not self.reversal_pool:
++            return y
++        forward, reverse = y.chunk(2, dim=0)
++        reverse = reverse.flip((-2, -1))
++        diff = (forward - reverse).abs().movedim(2, -1)
++        gap = torch.nn.functional.linear(diff, self.gap).movedim(-1, 2)
++        return (forward + reverse + gap) * 0.5
+
+
+--- a/model/mixnet.py
++++ b/model/mixnet.py
+@@ -612,4 +612,5 @@
+         dim_dwconv=32,
+         input_type="basicns",
++        reversal_pool=False,
+     ):
+         super().__init__()
+@@ -622,8 +623,10 @@
+         dim_input = self.input_plane.dim_plane
+         self.mapping1 = Mapping(
+-            dim_input, dim_middle, dim_feature, use_channel_last=True, fix_direction_order=True
++            dim_input, dim_middle, dim_feature, use_channel_last=True, fix_direction_order=True,
++            reversal_pool=reversal_pool,
+         )
+         self.mapping2 = Mapping(
+-            dim_input, dim_middle, dim_feature, use_channel_last=True, fix_direction_order=True
++            dim_input, dim_middle, dim_feature, use_channel_last=True, fix_direction_order=True,
++            reversal_pool=reversal_pool,
+         )
+
+--- a/model/mixnet_vq.py
++++ b/model/mixnet_vq.py
+@@ -283,4 +283,5 @@
+         codebook_size=16384,
+         num_codebooks=1,
++        reversal_pool=False,
+         **vq_kwargs,
+     ):
+@@ -292,4 +293,5 @@
+             dim_dwconv=dim_dwconv,
+             input_type=input_type,
++            reversal_pool=reversal_pool,
+         )
+         self._init_line_feature_vq(dim_feature, codebook_size, num_codebooks, **vq_kwargs)
