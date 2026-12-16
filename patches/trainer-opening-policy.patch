@@ -1,0 +1,15 @@
+--- a/trainer/loss/supervised.py
++++ b/trainer/loss/supervised.py
+@@ -888,5 +888,11 @@
+         p_loss = torch.tensor(0.0, device=policy.device)
+     else:
+-        p_loss = _dispatch_policy_loss(policy_loss_type, p, pt, policy_loss_weight, extra_args)
++        if extra_args.get("opening_policy", False):
++            if policy_loss_type != "KL" or policy_loss_weight is not None or kd_results is not None:
++                raise ValueError("Opening weighting requires plain supervised policy KL")
++            from training.models.mix9.opening import opening_kl
++            p_loss = opening_kl(p, pt, data["board_input"])
++        else:
++            p_loss = _dispatch_policy_loss(policy_loss_type, p, pt, policy_loss_weight, extra_args)
+
+     # ── combine ───────────────────────────────────────────────

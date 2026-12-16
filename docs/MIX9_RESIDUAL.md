@@ -69,3 +69,53 @@ TRAINER_DIR="$TRAINER" PAIR="$PAIR" bash training/scripts/train_residual.sh
 
 在 whj 上运行训练命令时通过 gpu run 预约。原始验证集存在重复，
 解释结果时优先看去重集和审计通过的实战。
+
+## 4,096 步导出后的配对检查
+
+使用同一 Momoku AVX2 引擎 1c1bb84，分别读取两份 EMA 导出文件。分析单位为局面。
+同一场对局的中盘和残局按 g 编号合并，STC 实战样本按开局合并双方与两个颜色。
+参考集中的开局每个 ID 独立成组。对差值按组求中心化残差之和，再计算聚类标准误。
+区间为点估计加减 1.96 倍标准误，只用于诊断。不同组也可能相关。
+
+| 集合 | 局面数 / 组数 | 对照 MSE | 价值加权 MSE | 差值的近似 95% 区间 |
+|---|---:|---:|---:|---:|
+| 去重参考集 | 1554 / 582 | .055522 | .055134 | [−.001034, +.000256] |
+| 去重实战集 | 691 / 153 | .051740 | .051284 | [−.001120, +.000208] |
+
+原始验证价值损失从 .142184 升至 .143783。外部集合的 MSE 点估计小幅下降，
+两个差值区间都包括零。原始验证目标使用混合标签，外部参考使用高访问量搜索。
+记录导出 SHA-256，便于核对比赛用的文件。
+
+- 对照组 `b4e43b6d82778e9409c086386a6ce39aa8a29838170a777967069bff6fb457db`
+- 价值加权组 `d288d80a0c3d311faaa728e1e10138503ba634a02533fbc7d56a3974b85fe179`
+
+```bash
+python eval/paired_weights.py --engine "$ENGINE" --oracle "$ORACLE_EXCLUSIVE" \
+  --base "$PAIR/control/model.bin.lz4" --candidate "$PAIR/residual/model.bin.lz4" \
+  --output "$OUT/residual.json"
+```
+
+## 独立的开局策略加权实验
+
+在 455 个去重开局上，v7 的 Top-1 为 47.69%，官方 Mix9 为 54.29%。
+按局面配对后的差值为 −6.59 个百分点，近似 95% 区间 [−10.45, −2.74]。
+在 799 个中盘局面上，v7 的 Top-1 比官方高 1.25 个百分点。
+据此额外测试一个策略损失权重。该参考集已参与实验设计，不能视为独立验证。
+
+复用同一组 control，保持初始权重、种子、学习率、训练步数和数据一致，
+关闭残差加权。以己方和对方两张棋盘输入平面上的总子数 n 估算阶段。
+当 n ≤ 12 时策略 KL 权重为 2，n ≥ 24 时为 1，中间线性过渡。
+除以批内平均权重，保留原有价值损失和验证口径。
+用包含残差补丁的训练器独立副本，在已完成 control 的原目录执行。
+
+```bash
+export PYTHONPATH="$PWD:$TRAINER"
+PY="$TRAINER/.venv/bin/python"
+git -C "$TRAINER" apply --ignore-whitespace "$PWD/patches/trainer-opening-policy.patch"
+CUDA_VISIBLE_DEVICES=-1 "$PY" tests/verify_opening.py
+CUDA_VISIBLE_DEVICES=-1 "$PY" training/scripts/prepare_opening.py --pair "$PAIR"
+OPENING_ONLY=1 TRAINER_DIR="$TRAINER" PAIR="$PAIR" bash training/scripts/train_residual.sh
+```
+
+两项筛选共用对照组，结果存在相关性。对照赛均用原始 STC 参数，各自到界。
+只有对 v7 独立通过 STC 与留出 LTC 的版本才能替换基线。

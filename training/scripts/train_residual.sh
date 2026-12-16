@@ -10,7 +10,12 @@ export OMP_NUM_THREADS=2 TORCHINDUCTOR_COMPILE_THREADS=6 PYTHONUNBUFFERED=1
 export PATH="$trainer/.venv/bin:$PATH"
 cd "$trainer"
 grep -q 'score_residual_scale' trainer/loss/supervised.py
-for arm in control residual; do
+arms=(control residual)
+if [[ "${OPENING_ONLY:-0}" == 1 ]]; then
+    grep -q 'opening_policy' trainer/loss/supervised.py
+    arms=(opening)
+fi
+for arm in "${arms[@]}"; do
     out="$pair/$arm"
     if test -f "$out/model.sha256"; then
         (cd "$out" && sha256sum -c model.sha256)
