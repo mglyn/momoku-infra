@@ -34,6 +34,26 @@ Same-binary AVX2 Freestyle STC on Momoku `1c1bb84`, 32 workers, NPS-scaled
 
 Only v7_all_sym advanced to held-out LTC against v7. The STC results do not
 isolate the effects of DWConv, quadrant sharing or their interaction with mapping.
+LTC reached the lower bound after 1,205 pairs. Retain v7 as the incumbent.
+
+| Follow-up | Clock | Games | Elo +/- 95% | LLR | Pentanomial | Seconds | Decision |
+|---|---|---:|---:|---:|---|---:|---|
+| v7_all_sym vs v7 | LTC | 2410 | -1.59 +/- 7.54 | -2.993 | 24,255,668,224,34 | 6746.69 | H0_REJECTED |
+| v7 without Policy-LMR vs v7 | STC | 274 | -149.31 +/- 34.73 | -2.959 | 40,46,38,11,2 | 174.50 | H0_REJECTED |
+| Official without Policy-LMR vs Official | STC | 290 | -144.35 +/- 32.81 | -2.964 | 35,62,34,10,4 | 202.26 | H0_REJECTED |
+
+All three audits passed. The ablation sets only `--cand-opt PolicyLmrMax=0`
+and preserves the NNUE ordering score. Both weights depend heavily on
+the extra reductions. These tests do not resolve a smaller calibration effect.
+The matched weight driver uses the base network for the NPS probe, validates
+the hashes and settings, and runs the engine's read-only audit before each decision.
+
+```bash
+python eval/weight_match.py --momoku "$MOMOKU" --engine "$ENGINE" \
+  --base "$V7" --candidate "$NEW_WEIGHT" --output "$NEW_DIR" --workers 32
+```
+
+Select a fresh directory and set workers to at most half the host threads (cap 32).
 
 Generate fresh configs with the trainer's PyYAML environment. Add `--pilot` for
 a separate 512 + 256 step pipeline check. Set CUDA_HOME to the installed toolkit
