@@ -53,20 +53,18 @@ batch's distinct 11-cell codes. Repeated sites send gradients to shared rows.
 
 ## Reproduce
 
-Use an isolated trainer at `3aaf991663bd415fae10618588acf6eead7e35de`, with
-its Python packages and compiled dataset extensions. Run from the infra root.
+Use the [Mix9 setup instructions](../training/models/mix9/README.md) to prepare
+an isolated trainer with the dependencies and compiled extensions. Run from the infra root.
 Use the standard S1 config and final EMA checkpoint. Reserve the GPU through
 the host scheduler when applicable.
 
 ```bash
-git -C "$TRAINER" apply --ignore-whitespace "$PWD/patches/trainer-line-table.patch"
-cp training/scripts/{line_table,fused_lines}.py "$TRAINER/"
-export PYTHONPATH="$TRAINER"
+export PYTHONPATH="$PWD:$TRAINER"
 PY="$TRAINER/.venv/bin/python"
 CUDA_VISIBLE_DEVICES=-1 "$PY" tests/verify_line_table.py
-"$PY" training/scripts/bench_fused.py --data "$DATA" --ema "$EMA" --graph --out graph-fused.json
-"$PY" training/scripts/bench_fused.py --data "$DATA" --ema "$EMA" --graph --no-fused --out graph-only.json
-"$PY" training/scripts/bench_fused.py --data "$DATA" --ema "$EMA" --out fused-only.json
+"$PY" -m training.models.mix9.bench_fused --data "$DATA" --ema "$EMA" --graph --out graph-fused.json
+"$PY" -m training.models.mix9.bench_fused --data "$DATA" --ema "$EMA" --graph --no-fused --out graph-only.json
+"$PY" -m training.models.mix9.bench_fused --data "$DATA" --ema "$EMA" --out fused-only.json
 for mode in 00 01 10 11; do
   MOMOKU_GRAPH_LINES=${mode:0:1} MOMOKU_FUSE_LINES=${mode:1:1} \
     "$PY" training/scripts/profile_mix9.py --trainer "$TRAINER" --config "$S1" \

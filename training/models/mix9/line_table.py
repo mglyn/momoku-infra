@@ -72,7 +72,7 @@ class LineTable:
         self.graph = os.environ.get("MOMOKU_GRAPH_LINES") == "1" if graph is None else graph
         self.graphs = {}
         if self.fused:
-            from fused_lines import gather_rows
+            from .fused_lines import gather_rows
             self.gather = gather_rows
             self.first = F.pad(self.leaves, (0, 0, 0, 1))[self.edges[3].long()]
 

@@ -10,8 +10,8 @@ import numpy as np
 import torch
 from model.mixnet import Mix9sNet
 from utils.file_utils import load_torch_ckpt
-from line_reuse import sample_boards
-from line_table import LineTable
+from .line_reuse import sample_boards
+from .line_table import LineTable
 
 
 def run(args):

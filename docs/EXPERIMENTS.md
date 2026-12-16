@@ -4,6 +4,10 @@ All Momoku matches pass `scripts/momoku_tune.py verify-games`.
 
 ## 2026-12-16 | Oracle rebuild and B1024
 
+For current runs use the [Mix9 package](../training/models/mix9/README.md)
+and [measured GPU profiles](LINE_FUSION.md). The retired hard-D4 installer
+and both v8 configs remain available in [the original training tree at 727a11c](https://github.com/mglyn/momoku-infra/tree/727a11c0d21ead84b539c145f4d7a06ad1a8567f/training).
+
 The original 1,600 positions had zero draw targets throughout. Historical three-class
 KL and draw metrics cannot establish draw calibration. We regenerated labels at
 1,600 visits with the b24 teacher, forbidding pass for both players. IDs, buckets,

@@ -10,9 +10,9 @@ import line_encoding_cpp as codec
 import numpy as np
 import torch
 from model.mixnet import Mix9sNet
-from fused_lines import gather_rows
-from line_table import LineTable
-from line_reuse import sample_boards
+from .fused_lines import gather_rows
+from .line_table import LineTable
+from .line_reuse import sample_boards
 
 
 def check_ops():

@@ -5,7 +5,7 @@
 
 +    @torch.compiler.disable
 +    def _lookup_lines(self, codes):
-+        from line_table import LineTable
++        from training.models.mix9.line_table import LineTable
 +
 +        if not hasattr(self, "_line_table"):
 +            self._line_table = LineTable(codes.device)

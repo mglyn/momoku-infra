@@ -31,6 +31,13 @@ class TestOracleAudit(unittest.TestCase):
 
 
 class TestB1024(unittest.TestCase):
+    def test_screen(self):
+        for stage, steps in ((1, 4096), (2, 1024)):
+            cfg = config(Path("v7"), Path("screen"), stage, False, screen=True)
+            self.assertEqual(cfg["iterations"], steps)
+            self.assertEqual(cfg["save_interval"], steps)
+            self.assertEqual(cfg["val_interval"], steps)
+
     def test_mapping_ablation(self):
         for stage in (1, 2):
             args = (Path("v7"), Path("run"), stage, False)

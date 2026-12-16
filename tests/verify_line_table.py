@@ -8,8 +8,8 @@ import numpy as np
 import torch
 from model.mixnet_components import Mapping
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "training/scripts"))
-from line_table import LineTable
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from training.models.mix9.line_table import LineTable
 
 
 def verify():
