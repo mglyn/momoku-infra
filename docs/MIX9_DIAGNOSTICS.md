@@ -100,6 +100,29 @@ The training corpus and original validation files remain unchanged. Use
 filtered reports alongside the original benchmark. Near neighbors and
 different plies of the same game can still occur across splits.
 
+## Orientation variance of exported scores
+
+Run `python eval/symmetry_score.py --engine "$ENGINE" --oracle "$EXCLUSIVE" --bucket midgame_13_45 --weights official="$OFFICIAL" v7="$V7" v91="$WEIGHT" --output "$REPORT"`.
+Omit the bucket option for the separate 691-position STC diagnostic set.
+The engine reports W/D/L rounded to permille. The teacher target remains
+fixed across all eight D4 transforms of each input. Uniformly averaging
+the eight squared errors gives the squared error of the mean prediction
+plus the population variance of the eight predictions.
+
+| Set | Weight | Mean MSE across orientations | MSE of averaged score | RMS variation |
+|---|---|---:|---:|---:|
+| Oracle midgame (799) | Official | .070986 | .070895 | .00951 |
+| | v7 | .082276 | .081960 | .01777 |
+| | v9.1 | .080466 | .080152 | .01773 |
+| STC (691) | Official | .048964 | .048876 | .00941 |
+| | v7 | .051446 | .051212 | .01528 |
+| | v9.1 | .051089 | .050856 | .01529 |
+
+The excess orientation variance of v9.1 over Official accounts for 2.36%
+of the uniformly oriented midgame MSE gap and 6.83% of the STC sample
+gap. This only isolates the contribution to static score MSE for the current
+weights. It cannot estimate effects on policy, training, search or Elo.
+
 ## Soft line reversal in S2
 
 Use a fresh checkout of the dense trainer. Apply
