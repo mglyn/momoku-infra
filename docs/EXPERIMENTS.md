@@ -2,6 +2,57 @@
 
 All Momoku matches pass `scripts/momoku_tune.py verify-games`.
 
+## 2026-12-16 | Oracle rebuild and B1024
+
+The original 1,600 positions had zero draw targets throughout. Historical three-class
+KL and draw metrics cannot establish draw calibration. We regenerated labels at
+1,600 visits with the b24 teacher, forbidding pass for both players. IDs, buckets,
+move sequences and order match exactly. All 1,600 rows use visit-weighted move
+drawrates, 1,383 have positive draw mass and 95 were clamped. Run
+`python eval/oracle_audit.py oracle_v2.jsonl` to check provenance and W/D/L.
+
+| Weight | WLD3KL | Score MSE | Draw MAE | Midgame Top3 |
+|---|---:|---:|---:|---:|
+| Official | 0.31634 | 0.04831 | 0.20521 | 73.38% |
+| v7 | 0.31517 | 0.05465 | 0.17668 | 73.75% |
+| v9 EMA | 0.31779 | 0.05351 | 0.18361 | 72.38% |
+
+These are point estimates. v9's historical WLD3KL lead disappears on the rebuilt set.
+The v7 blend has 74.1428 nonzero policy cells per row across 267 shards
+(13,076,614 train + validation rows, TD4 mean draw 0.338). The v8 blend used
+for v9 reports 100.24. Treat the KD comparison as potentially confounded.
+
+Same-binary AVX2 Freestyle STC on Momoku `1c1bb84`, 32 workers, NPS-scaled
+10+0.1, Threads=1, default [0,8] SPRT. All four audits passed 11/11.
+
+| Candidate vs base | Games | Elo +/- 95% | LLR | Pentanomial | Seconds | Decision |
+|---|---:|---:|---:|---|---:|---|
+| v7 vs Official | 306 | -96.66 +/- 29.90 | -2.970 | 29,51,50,20,3 | 199.35 | H0_REJECTED |
+| v7_map_sym vs v7 | 1664 | -8.14 +/- 11.17 | -2.983 | 47,214,339,195,37 | 815.17 | H0_REJECTED |
+| v7_all_sym vs v7 | 3196 | +10.77 +/- 8.31 | +3.005 | 86,351,642,416,103 | 1501.12 | H1_ACCEPTED |
+| v9 EMA vs v7 | 1958 | -8.34 +/- 11.36 | -2.945 | 85,242,347,245,60 | 939.35 | H0_REJECTED |
+
+Only v7_all_sym advanced to held-out LTC against v7. The STC results do not
+isolate the effects of DWConv, quadrant sharing or their interaction with mapping.
+
+Generate fresh configs with the trainer's PyYAML environment. Add `--pilot` for
+a separate 512 + 256 step pipeline check. Set CUDA_HOME to the installed toolkit
+and include WSL driver libraries in LD_LIBRARY_PATH and LIBRARY_PATH on WSL.
+
+```bash
+python training/scripts/b1024.py --data "$BLENDED_V7" --output "$RUN"
+gpu run -g 1 -n momoku91 -- env TRAINER_DIR="$TRAINER_DIR" \
+  STAGE1_CFG="$RUN/stage1.yaml" STAGE2_CFG="$RUN/stage2.yaml" \
+  OUT_WEIGHT="$RUN/model.bin.lz4" STAGE1_DYNAMO_MODE=default \
+  bash training/scripts/train_mix9svq.sh
+```
+
+The full run uses 192k + 56k steps at batch 1024, matching 253,952,000
+sample presentations. Peak learning rates are halved to 0.0014 and 0.00035.
+Model and codebook EMA decay use fourth roots to preserve decay per sample.
+This tests the complete optimization recipe. A change in Elo alone cannot
+isolate the effect of batch size.
+
 ## Mandatory NNUE Evaluation Protocol (L1 → L3, Aligned with Momoku Fishtest Gates)
 
 **NEVER use sub-STC hyper-bullet (`25k nodes` ≈ `3+0.03`) to evaluate or compare NNUE models.** Follow the exact same real-clock Fishtest gates as Momoku PRs (`AGENTS.md`):

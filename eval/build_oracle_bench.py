@@ -195,6 +195,8 @@ useGraphSearch = true
 
 
 def main():
+    from oracle_audit import require_valid
+
     ap = argparse.ArgumentParser(description="Label Freestyle 15x15 positions with high-visit KataGomo Oracle")
     ap.add_argument("--katago", required=True, help="Path to compiled KataGomo binary")
     ap.add_argument("--model", required=True, help="Path to KataGomo .bin.gz model")
@@ -260,6 +262,10 @@ def main():
                         "boardXSize": 15,
                         "boardYSize": 15,
                         "moves": gtp_moves,
+                        "avoidMoves": [
+                            {"player": color, "moves": ["pass"], "untilDepth": 225}
+                            for color in ("B", "W")
+                        ],
                         "maxVisits": args.visits,
                         "includePolicy": True,
                     }
@@ -339,6 +345,7 @@ def main():
         if os.path.exists(cfg_path):
             os.unlink(cfg_path)
 
+    require_valid(results.values())
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     with open(args.output, "w", encoding="utf-8") as f:
         for p in positions:

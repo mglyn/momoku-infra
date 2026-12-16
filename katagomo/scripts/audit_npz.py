@@ -57,6 +57,7 @@ def main():
     assert files, f"No .npz files found in {args.dirs}"
 
     total_rows = 0
+    nonzero_policy = 0
     stones_list, td0_list, td4_list, ent_list, top1_list, tail_list = [], [], [], [], [], []
     hashes_list = []
 
@@ -68,6 +69,7 @@ def main():
             stones = (own + opp).sum(axis=1)
             gt = d["globalTargetsNC"]
             pt = d["policyTargetsNCMove"][:, 0, :225].astype(np.float64)
+            nonzero_policy += int(np.count_nonzero(pt))
             s = pt.sum(axis=1, keepdims=True)
             p = np.divide(pt, s, out=np.zeros_like(pt), where=s > 0)
             ent = -(np.where(p > 0, p * np.log(np.maximum(p, 1e-12)), 0.0)).sum(axis=1)
@@ -93,6 +95,7 @@ def main():
     tail = np.concatenate(tail_list)
 
     print(f"Files: {len(files)}, Total rows: {total_rows:,}")
+    print(f"Mean nonzero policy cells per row (225 board cells): {nonzero_policy / total_rows:.4f}")
     print(
         f"Stones on board: min={stones.min()}, p10={np.percentile(stones, 10):.1f}, "
         f"median={np.median(stones):.1f}, p90={np.percentile(stones, 90):.1f}, max={stones.max()}"

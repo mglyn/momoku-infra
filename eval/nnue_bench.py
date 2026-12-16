@@ -280,20 +280,11 @@ def main():
     ap.add_argument("--json-out", default="", help="Optional path to save full JSON report")
     args = ap.parse_args()
 
-    oracle_rows = []
-    seen_ids = set()
+    from oracle_audit import require_valid
+
     with open(args.oracle, encoding="utf-8") as f:
-        for lineno, line in enumerate(f, start=1):
-            if not line.strip():
-                continue
-            r = json.loads(line)
-            pid = r.get("id")
-            if pid is None or pid == "":
-                raise ValueError(f"Missing Oracle id at line {lineno}")
-            if pid in seen_ids:
-                raise ValueError(f"Duplicate Oracle id={pid!r} at line {lineno}")
-            seen_ids.add(pid)
-            oracle_rows.append(r)
+        oracle_rows = [json.loads(line) for line in f if line.strip()]
+    require_valid(oracle_rows)
 
     buckets = sorted({r["bucket"] for r in oracle_rows})
     print(f"Loaded {len(oracle_rows)} unique Oracle positions across buckets: {buckets}")
