@@ -66,3 +66,20 @@ and all 115,200 codes on 128 seeded random boards.
 
 Mapping error is diagnostic. Evaluate Elo separately under the real-clock
 STC and held-out LTC protocol. Use the same search options for both networks.
+
+## Throughput check on 2026-12-16
+
+Standard Mix9s S1, BF16, batch 1024, Inductor default, median of seven
+64-step windows after the first 64 warm-up steps. The 5090 D v2 ran at
+26.27 steps/s and the RTX PRO 6000 Blackwell Server Edition at 26.89
+steps/s (+2.36%). On the PRO, reversal pooling ran at 12.74 steps/s.
+This measures the available environments. The 5090 used PyTorch 2.14
+and the full dataset. The PRO used PyTorch 2.7, two cached training
+shards and a smaller shuffle window. Its Triton VQ kernel failed during
+compilation. Disabling accelerated search passed the pilot and exported
+a model loadable by Momoku. S2 timings across these stacks are confounded.
+
+For a split run set `STAGE1_ONLY=1` on the first host. Back up its verified
+EMA checkpoint with its original filename. Supply the original checksum in
+`STAGE1_SHA256` and a local path in `STAGE1_IMPORT` on the second host, with
+matching model configs, identical data and a fresh S2 output directory.

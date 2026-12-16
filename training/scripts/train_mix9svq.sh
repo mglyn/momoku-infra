@@ -11,6 +11,12 @@ set -euo pipefail
 : "${TRAINER_DIR:?Set TRAINER_DIR}"
 : "${STAGE1_CFG:?Set STAGE1_CFG}"
 : "${STAGE2_CFG:?Set STAGE2_CFG}"
+# Split runs can export the verified S1 EMA and resume S2 on another host.
+STAGE1_ONLY="${STAGE1_ONLY:-0}"
+if [[ "$STAGE1_ONLY" == 1 && -n "${STAGE1_IMPORT:-}" ]]; then
+  echo "STAGE1_ONLY and STAGE1_IMPORT are mutually exclusive" >&2
+  exit 1
+fi
 : "${OUT_WEIGHT:?Set OUT_WEIGHT (output .bin.lz4 path)}"
 
 # Resolve all caller-supplied paths to absolute paths BEFORE changing directories
@@ -18,6 +24,11 @@ STAGE1_CFG="$(realpath "$STAGE1_CFG")"
 STAGE2_CFG="$(realpath "$STAGE2_CFG")"
 OUT_WEIGHT="$(realpath -m "$OUT_WEIGHT")"
 TRAINER_DIR="$(realpath "$TRAINER_DIR")"
+if [[ -n "${STAGE1_IMPORT:-}" ]]; then
+  STAGE1_IMPORT="$(realpath -e "$STAGE1_IMPORT")"
+  : "${STAGE1_SHA256:?Set expected SHA256 of transferred S1 EMA}"
+  printf '%s  %s\n' "$STAGE1_SHA256" "$STAGE1_IMPORT" | sha256sum --check --strict -
+fi
 
 NUM_PROCESSES="${NUM_PROCESSES:-1}"
 DYNAMO_BACKEND="${DYNAMO_BACKEND:-inductor}"
@@ -142,14 +153,35 @@ PY
 # Pre-flight Stage 2 clean-rundir check BEFORE spending GPU time on Stage 1
 check_stage2_clean_rundir "$STAGE2_CFG" "$RESUME_STAGE2"
 
-echo "=== Stage 1: Mix9s (num_processes=${NUM_PROCESSES}, backend=${DYNAMO_BACKEND}/${STAGE1_DYNAMO_MODE}) ==="
-"$VENV_ACC" launch --mixed_precision bf16 \
-  --num_processes "$NUM_PROCESSES" --num_machines 1 \
-  --dynamo_backend "$DYNAMO_BACKEND" --dynamo_mode "$STAGE1_DYNAMO_MODE" \
-  train.py -c "$STAGE1_CFG"
+if [[ -n "${STAGE1_IMPORT:-}" ]]; then
+  "$VENV_PY" - "$STAGE1_CFG" "$STAGE1_IMPORT" <<'PY'
+import os, sys, yaml
+from model import build_model
+from utils.file_utils import load_torch_ckpt
 
-STAGE1_CKPT="$(find_stage_ema_ckpt "$STAGE1_CFG" "$ALLOW_NONFINAL_EMA")"
+with open(sys.argv[1], encoding="utf-8") as f:
+    cfg = yaml.safe_load(f)
+model = build_model(cfg["model_type"], **cfg["model_args"])
+expected = f"ckpt_ema{cfg['ema_decay']}_{model.name}_{cfg['iterations']:07d}.pt"
+if os.path.basename(sys.argv[2]) != expected:
+    raise SystemExit(f"Expected final S1 EMA {expected}")
+state, _, _ = load_torch_ckpt(sys.argv[2])
+model.load_state_dict(state, strict=True)
+PY
+  STAGE1_CKPT="$STAGE1_IMPORT"
+else
+  echo "=== Stage 1: Mix9s (num_processes=${NUM_PROCESSES}, backend=${DYNAMO_BACKEND}/${STAGE1_DYNAMO_MODE}) ==="
+  "$VENV_ACC" launch --mixed_precision bf16 \
+    --num_processes "$NUM_PROCESSES" --num_machines 1 \
+    --dynamo_backend "$DYNAMO_BACKEND" --dynamo_mode "$STAGE1_DYNAMO_MODE" \
+    train.py -c "$STAGE1_CFG"
+  STAGE1_CKPT="$(find_stage_ema_ckpt "$STAGE1_CFG" "$ALLOW_NONFINAL_EMA")"
+fi
 echo "=== Stage 1 verified EMA checkpoint: $STAGE1_CKPT ==="
+if [[ "$STAGE1_ONLY" == 1 ]]; then
+  sha256sum "$STAGE1_CKPT"
+  exit 0
+fi
 
 check_stage2_clean_rundir "$STAGE2_CFG" "$RESUME_STAGE2"
 
