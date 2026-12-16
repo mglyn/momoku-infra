@@ -2,18 +2,17 @@
 
 All Momoku matches pass `scripts/momoku_tune.py verify-games`.
 
-## Mandatory NNUE Evaluation Protocol (L1 → L4, Adopted Post-v9.0)
+## Mandatory NNUE Evaluation Protocol (L1 → L3, Aligned with Momoku Fishtest Gates)
 
-Never draw causal conclusions from 128–256 game hyper-bullet (`25k nodes`) tests alone (`±40–60 Elo` noise). Every candidate NNUE release follows the same 4-stage rigor as Momoku search PRs:
+**NEVER use sub-STC hyper-bullet (`25k nodes` ≈ `3+0.03`) to evaluate or compare NNUE models.** Follow the exact same real-clock Fishtest gates as Momoku PRs (`AGENTS.md`):
 
 | Stage | Control / Budget | Opening Book | Minimum Games | Purpose |
 |---|---|---|---:|---|
-| **L1** | `eval/nnue_bench.py` (1,600-pos KataGomo Oracle) | `oracle_bench_1600.jsonl` | 1,600 pos | Instant static Value/Policy/Opening/Midgame screening (same batch & binary) |
-| **L2** | `nodes=25000` (~0.11s/move ref) | `stc_tune_256.json` | **1,024 games (512 pairs)** | High-precision (`±18 Elo`) direct head-to-head vs previous best & diagnostics |
-| **L3** | Real game clock **STC `10+0.1`** (~0.39s/move, NPS-scaled) | `stc_tune_256.json` | **512–1,024 games (256–512 pairs)** | Real time-management & NPS-aware strength check vs prev best & Official |
-| **L4** | Real game clock **LTC `60+0.6`** (~2.3s/move, NPS-scaled) | **Held-out `ltc_validate_256.json`** | **512+ games (256+ pairs)** | Authoritative release-grade Elo vs prev best & Official (zero training/tuning leakage) |
+| **L1** | `eval/nnue_bench.py` (1,600-pos KataGomo Oracle) | `oracle_bench_1600.jsonl` | 1,600 pos | Fast static Value/Policy sanity screen (never used alone for Elo decisions) |
+| **L2 (STC)** | **Real game clock STC `10+0.1`** (`--preset stc --mode clock`, NPS-scaled) | `stc_tune_256.json` | **512–1,024+ games (or SPRT bound)** | Primary fast-gate Elo vs previous best & Official |
+| **L3 (LTC)** | **Real game clock LTC `60+0.6`** (`--preset ltc --mode clock`, NPS-scaled) | **Held-out `ltc_validate_256.json`** | **512+ games (or SPRT bound)** | Authoritative release-grade Elo vs previous best & Official |
 
-All historical `v1–v9.0` matches below used `stc_tune_256.json` (`ltc_validate_256.json` strictly held out).
+*(Note: Historical `v1–v9.0` matches below were run under legacy `100ms` / `25k nodes` and are superseded by real STC/LTC evaluations.)*
 
 ## v1 → v8 Evolution Overview
 
