@@ -2,18 +2,19 @@
 
 All Momoku matches use `bench/openings/stc_tune_256.json` (`ltc_validate_256.json` is strictly held out) and pass `scripts/momoku_tune.py verify-games`.
 
-## v1 → v7 Evolution Overview
+## v1 → v8 Evolution Overview
 
 | Ver | Clean Train Data (AB / MCTS) | Key Recipe & Infrastructure Changes | Training Schedule | L1 `WR_MSE` ↓ | L1 `AUC` (Mid) ↑ | `Slope` (Off 39.4) | L1 `Pol_KL` ↓ / `Top-1` ↑ | L2 vs Prev | L2 vs Official `Mix9sVQ` |
 |---|---|---|---|---:|---:|---:|---|---:|---:|
-| **Official** | Rapfi `Mix9sVQ` (`mix9svqfreestyle_bsmix`) | Reference benchmark | — | **0.0483** | **0.9417** (**0.917**) | 39.4 | **0.947** / **51.9%** | — | `0.0` |
+| **Official** | Rapfi `Mix9sVQ` (`mix9svqfreestyle_bsmix`) | Reference benchmark | — | **0.0483** | **0.9317** (**0.907**) | 39.4 | **0.975** / **51.9%** | — | `0.0` |
 | **`v1`** | `2.30M` raw (`0% / 100%`) | Raw uncleaned 400v/100v MCTS, `td_level=0` (90% binary outcomes), `58.9%` draws | 1×5090D v2: S1 `20k` + S2 `6k` (`bs=2048/1024`) | 0.0733 | 0.8407 (0.776) | 27.3 | 1.071 / 48.5% | `+470.4` vs classical | `-360.9 ± 68.9` |
 | **`v2`** | `1.51M` clean (`0% / 100%`) | `clean_npz.py`: D4 dedup, draw cap `45.5%`, `td_level=4` (`0.85 MCTS + 0.15 out`), pol prune `0.005/T=0.92` | 1×5090D v2: S1 `14k` + S2 `12k` (`bs=2048/1024`) | 0.0672 | 0.8744 (0.825) | 34.6 | 1.049 / 48.8% | `+19.0 ± 57.6` | `-338.0 ± 69.2` |
 | **`v3`** | `2.83M` clean (`0% / 100%`) | +Swap1/edge-corner 30k SGF pool, `Inductor` (`2.93×`), `Cosine` LR, VQ `rotation_trick` + `kmeans 4×` | 1×5090D v2: S1 `22k` + S2 `10k` (`bs=2048`) | 0.0675 | 0.8702 (0.818) | 31.9 | 1.037 / 50.0% | **`+94.6 ± 55.5`** | `-243.1 ± 64.7` |
 | **`v4`** | `5.86M` clean (`0% / 100%`) | +`3.84M` calibrated 100k Gold Superset (`65/25/10`, `mean_wr=0.498`), low-RAM chunked `clean_npz.py` | 1×5090D v2: S1 `36k` + S2 `14k` (`bs=2048`) | 0.0656 | 0.8751 (0.824) | 31.8 | 1.029 / **50.6%** | **`+65.9 ± 51.2`** | `-208.2 ± 52.6` |
 | **`v5`** | `6.53M` clean (`14.9%` / `85.1%`) | **Breakthrough**: +`0.97M` Momoku 50k-node AB (Batch 1, `100v` relabel, `T_cp=200`, `0.55/0.35/0.10`), MCTS `max_draw=0.35` | 1×5090D v2: S1 `50k` + S2 `18k` (`bs=2048`) | 0.0576 | 0.9060 (0.864) | 44.3 *(overshot)* | 1.003 / 48.6% *(100v noise)* | **`+60.3 ± 47.0`** | `-158.5 ± 45.9` (`+202.4` vs `v1`) |
-| **`v6`** | `11.57M` clean (**`40.8%`** / `59.2%`) | **`4.72M` calibrated `128v` AB** (B1 + 5.01M-ply B2 w/ `v5`, `T_cp=260`, `0.65/0.25/0.10`, adaptive `0.20 raw_NN` pol, `T=0.88`, `ply≥55` 25% keep) + **`6.85M` low-draw MCTS** | **4×RTX 4090 DDP `bf16`** (`160GiB` RAM cache): S1 `50k` (`52m`, `67.3k/s`) + S2 `16k` (`34m`, `33.8k/s`) | **`0.0533`** | **`0.9246`** (**`0.885`**) | **`40.2`** 🎯 *(Off `39.4`)* | **`0.962`** / `50.4%` (`Mid`/`End` 🏆) | **`+94.6 ± 57.3`** (`LOS 100%`) | `-141.7 ± 36.2` (`25k nodes`, 256g; **Value-Only `-21.7`**) |
-| **`v7`** | **`12.89M`** clean (`36.6%` / `63.4%`) | **Decoupled 8-sym `b24c256` dense KD** (`evalraw`, 0 `0.005` trunc, `74.1` active pol cells/pos, `val_kd=0.60`, `mate=0.15`, `pol_kd=0.70`, `pol_sum=30000`) + `2.61M` fresh `34.7%`-draw Gold MCTS | **4×RTX 4090 DDP `bf16`** (`120GiB` RAM cache, zero-`pykeops` GPU VQ): S1 `48k` (`52m`, `65.0k/s`) + S2 `14k` (`24m`, `41.8k/s`) | 0.0546 | 0.9230 (`0.885`) | — | 0.974 / `50.5%` (`Mid Top-1 50.9%` 🏆) | `+20.3` vs `v6` | **`-121.4 ± 38.9`** (`25k nodes`, 256g; Value-Only `-83.0`, **Policy `+81.6` → `-38.4`!**) |
+| **`v6`** | `11.57M` clean (**`40.8%`** / `59.2%`) | **`4.72M` calibrated `128v` AB** (B1 + 5.01M-ply B2 w/ `v5`, `T_cp=260`, `0.65/0.25/0.10`, adaptive `0.20 raw_NN` pol, `T=0.88`, `ply≥55` 25% keep) + **`6.85M` low-draw MCTS** | **4×RTX 4090 DDP `bf16`** (`160GiB` RAM cache): S1 `50k` (`52m`, `67.3k/s`) + S2 `16k` (`34m`, `33.8k/s`) | **`0.0533`** | **`0.9150`** (**`0.878`**) | **`40.2`** 🎯 *(Off `39.4`)* | `0.988` / `50.4%` (`End` 🏆) | **`+94.6 ± 57.3`** (`LOS 100%`) | `-141.7 ± 36.2` (`25k nodes`, 256g; **Value-Only `-21.7`**) |
+| **`v7`** | **`12.89M`** clean (`36.6%` / `63.4%`) | **Decoupled 8-sym `b24c256` dense KD** (`evalraw`, 0 `0.005` trunc, `74.1` active pol cells/pos, `val_kd=0.60`, `mate=0.15`, `pol_kd=0.70`, `pol_sum=30000`) + `2.61M` fresh `34.7%`-draw Gold MCTS | **4×RTX 4090 DDP `bf16`** (`120GiB` RAM cache): S1 `48k` (`52m`, `65.0k/s`) + S2 `14k` (`24m`, `41.8k/s`) | 0.0546 | 0.9125 (`0.876`) | 42.8 | **`0.985`** / `50.5%` (`Mid Top-1 50.9%` 🏆) | `+20.3` vs `v6` | **`-121.4 ± 38.9`** (`25k nodes`, 256g; Value-Only `-83.0`, **Policy `-38.4`!**) |
+| **`v8`** | **`12.89M`** clean (`36.6%` / `63.4%`) | **3-Layer Hard-D4 Symmetry** (5-layer palindromic `DirectionalConv`, 3-param D4 `DWConv`, 4-quad shared `value_l1`, reverse-folded VQ) + `val_kd=0.10`, `mate=0.00`, `pol_kd=0.70`, largest-rem `pol_sum=30000` (`100.2` nz) | **4×RTX 4090 DDP `bf16`** (`120GiB` RAM cache): S1 `72k` (`74m`, `67.5k/s`) + S2 `18k` (`39m`, `38–44k/s`) | 0.0569 | 0.9076 (`0.865`) | 38.1 | 1.047 / 48.2% (`WLD3KL 0.632` < `v7 0.679`) | `-50.1` vs `v7` *(regressed)* | `-171.5 ± 43.7` (`25k nodes`, 256g; Value-Only `-54.7`, **8-sym `2.83 cp`, Pol `0/400`**) |
 
 ---
 
@@ -285,6 +286,64 @@ All Momoku matches use `bench/openings/stc_tune_256.json` (`ltc_validate_256.jso
      - **Ply Rebalancing**: Keep `100%` of `ply 0–50`, `35%` of `ply 51–80`, `15%` of `ply 81+` (raises AB tactical share `36.6% → 43%+`, brings `mean_D` down to Official's `~26–27%`, focuses capacity on `ply 5–45`).
      - **Policy**: Keep `pol_kd_alpha = 0.70` + zero truncation (`pol_sum = 30000`), add mild post-blend sharpening **`pol_temp = 0.90`** to pull `pol_H` from `1.919` right onto Official's `1.761` and recover Opening `Top-1` (`48.6% → 54%`).
      - **Symmetry Convergence**: Increase Stage 1 steps (`48k → 72k`) or step up to **`Mix10VQ`** to halve D4 symmetry jitter (`19.9 cp → ~10 cp`).
+
+---
+
+## v8 — Native 3-Layer Hard-D4 Symmetry + Asymmetric Value KD (`12.89M` rows, `momoku_mix9svq_v8.bin.lz4`)
+
+- **Goal**: Test native 3-layer hard-D4 symmetry (`patches/trainer-d4-hard-symmetry.patch`) combined with reduced Value KD (`val_kd_alpha = 0.10`, `mate_val_kd_alpha = 0.00` for `W/L > 0.985`, `pol_kd_alpha = 0.70`, `policy_temp = 1.0`, largest-remainder `policy_sum = 30000`).
+- **Dataset (`blended_v8`, `12,894,124` train / `182,490` val = `13,076,614` rows across `267` shards, `38.3 s` / 32 cores)**:
+  - 100% per-row alignment audit: `max_tp_occ = 0.00e+00`, `min_val_corr = 0.9369`, `min_top1@5 = 0.9180`, `590` symmetric boards stabilizer-averaged, `3,276,373` (`25.1%`) high-confidence rows protected (`mate_val_kd_alpha = 0.00`), `W/L/D = 0.353 / 0.324 / 0.323`, `avg_nz_pol = 100.2`.
+- **Training (4× RTX 4090 DDP `bf16`, `120 GiB` manual decoded cache, `113 min` total)**:
+  - Stage 1 (`Mix9s`, `hard_d4_symmetry=true`, 72k steps @ `BS=4096`, `lr=2.8e-3 → 1e-5`, `73.8 min`, `67.5k samples/s`): Val `0.5861` (`v=0.1761, p=0.7603`).
+  - Stage 2 (`Mix9sVQ`, `hard_d4_symmetry=true`, 65,536 codebook, `accelerated_search=true`, 18k steps @ `BS=4096`, `lr=7e-4 → 1e-5`, `39.0 min`): Val `0.6025` (`v=0.1755, p=0.7580`).
+  - Strict IEEE-754 FP32 export (`allow_tf32=False`): `8.8 MB`, `SHA256 = 0d3bda0c...26c52fde`, `payload = 12,409,180 B`, FP64 algebraic symmetry `1.17e-13 / 2.13e-14`, `mapping_index0/1_rev_eq = 1.0`, active codebook `49,711/65,536 (75.9%)` & `43,606/65,536 (66.5%)` (0 quant collisions; matches theoretical quotient limit `120,558 / 240,267` under 5-layer `basicns` zero-padding).
+  - Real Windows Momoku AVX2 50-board × 8-sym (400 evals): **Policy `0 / 400` exact mismatches (`Top1 0 / 400`)**, Value `50/50` boards `<= 2` groups, **`mean_d4_cp_std = 2.83 cp`** (vs Official `10.15`, `v6 20.70`, `v7 19.86`).
+- **Unified L1 Oracle Benchmark (`1,600` positions, current `eval/nnue_bench.py`)**:
+
+| Weight | `WR_KL` ↓ | `WLD3KL` ↓ | `WR_MSE` ↓ | `AUC` ↑ | `Mid AUC` ↑ | `Slope` | `D_MAE` ↓ | `PolKL` ↓ | `Top1` ↑ | `Top3` ↑ | `Only@1` ↑ | `Only@3` ↑ | `P1` | `Ent` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Official** | **0.138** | **0.561** | **0.0483** | **0.9317** | **0.9072** | 39.4 | **0.271** | **0.975** | **51.9%** | **77.0%** | **64.5%** | **87.1%** | 0.455 | 1.76 |
+| **`v6`** | 0.150 | 0.616 | 0.0533 | 0.9150 | 0.8776 | 40.2 | 0.290 | 0.988 | 50.4% | 76.7% | 62.4% | 85.3% | 0.449 | 1.86 |
+| **`v7`** | 0.157 | 0.679 | 0.0546 | 0.9125 | 0.8760 | 42.8 | 0.316 | 0.985 | 50.5% | 75.3% | 62.5% | 85.1% | 0.434 | 1.92 |
+| **`v8`** | 0.163 | **0.632** | 0.0569 | 0.9076 | 0.8653 | 38.1 | **0.295** | 1.047 | 48.2% | 73.3% | 60.2% | 83.1% | 0.418 | 2.00 |
+
+- **L2 Momoku Matches (`25k nodes`, `stc_tune_256.json`, `verify-games` PASS)**:
+
+| Match | Games | W / D / L | Score | Pentanomial `[LL,LD,WL/DD,WD,WW]` | Elo (95% CI) | Depth (`all / ply≤25`) |
+|---|---:|---|---:|---|---:|---|
+| **`v8` vs Official (Full)** | 256 | `44 / 51 / 161` | 27.15% | `[55, 27, 29, 14, 3]` | **`-171.5 ± 43.7`** (`-50.1` vs `v7`) | `+0.01 / -0.90` |
+| **`v8` vs Official (Value-Only, `NNUEPolicyWeight=0`)** | 128 | `53 / 2 / 73` | 42.19% | `[19, 2, 33, 0, 10]` | **`-54.7 ± 58.2`** (`+28.3` vs `v7`) | **`+0.90 / +0.86`** |
+
+- **Post-Mortem & Key Findings (Confirmed by `gpt-6.3-astra` Adversarial Audit)**:
+  1. **Bundled variables without short ablation**: `v8` changed BOTH architecture (`hard_d4_symmetry=true`) AND Value KD (`0.60/0.15 → 0.10/0.00`) in one 2-hour run.
+  2. **Hard-D4 expressivity squeeze across all 3 layers**: (a) 5-layer palindromic `DirectionalConv` removes `131,584` directional difference parameters (`A=0`) and degrades finite-width expressivity/optimization; (b) 3-param D4 `feature_dwconv` constrains all 32 local Policy channels and inflates low-frequency init variance `3.67×`; (c) 4-quadrant `value_linear[0]` enforces overly strong $S_4$ permutation invariance, pushing extra load onto shared Mapping (`value_policy_ratio=4`).
+  3. **Positive signal confirmed**: Lowering Value KD to `0.10 / 0.00` improved `WLD3KL` (`0.679 → 0.632`), `D_MAE` (`0.316 → 0.295`), and Value-Only point estimate (`-83.0 → -54.7`) even under the crippled architecture.
+  4. **Engineering audit notes**: Triton `accelerated_l2_argmin` uses BF16 coarse Top-2 + FP32 local refine (not globally exact FP32; verify real-codebook mismatch rate); Trainer runs routine val on live weights while export uses `ema_decay=0.999` (paired with VQ internal `ema_decay=0.995`).
+
+---
+
+## v9.0 / v9.1 / v9-Sym / v10 Roadmap (Single-Factor Disciplined Progression)
+
+### Stage 1: `v9.0` — Clean Standard-Architecture Baseline (P0, Immediate)
+- **Single-variable diff vs `v7`**: Keep standard `Mix9sVQ` (`hard_d4_symmetry: false`), identical `12.89M` sources & `48k + 14k` budget (`BS=4096`), and change **only** to `blended_v8` (`val_kd_alpha=0.10, mate_val_kd_alpha=0.00, pol_kd_alpha=0.70, policy_temp=1.00, policy_min_prob=0, policy_sum=30000`, no ply reweighting).
+- **Goal**: Establish a clean baseline that beats `v7` (`-121.4 Elo`) by combining `v6`-grade sharp Value with `v7`-grade dense Policy KD without hard-symmetry degradation. Also audit `blended_v7` vs `blended_v8` policy TV distance (`avg_nz_pol 74.1 → 100.2`) and Triton real-codebook mismatch rate.
+
+### Stage 2: `v9.1` — Single-Factor Recipe Ablations (4k-Step Short-Run Gate First)
+Starting from `v9.0` (`B0`), test **one knob at a time** on a fixed external validation set + Oracle proxy before promoting winners to full training:
+1. **`B1` (P0)**: `val_kd_alpha = 0.00, mate_val_kd_alpha = 0.00` (pure search Value, teacher Policy-only KD) vs `0.10`.
+2. **`B2` (P1)**: `policy_temp = 0.95` (mild sharpening; avoid jumping straight to `0.90`) vs `1.00`.
+3. **`B3` (P1)**: Gentle continuous Ply reweighting on **MCTS only** (`ply 0–45: 1.0`, linear decay `ply 45→70: 1.0→0.60`, `70→100: 0.60→0.35`, `100+: 0.35`), keeping already-filtered AB (`ply>=55 keep 25%`) untouched.
+4. *(Optional `B4/B5`)*: `pol_kd_alpha = 0.55` or `policy_temp = 0.90` only if earlier single-factor runs support them.
+
+### Stage 3: `v9-Sym` — Decoupled Hard-Symmetry Research Branch (P1, Independent of Mainline)
+- Decouple `hard_d4_symmetry` into independent switches: `mapping_symmetry: none | palindrome | twin`, `d4_dwconv`, `shared_value_quad`, `reverse_fold_vq`, and uniform `exact_vq_forward: true`.
+- Implement **Twin-Forward Mapping** (`F_sym(x) = 0.5 * (F_W(x) + R F_W(Rx))` via 180° flip `x.flip((-2, -1))` inside `Mapping.forward()`, proven FP64-exact to `4.44e-16` across all 900 cell×dir pairs including short diagonals and zero-padding).
+- Short-run gate (`A0` standard vs `A1` palindrome vs `A2` twin; isolate `A3/A4/A5` for `d4_dwconv` / `shared_value_quad` if `A2 < A0`). Promote to mainline **only** if it beats equal-budget standard `Mix9sVQ` on real L1/L2 strength.
+
+### Stage 4: `v10` — Data Scaling (`12.9M → 23M–30M+`) & Momoku Search Parameter Adaptation
+- Only after `v9.0 / v9.1` proves the true ceiling on current `12.9M` data: scale high-value `5–35 ply` multi-branch openings, off-PV Momoku AB branches, and tactical hard examples (using `2×5090`), followed by Momoku SPSA search/LMR retuning for our self-trained weight. Defer `Mix10VQ` until the `Mix9sVQ` data-scaling curve saturates.
+
 
 
 
