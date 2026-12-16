@@ -1,5 +1,15 @@
 # NNUE Training Experiment Ledger
 
+See [Mix9 stage and label audit](MIX9_DIAGNOSTICS.md) for v9.1 EMA, VQ and
+engine comparisons, stratified b24 reanalysis and the soft reversal protocol.
+
+| Candidate vs base (STC) | Games | Elo +/- 95% | LLR | Pentanomial | Seconds | Decision |
+|---|---:|---:|---:|---|---:|---|
+| v9.1 vs v7 | 1498 | -10.21 +/- 12.12 | -2.957 | 48,197,292,175,37 | 749.19 | H0_REJECTED |
+| v9.1 vs Official | 280 | -117.16 +/- 29.87 | -2.967 | 25,58,42,13,2 | 211.72 | H0_REJECTED |
+
+Both real-clock audits passed 11/11. Retain v7. No LTC for v9.1.
+
 All Momoku matches pass `scripts/momoku_tune.py verify-games`.
 
 ## 2026-12-16 | Oracle rebuild and B1024
