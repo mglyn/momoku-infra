@@ -62,3 +62,53 @@ to a clear prediction gain in this short head-only test. No match queued.
 
 - Value control SHA-256 `d22e30e702bc98c1c16d5095c79a019dbc73df1b266fc1f9b676c518627c5a25`
 - Value TD25 SHA-256 `3878f3fb6901d4abfbb4d7f36f4dee52603129e384129e10ff16b36de9762bc6`
+
+## Equal-compute S1 data sweep
+
+In the v9.1 S1 run the score MSE at 96k and 192k steps was 0.055073 and
+0.055419 on 1554 filtered Oracle positions, 0.051633 and 0.052082 on 691
+filtered STC positions. Paired 95% intervals for the change were
+[−0.001125, +0.001817] and [−0.001402, +0.002299]. This retrospective
+check motivated varying the number of rows at fixed compute.
+
+With a PCG64 permutation keyed by seed 20261216 and relative shard name,
+take nested prefixes of each of the 263 training shards and restore row
+order. The full arm reads the original files. All arms use the original
+four validation shards. The manifest records source and subset hashes
+and ordered row index digests. Keep the source files immutable.
+
+| Arm | Rows | Nominal passes |
+|---|---:|---:|
+| quarter | 3,223,526 | 10.41 |
+| half | 6,447,060 | 5.20 |
+| full | 12,894,124 | 2.60 |
+
+Train fresh Mix9s models, seed 42, AdamW with cosine decay from 0.0014,
+batch 1024, 32,768 updates, EMA 0.999, graph and fusion enabled. Keep
+stage two disabled. Use the adapter checkout for training and the
+standard dense trainer at the same revision for CPU scoring.
+
+```bash
+python -m datagen.scale_subsets --data "$DATA" --output "$SUBSETS"
+python -m training.models.mix9 prepare --trainer "$ADAPTER"
+gpu run -g 1 -t 90m -n mix9-scale -- "$ADAPTER/.venv/bin/python" \
+  -m training.scripts.scale_mix9 --trainer "$ADAPTER" --subsets "$SUBSETS" --output "$RUNS"
+for arm in quarter half full; do
+    CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$DENSE" "$DENSE/.venv/bin/python" eval/s1_curve.py \
+      --run "$RUNS/$arm" --oracle "$ORACLE_EXCLUSIVE" "$DECISIONS_EXCLUSIVE" \
+      --output "$RUNS/$arm/curve" --threads 2
+done
+for oracle in "$ORACLE_EXCLUSIVE" "$DECISIONS_EXCLUSIVE"; do
+    python -m eval.scale_curve --runs "$RUNS" --oracle "$oracle" \
+        --output "$RUNS/$(basename "$oracle").paired.json"
+done
+```
+
+Use the half-to-full score MSE difference at 32,768 steps as the main
+comparison. Check the quarter-to-half direction, policy hits and learning
+curves as secondary evidence. Both external sets exclude exact D4 matches
+against the full training set. Nearby plies can still overlap. Use internal
+validation loss for monitoring only. Row sampling does not control unique
+games, sampler order, or distinct positions. One seed cannot measure
+run-to-run variation. A positive result motivates a trial with fresh data
+above 12.9M rows and a subsequent real-clock strength test.
