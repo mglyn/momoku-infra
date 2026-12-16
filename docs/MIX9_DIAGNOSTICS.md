@@ -146,3 +146,29 @@ The standard validation loss and engine layout remain unchanged.
 Fix the budget at 56000 steps and evaluate the final EMA. Compare to v9.1
 to attribute the change and v7 to assess promotion. Use real-clock STC
 before any held-out LTC. Record each independently audited result.
+
+### Final v9.2 diagnostics
+
+The two runs processed 57,344,000 samples each in S2. With the same S1
+initialization, v9.1 took 3,517 seconds and v9.2 took 4,407 seconds including
+validation. Host cache size changed, so these times do not isolate penalty cost.
+v9.2 export SHA-256 is `e8c5c39145a39e96f40300d7c672bfebe3cb1d768d095fc1b8fbbcc3474b6719`.
+
+| Metric | v9.1 | v9.2 |
+|---|---:|---:|
+| Horizontal/vertical mapping reversal RMS (800 midgames) | 14.30% | 7.76% |
+| Diagonal mapping reversal RMS (800 midgames) | 13.48% | 6.93% |
+| Validation KL, value | .141930 | .142320 |
+| Validation KL, policy | .708696 | .709109 |
+| Validation VQ loss | .010077 | .006501 |
+| Score MSE, filtered Oracle (1554) | .055962 | .055445 |
+| Score MSE, filtered STC positions (691) | .051301 | .050826 |
+| Mean MSE across orientations, Oracle midgame (799) | .080466 | .080444 |
+| MSE of eight-way mean, Oracle midgame (799) | .080152 | .080270 |
+| RMS score variation, Oracle midgame (799) | .01773 | .01319 |
+
+The original orientation's MSE improved more than the uniform eight-orientation
+average. The cluster-adjusted approximate 95% intervals for the single-orientation
+score MSE change are [−.001177, +.000142] on Oracle and [−.001194, +.000245]
+on STC positions. The orientation effect is measurable. The evidence for better
+score predictions remains weak.

@@ -6,6 +6,9 @@ autograd, VQ, optimizer and serializer. The adapter reuses the original model
 parameters and the existing Mix9sVQ engine layout. Designed for Linux or WSL2,
 one visible CUDA GPU per run, global batch 1024.
 
+For quick experiments on the exported v7 incumbent, see the
+[fixed-feature training and head isolation checks](../../../docs/MIX9_FIXED.md).
+
 ## Prepare a clean trainer
 
 Use a Python 3.12 environment with a CUDA build of PyTorch and matching
