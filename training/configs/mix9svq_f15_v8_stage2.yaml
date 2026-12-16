@@ -65,9 +65,9 @@ optim_type: adamw
 learning_rate: 0.0007
 weight_decay: 1.0e-7
 clip_grad_norm: 1.0
+# CosineAnnealingLR defaults to float eta_min=1e-5; omit lr_scheduler_args to avoid
+# configargparse + PyYAML 1.1 re-serializing 0.00001 -> "1e-05" as a str (see PITFALLS.md §2.6).
 lr_scheduler_type: cosine
-lr_scheduler_args:
-  eta_min: 0.00001
 iterations: 18000
 log_interval: 250
 show_interval: 1000
