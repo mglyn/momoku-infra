@@ -1,0 +1,19 @@
+--- a/dataset/raw_npz.py
++++ b/dataset/raw_npz.py
+@@ -120,4 +120,7 @@
+                    else np.where(global_input[:, 5:6] > 0, 1, -1))
+             targets = source["globalTargetsNC"]
++            if "MOMOKU_TD_RUN" in os.environ:
++                from training.models.mix9.terminal import decode_target
++                targets = decode_target(canonical, targets, self.value_td_level)
+             base = 4 * self.value_td_level
+             policy = np.array(source["policyTargetsNCMove"][:, 0, :size * size + int(self.has_pass_move)],
+--- a/trainer/supervised.py
++++ b/trainer/supervised.py
+@@ -120,4 +120,6 @@
+     def on_before_step(self, data):
+         """Run teacher model inference and return ``kd_results`` for the training step."""
++        from training.models.mix9.terminal import trace_batch
++        trace_batch(data)
+         if self.kd_model is None:
+             return {"kd_results": None}
