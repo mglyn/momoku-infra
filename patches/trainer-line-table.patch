@@ -1,0 +1,28 @@
+--- a/model/mixnet.py
++++ b/model/mixnet.py
+@@ -653,12 +653,18 @@
+         return feature, {}, {}  # Not implemented
+
++    @torch.compiler.disable
++    def _lookup_lines(self, codes):
++        from line_table import LineTable
++
++        if not hasattr(self, "_line_table"):
++            self._line_table = LineTable(codes.device)
++        a = self._line_table(self.mapping1, codes[:, :2])
++        b = self._line_table(self.mapping2, codes[:, 2:])
++        return torch.cat((a, b), dim=1)
++
+     def get_feature(self, data, inv_side=False):
+-        # get the input plane from board and side to move input
+-        input_plane = self.input_plane(data, inv_side)  # [B, 2, H, W]
+-
+-        # get per-point 4-direction cell features
+-        feature1 = self.mapping1(input_plane, dirs=[0, 1])  # [B, 2, dim_feature, H, W]
+-        feature2 = self.mapping2(input_plane, dirs=[2, 3])  # [B, 2, dim_feature, H, W]
+-        feature = torch.cat([feature1, feature2], dim=1)  # [B, 4, dim_feature, H, W]
++        if inv_side or self.input_type != "basicns":
++            raise ValueError("The experimental lookup expects side-to-move basicns lines")
++        feature = self._lookup_lines(data["line_encoding"])
+         self._trace("feature.directional", feature)
+         feature = torch.clamp(feature, min=-511 / 32, max=511 / 32)  # [-511/32,511/32]

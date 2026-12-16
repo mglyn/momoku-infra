@@ -1,0 +1,133 @@
+"""Experimental table-based directional tower, limited to the standard Mix9s mapping.
+
+Only integer edges persist across steps. Features are computed from the current
+weights on every call, so optimizer updates cannot leave stale feature vectors.
+"""
+
+import os
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+import line_encoding_cpp as codec
+
+
+def encode_lines(rows, length):
+    out = np.empty(rows.shape, dtype=np.int32)
+    codec.transform_lines_to_line_encoding(rows, out, length)
+    return out
+
+
+def make_edges(length):
+    """Build dependencies i-1, i, i+1 at receptive field length-2.
+
+    Edges beyond a board end point to a zero row, distinct from an empty
+    on-board cell. This preserves the padding of every convolutional layer.
+    """
+    radius = length // 2
+    pad = 3 if length == 3 else codec.get_total_num_encoding(length - 2)
+    edges = np.full((codec.get_total_num_encoding(length), 3), pad, dtype=np.int32)
+    for width in range(1, length + 1):
+        rows = (np.arange(3**width)[:, None] // (3**np.arange(width)) % 3).astype(np.int8)
+        codes = encode_lines(rows, length)
+        shorter = rows if length == 3 else encode_lines(rows, length - 2)
+        children = np.pad(shorter, ((0, 0), (1, 1)), constant_values=pad)
+        # Only take centers whose entire visible input lies within this window.
+        for j in range(max(0, width - 1 - radius), min(width, radius + 1)):
+            edges[codes[:, j]] = children[:, j:j+3]
+    flags = np.zeros(len(edges), dtype=np.int8)
+    codec.get_encoding_usage_flag(flags, length)
+    if not np.array_equal(edges[:, 1] != pad, flags.astype(bool)):
+        raise RuntimeError(f"Incomplete line table for length {length}")
+    return edges
+
+
+def pointwise(layer, x):
+    return F.linear(x, layer.weight.flatten(1), layer.bias)
+
+
+def directional(layer, windows):
+    # (out, channels, 3) -> (out, 3 * channels), matching the tap order.
+    return F.linear(windows.flatten(1), layer.weight.transpose(1, 2).flatten(1), layer.bias)
+
+
+class _StaticMapping(torch.nn.Module):
+    """Own no additional trainable parameters. Replay with fresh indices each step."""
+
+    def __init__(self, mapping, table):
+        super().__init__()
+        self.mapping = mapping
+        self.table = table
+
+    def forward(self, active, inverse):
+        return self.table.evaluate(self.mapping, active, inverse)
+
+
+class LineTable:
+    def __init__(self, device, dtype=torch.float32, *, fused=None, graph=None):
+        self.leaves = torch.tensor([[0, 0], [1, 0], [0, 1]], dtype=dtype, device=device)
+        self.edges = {n: torch.tensor(make_edges(n), dtype=torch.int32, device=device)
+                      for n in (3, 5, 7, 9, 11)}
+        self.fused = os.environ.get("MOMOKU_FUSE_LINES") == "1" if fused is None else fused
+        self.graph = os.environ.get("MOMOKU_GRAPH_LINES") == "1" if graph is None else graph
+        self.graphs = {}
+        if self.fused:
+            from fused_lines import gather_rows
+            self.gather = gather_rows
+            self.first = F.pad(self.leaves, (0, 0, 0, 1))[self.edges[3].long()]
+
+    def __call__(self, mapping, codes):
+        if (mapping.norm is not None or getattr(mapping, "reversal_pool", False)
+                or not mapping.d_conv.fix_direction_order or len(mapping.convs) != 5
+                or not isinstance(mapping.activation, torch.nn.SiLU)):
+            raise ValueError("Only standard Mix9s mappings are supported")
+        # The two networks see different sets of directional line codes. Never
+        # combine them. Preserve inverse multiplicity for every site's gradient.
+        active, inverse = torch.unique(codes.reshape(-1), return_inverse=True)
+        # Keep dynamic unique outside the graph. Bucket size is fixed per tower;
+        # the extra rows have no inverse references and therefore no gradient.
+        # Never truncate a batch or capture an unbounded number of graphs.
+        if (self.graph and mapping.training and torch.is_grad_enabled() and codes.is_cuda
+                and torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") == torch.bfloat16
+                and codes.shape == (1024, 2, 15, 15) and active.numel() <= 65536):
+            packed = F.pad(active, (0, 65536 - active.numel()))
+            if mapping not in self.graphs:
+                with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                    self.graphs[mapping] = torch.cuda.make_graphed_callables(
+                        _StaticMapping(mapping, self), (packed, inverse), num_warmup_iters=3)
+            y = self.graphs[mapping](packed, inverse)
+        else:
+            y = self.evaluate(mapping, active, inverse)
+        return y.view(*codes.shape, -1).permute(0, 1, 4, 2, 3)
+
+    def evaluate(self, mapping, active, inverse):
+        prev = self.leaves
+        for n in (3, 5, 7, 9, 11):
+            links = self.edges[n]
+            if n == 11:
+                links = links.index_select(0, active)
+            if self.fused:
+                windows = self.first if n == 3 else self.gather(prev, links).view(len(links), 3, -1)
+            else:
+                table = F.pad(prev, (0, 0, 0, 1))
+                # Many large windows share the same short context. Keep repeated
+                # scatter additions in FP32 even under BF16 autocast.
+                full = table.float() if table.dtype in (torch.float16, torch.bfloat16) else table
+                windows = full.index_select(0, links.flatten()).to(prev.dtype).view(len(links), 3, -1)
+            if n == 3:
+                prev = F.silu(directional(mapping.d_conv, windows))
+            else:
+                block = mapping.convs[(n-5)//2]
+                x = F.silu(directional(block.d_conv, windows))
+                prev = windows[:, 1] + F.silu(pointwise(block.conv1x1, x))
+        tail = mapping.convs[4]
+        x = F.silu(pointwise(tail.conv1, prev))
+        features = pointwise(mapping.final_conv, prev + F.silu(pointwise(tail.conv2, x)))
+        # Promote the gradient reduction to FP32. Frequently repeated empty
+        # shapes can have thousands of contributions per batch.
+        if self.fused:
+            y = self.gather(features, inverse)
+        else:
+            full = features.float() if features.dtype in (torch.float16, torch.bfloat16) else features
+            y = full.index_select(0, inverse).to(features.dtype)
+        return y

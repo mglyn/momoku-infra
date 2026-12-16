@@ -15,9 +15,13 @@ class TestProfile(unittest.TestCase):
             dict(ph="X", cat="cuda_runtime", pid=1, tid=10, ts=5, args={"correlation": 12}),
             dict(ph="X", cat="kernel", name="later", ts=50, dur=10, args={"correlation": 12}),
             dict(ph="X", cat="kernel", name="other", ts=30, dur=20),
+            dict(ph="X", cat="cpu_op", pid=1, tid=12, ts=30, dur=50,
+                 name="autograd::engine::evaluate_function: CompiledFunctionBackward"),
+            dict(ph="X", cat="cuda_driver", pid=1, tid=12, ts=40, args={"correlation": 13}),
+            dict(ph="X", cat="kernel", name="autograd", ts=130, dur=30, args={"correlation": 13}),
         ]
         self.assertEqual(summarize_events(events)["phase_kernels_ms"],
-                         {"fwd": {"later": 0.01}, "unattributed": {"other": 0.02}})
+                         {"fwd": {"later": 0.01}, "bwd": {"autograd": 0.03}, "unattributed": {"other": 0.02}})
 
     def test_kernel_time_is_not_wall_time(self):
         events = [dict(ph="X", cat="kernel", name=name, ts=start, dur=ms * 1000)

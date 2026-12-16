@@ -19,9 +19,17 @@ def launch_labels(events):
     # never by intersecting device timestamps with a CPU scope.
     scopes = {}
     for e in events:
-        if e.get("ph") == "X" and e.get("name", "").startswith("mix9/"):
-            scopes.setdefault((e["pid"], e["tid"]), []).append(
-                (e["ts"], e["ts"] + e["dur"], e["name"].split("/", 1)[1]))
+        if e.get("ph") != "X":
+            continue
+        name = e.get("name", "")
+        if name.startswith("mix9/") and e.get("cat") != "gpu_user_annotation":
+            phase = name.split("/", 1)[1]
+        elif name.startswith("autograd::engine::evaluate_function:"):
+            # The autograd worker launches CUDA operations on a separate thread.
+            phase = "bwd"
+        else:
+            continue
+        scopes.setdefault((e["pid"], e["tid"]), []).append((e["ts"], e["ts"] + e["dur"], phase))
     labels = {}
     for e in events:
         if e.get("cat") not in ("cuda_runtime", "cuda_driver") or e.get("ph") != "X":
