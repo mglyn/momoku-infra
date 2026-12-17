@@ -211,6 +211,7 @@ class _GpuTensorResumeStream:
             "apply_symmetry": ds.apply_symmetry,
             "shuffle": bool(ds.shuffle),
             "drop_last": bool(ds.drop_last),
+            "storage_tier": ds.storage_tier,
             "seed": seed,
         }
 
@@ -362,10 +363,13 @@ class GpuKatagoTensorDataset(IterableDataset):
         total_gib = total_bytes / (1024.0 ** 3)
 
         # Tier 1: GPU VRAM resident (0 H2D, ~0.07 ms/batch).
-        # Tier 2: Pageable host RAM + small pinned staging buffer (2.1 MB/batch true async H2D).
+        # Tier 2: Pageable host RAM + 3-slot pinned staging ring with per-slot CUDA events (~6.5 MB total).
         self.storage_tier = "cpu"
         self.device = torch.device("cpu")
-        self._pin_staging: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self._pin_ring: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] | None = None
+        self._pin_events: list[torch.cuda.Event] = []
+        self._pin_event_recorded: list[bool] = []
+        self._pin_slot = 0
         if torch.cuda.is_available():
             self.device = torch.device("cuda", torch.cuda.current_device())
             free_vram, _ = torch.cuda.mem_get_info(self.device)
@@ -390,17 +394,27 @@ class GpuKatagoTensorDataset(IterableDataset):
                 self.storage_tier = "gpu_vram"
             else:
                 # Keep full dataset in normal pageable CPU tensors (no 20+ GiB mlock);
-                # gather into a small ~2.1 MB pinned staging buffer per step for true async H2D.
+                # gather into a 3-slot pinned ring buffer guarded by per-slot CUDA events
+                # so CPU gather for step t+1 never overwrites an in-flight async H2D DMA.
                 self.board_packed = torch.from_numpy(board_np)
                 self.stm_input = torch.from_numpy(stm_np)
                 self.value_target = torch.from_numpy(val_np)
                 self.policy_i16 = torch.from_numpy(pol_np)
-                self._pin_staging = (
-                    torch.empty((self.batch_size, 2, self.packed_bytes), dtype=torch.uint8, pin_memory=True),
-                    torch.empty((self.batch_size, self.hw), dtype=torch.int16, pin_memory=True),
-                    torch.empty((self.batch_size, 3), dtype=torch.float32, pin_memory=True),
-                    torch.empty((self.batch_size, 1), dtype=torch.int8, pin_memory=True),
-                )
+                num_slots = 3
+                self._pin_ring = [
+                    (
+                        torch.empty((self.batch_size, 2, self.packed_bytes), dtype=torch.uint8, pin_memory=True),
+                        torch.empty((self.batch_size, self.hw), dtype=torch.int16, pin_memory=True),
+                        torch.empty((self.batch_size, 3), dtype=torch.float32, pin_memory=True),
+                        torch.empty((self.batch_size, 1), dtype=torch.int8, pin_memory=True),
+                        torch.empty((self.batch_size,), dtype=torch.int32, pin_memory=True),
+                    )
+                    for _ in range(num_slots)
+                ]
+                with torch.cuda.device(self.device):
+                    self._pin_events = [torch.cuda.Event(enable_timing=False) for _ in range(num_slots)]
+                self._pin_event_recorded = [False] * num_slots
+                self._pin_slot = 0
                 self.storage_tier = "pinned_ram"
         else:
             self.board_packed = torch.from_numpy(board_np)
@@ -505,25 +519,41 @@ class GpuKatagoTensorDataset(IterableDataset):
             stm = self.stm_input.index_select(0, idx).to(torch.float32)
         elif self.storage_tier == "pinned_ram" and _HAS_TRITON:
             idx_cpu = idx.cpu() if idx.is_cuda else idx
-            if self._pin_staging is not None and bs <= self._pin_staging[0].shape[0]:
-                pin_bp, pin_pol, pin_val, pin_stm = (t[:bs] for t in self._pin_staging)
+            if self._pin_ring is not None and bs <= self._pin_ring[0][0].shape[0]:
+                slot = self._pin_slot
+                self._pin_slot = (slot + 1) % len(self._pin_ring)
+                if self._pin_event_recorded[slot]:
+                    # Wait only if the prior async H2D DMA from this ring slot is still in flight.
+                    self._pin_events[slot].synchronize()
+                pin_bp, pin_pol, pin_val, pin_stm, pin_sym = (t[:bs] for t in self._pin_ring[slot])
                 torch.index_select(self.board_packed, 0, idx_cpu, out=pin_bp)
                 torch.index_select(self.policy_i16, 0, idx_cpu, out=pin_pol)
                 torch.index_select(self.value_target, 0, idx_cpu, out=pin_val)
                 torch.index_select(self.stm_input, 0, idx_cpu, out=pin_stm)
-                bp_gpu = pin_bp.to(self.device, non_blocking=True)
-                pol_gpu = pin_pol.to(self.device, non_blocking=True)
-                val = pin_val.to(self.device, non_blocking=True)
-                stm = pin_stm.to(self.device, non_blocking=True).to(torch.float32)
+                with torch.cuda.device(self.device):
+                    bp_gpu = pin_bp.to(self.device, non_blocking=True)
+                    pol_gpu = pin_pol.to(self.device, non_blocking=True)
+                    val = pin_val.to(self.device, non_blocking=True)
+                    stm = pin_stm.to(self.device, non_blocking=True).to(torch.float32)
+                    if has_sym:
+                        if sym_ids.is_cuda:
+                            sym_arg = sym_ids
+                        else:
+                            pin_sym.copy_(sym_ids)
+                            sym_arg = pin_sym.to(self.device, non_blocking=True)
+                    else:
+                        sym_arg = self._sym_perm
+                    self._pin_events[slot].record()
+                    self._pin_event_recorded[slot] = True
             else:
                 bp_gpu = self.board_packed.index_select(0, idx_cpu).to(self.device, non_blocking=True)
                 pol_gpu = self.policy_i16.index_select(0, idx_cpu).to(self.device, non_blocking=True)
                 val = self.value_target.index_select(0, idx_cpu).to(self.device, non_blocking=True)
                 stm = self.stm_input.index_select(0, idx_cpu).to(self.device, non_blocking=True).to(torch.float32)
+                sym_arg = sym_ids.to(self.device, non_blocking=True) if has_sym else self._sym_perm
             local_idx = torch.arange(bs, device=self.device, dtype=torch.int64)
             out_board = torch.empty((bs, 2, self.board_h, self.board_w), dtype=torch.int8, device=self.device)
             out_policy = torch.empty((bs, self.board_h, self.board_w), dtype=torch.float32, device=self.device)
-            sym_arg = sym_ids.to(self.device, non_blocking=True) if has_sym else self._sym_perm
             hw_pad = triton.next_power_of_2(self.hw)
             with torch.cuda.device(self.device):
                 _gather_unpack_d4_kernel[(bs,)](
