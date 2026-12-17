@@ -1,6 +1,6 @@
-# Stage 2: Mix9sVQ (65,536 codebook, ArchHashBase 0x84a071fe, compatible with Momoku)
-# Uses value_td_level=4 (MCTS soft value) and 15,000 steps for full codebook convergence.
-rundir: run_dirs/momoku_mix9svq_v2
+# Stage 2: Mix9sVQ (65,536 codebook, ArchHashBase 0x84a071fe, RTX 5090 / 5090 D v2 BS=4096 baseline)
+# Uses value_td_level=4 and 14,000 steps at BS=4096 for full codebook convergence.
+rundir: run_dirs/momoku_mix9svq_b4096
 model_type: mix9svq
 model_args:
   dim_middle: 128
@@ -15,8 +15,9 @@ model_args:
   kmeans_init: true
   kmeans_sample_multiplier: 4
   ema_update: true
+  ema_decay: 0.995
   rotation_trick: true
-load_from: run_dirs/momoku_mix9s_v2/ckpts/ckpt_ema0.999_mix9s_basicns_64f32p64v32d_0020000.pt
+load_from: run_dirs/momoku_mix9s_b4096/ckpts/ckpt_ema0.999_mix9s_basicns_64f32p64v32d_0048000.pt
 data_pipelines:
   line_encoding:
     line_length: 11
@@ -30,7 +31,7 @@ dataset_args:
   rule: freestyle
   boardsizes: 15
   apply_symmetry: true
-  shuffle_window_size: 262144
+  shuffle_window_size: 524288
   value_td_level: 4
 val_datas:
 - /path/to/cleaned/vdata
@@ -41,8 +42,17 @@ val_dataset_args:
   boardsizes: 15
   apply_symmetry: false
   value_td_level: 4
-data_pipeline: {}
-cuda_prefetch_batches: 1
+data_pipeline:
+  host_memory_budget: 48GiB
+  data_cpu_budget: 16
+  adaptation: manual
+  advanced:
+    decoded_cache_bytes: 36GiB
+    decode_workers: 8
+    decode_chunk_batches: 4
+    ready_queue_batches: 32
+    pin_memory: true
+cuda_prefetch_batches: 2
 performance_level: 2
 num_worker: 0
 
@@ -51,16 +61,16 @@ loss_args:
   policy_reg_lambda: 0.001
   value_policy_ratio: 4
   vq_lambda: 1.0
-batch_size: 2048
+batch_size: 4096
 optim_type: adamw
-learning_rate: 0.0005
+learning_rate: 0.0007
 weight_decay: 1.0e-7
 clip_grad_norm: 1.0
 lr_scheduler_type: cosine
-iterations: 10000
+iterations: 14000
 log_interval: 250
-show_interval: 500
-val_interval: 2500
-save_interval: 5000
-temp_save_interval: 2500
+show_interval: 250
+val_interval: 1750
+save_interval: 1750
+temp_save_interval: 1750
 ema_decay: 0.999

@@ -1,4 +1,5 @@
 import argparse
+import copy
 import json
 from pathlib import Path
 import tempfile
@@ -7,49 +8,125 @@ from unittest.mock import patch
 
 import yaml
 
-from training.models.mix9.__main__ import launch, recipe
+from training.models.mix9.__main__ import build_launch_env, launch, recipe
+from training.models.mix9.preflight import (
+    PROFILES,
+    PreflightError,
+    main as preflight_main,
+    parse_size_gib,
+    validate_training_plan,
+)
+
+
+def _valid_pair(profile="5090", mode="full"):
+    settings, (s1, s2) = recipe(profile, mode, None, None, Path("data"), Path("output"))
+    env = build_launch_env(
+        {},
+        Path("trainer"),
+        Path("output"),
+        Path("output/model.bin.lz4"),
+        settings,
+    )
+    return settings, s1, s2, env
 
 
 class Mix9PackageTests(unittest.TestCase):
-    def test_presets(self):
-        for profile, backend, triton in [("5090", "graph", False), ("5090dv2", "graph-fused", True)]:
+    def test_presets_only_5090_and_5090dv2_bs4096(self):
+        self.assertEqual(set(PROFILES), {"5090", "5090dv2"})
+        expected = [
+            ("5090", "fused", False, "36GiB", 8),
+            ("5090dv2", "fused", True, "9GiB", 6),
+        ]
+        for profile, backend, triton, cache, workers in expected:
             settings, (s1, s2) = recipe(profile, "full", None, None, Path("data"), Path("output"))
             self.assertEqual(settings["backend"], backend)
+            self.assertEqual(settings["batch_size"], 4096)
+            self.assertEqual(settings["dynamo_mode"], "reduce-overhead")
             self.assertEqual(s2["model_args"]["accelerated_search"], triton)
             self.assertNotIn("accelerated_search", s1["model_args"])
-            self.assertEqual([s1["iterations"], s2["iterations"]], [192000, 56000])
+            self.assertEqual([s1["iterations"], s2["iterations"]], [48000, 14000])
+            self.assertEqual(s1["batch_size"], 4096)
+            self.assertEqual(s2["batch_size"], 4096)
+            self.assertAlmostEqual(s1["learning_rate"], 0.0028)
+            self.assertAlmostEqual(s2["learning_rate"], 0.0007)
+            self.assertAlmostEqual(s1["ema_decay"], 0.999)
+            self.assertAlmostEqual(s2["model_args"]["ema_decay"], 0.995)
+            self.assertEqual(s1["data_pipeline"]["adaptation"], "manual")
+            self.assertEqual(s1["data_pipeline"]["advanced"]["decoded_cache_bytes"], cache)
+            self.assertEqual(s1["data_pipeline"]["advanced"]["decode_workers"], workers)
             self.assertEqual(s1["train_datas"], s2["train_datas"])
-            self.assertEqual(s1["batch_size"], s2["batch_size"])
+
+    def test_screen_and_pilot_schedules(self):
+        _, (s1, s2) = recipe("5090", "screen", None, None, Path("a"), Path("b"))
+        self.assertEqual([s1["iterations"], s2["iterations"]], [8192, 3072])
+        self.assertEqual(s1["iterations"] * s1["batch_size"], 33554432)
+        _, (p1, p2) = recipe("5090dv2", "pilot", None, None, Path("a"), Path("b"))
+        self.assertEqual([p1["iterations"], p2["iterations"]], [128, 64])
+        self.assertEqual(p1["iterations"], p1["save_interval"])
+        self.assertEqual(p2["iterations"], p2["save_interval"])
 
     def test_ablation_overrides(self):
         settings, configs = recipe("5090dv2", "screen", "table", "keops", Path("a"), Path("b"))
         self.assertEqual(settings["backend"], "table")
         self.assertFalse(configs[1]["model_args"]["accelerated_search"])
-        self.assertEqual([c["iterations"] for c in configs], [4096, 1024])
+        self.assertEqual([c["iterations"] for c in configs], [8192, 3072])
+
+    def test_train_val_layout_autodetect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / "train").mkdir()
+            (p / "val").mkdir()
+            _, (s1, _) = recipe("5090", "pilot", None, None, p, p / "out")
+            self.assertEqual(s1["train_datas"], [str(p / "train")])
+            self.assertEqual(s1["val_datas"], [str(p / "val")])
 
     @patch("training.models.mix9.__main__.verify_trainer")
     @patch("training.models.mix9.__main__.subprocess.run")
-    def test_launcher_isolates_and_validates_resume(self, run, verify):
+    def test_launcher_isolates_enforces_preflight_and_validates_resume(self, run, verify):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)
             acc = p / ".venv/bin/accelerate"
             acc.parent.mkdir(parents=True)
             acc.touch()
-            args = argparse.Namespace(trainer=p, action="train", data=p, profile="5090dv2",
-                                      mode="pilot", backend=None, vq=None, resume=False, output=p/"run")
-            with self.assertRaisesRegex(ValueError, "No shards"):
+            args = argparse.Namespace(
+                trainer=p, action="train", data=p, profile="5090dv2",
+                mode="pilot", backend=None, vq=None, resume=False,
+                output=p / "run", batch_size=4096, dynamo_mode="reduce-overhead",
+                seed=42, train_dirs=None, val_dirs=None, allow_inefficient=False,
+            )
+            with self.assertRaisesRegex(PreflightError, "No .npz shards"):
                 launch(args)
             for group in ("mcts_v5", "mcts_inc", "ab_w1", "ab_w2", "vdata_mcts", "vdata_ab"):
-                (p/group).mkdir()
-                (p/group/"sample.npz").touch()
+                (p / group).mkdir()
+                (p / group / "sample.npz").touch()
+
+            # Reject inefficient BS=1024 BEFORE creating output dir or calling subprocess
+            bad_args = copy.copy(args)
+            bad_args.batch_size = 1024
+            with self.assertRaisesRegex(PreflightError, "batch_size=1024 < 4096"):
+                launch(bad_args)
+            self.assertFalse(args.output.exists())
+            self.assertEqual(run.call_count, 0)
+
+            # Reject dynamo_mode=default
+            bad_dynamo = copy.copy(args)
+            bad_dynamo.dynamo_mode = "default"
+            with self.assertRaisesRegex(PreflightError, "reduce-overhead"):
+                launch(bad_dynamo)
+            self.assertFalse(args.output.exists())
+
+            # Valid BS=4096 + fused + reduce-overhead succeeds
             weight = args.output / "model.bin.lz4"
             run.side_effect = lambda *a, **kw: weight.write_bytes(b"model")
             launch(args)
             env = run.call_args.kwargs["env"]
-            self.assertEqual((env["MOMOKU_FUSE_LINES"], env["MOMOKU_GRAPH_LINES"]), ("1", "1"))
+            self.assertEqual((env["MOMOKU_FUSE_LINES"], env["MOMOKU_GRAPH_LINES"]), ("1", "0"))
+            self.assertEqual((env["STAGE1_DYNAMO_MODE"], env["STAGE2_DYNAMO_MODE"]), ("reduce-overhead", "reduce-overhead"))
+            self.assertEqual(env["MOMOKU_GPU_PROFILE"], "5090dv2")
             self.assertEqual(env["RESUME_STAGE2"], "0")
-            self.assertEqual(json.loads((args.output/"recipe.json").read_text())["mode"], "pilot")
-            self.assertEqual(yaml.safe_load((args.output/"stage2.yaml").read_text())["iterations"], 256)
+            self.assertEqual(json.loads((args.output / "recipe.json").read_text())["batch_size"], 4096)
+            self.assertEqual(yaml.safe_load((args.output / "stage2.yaml").read_text())["iterations"], 64)
+
             with self.assertRaises(FileExistsError):
                 launch(args)
             args.resume = True
@@ -63,3 +140,124 @@ class Mix9PackageTests(unittest.TestCase):
             launch(args)
             self.assertEqual(run.call_args.kwargs["env"]["RESUME_STAGE2"], "1")
             self.assertEqual(run.call_count, 2)
+
+
+class Mix9PreflightGuardrailTests(unittest.TestCase):
+    def test_valid_5090_and_5090dv2_pass_with_hardware_and_memfree(self):
+        for profile, gpu, mem in [
+            (
+                "5090",
+                {"cuda_available": True, "name": "NVIDIA GeForce RTX 5090", "vram_gib": 31.8,
+                 "compute_capability": (12, 0), "torch_version": "2.7.0+cu128"},
+                {"MemTotal": 654.0, "MemFree": 400.0, "MemAvailable": 580.0},
+            ),
+            (
+                "5090dv2",
+                {"cuda_available": True, "name": "NVIDIA GeForce RTX 5090 D v2", "vram_gib": 23.9,
+                 "compute_capability": (12, 0), "torch_version": "2.14.0+cu130"},
+                {"MemTotal": 47.0, "MemFree": 42.0, "MemAvailable": 44.0},
+            ),
+        ]:
+            _, s1, s2, env = _valid_pair(profile)
+            warnings = validate_training_plan(
+                s1, s2, env, profile=profile, gpu_info=gpu, meminfo_gib=mem
+            )
+            self.assertEqual(warnings, [])
+
+    def test_rejects_inefficient_configs(self):
+        cases = [
+            ("bs1024", lambda s1, s2, env: (s1.update(batch_size=1024), s2.update(batch_size=1024)), "batch_size=1024 < 4096"),
+            ("dynamo_no", lambda s1, s2, env: env.update(DYNAMO_BACKEND="no"), "DYNAMO_BACKEND='no'"),
+            ("s1_default", lambda s1, s2, env: env.update(STAGE1_DYNAMO_MODE="default"), "STAGE1_DYNAMO_MODE='default'"),
+            ("s2_default", lambda s1, s2, env: env.update(STAGE2_DYNAMO_MODE="default"), "STAGE2_DYNAMO_MODE='default'"),
+            ("unfused", lambda s1, s2, env: env.update(MOMOKU_FUSE_LINES="0"), "MOMOKU_FUSE_LINES='0'"),
+            ("noop_graph", lambda s1, s2, env: env.update(MOMOKU_GRAPH_LINES="1"), "silent no-op"),
+            ("ddp_4gpu", lambda s1, s2, env: env.update(NUM_PROCESSES="4"), "NUM_PROCESSES='4'"),
+            ("auto_pipeline", lambda s1, s2, env: s1.update(data_pipeline={}), "adaptation must be 'manual'"),
+            ("tiny_cache", lambda s1, s2, env: s1["data_pipeline"]["advanced"].update(decoded_cache_bytes="4GiB"), "< 8 GiB"),
+            ("no_pin", lambda s1, s2, env: s1["data_pipeline"]["advanced"].update(pin_memory=False), "pin_memory"),
+            ("few_workers", lambda s1, s2, env: s1["data_pipeline"]["advanced"].update(decode_workers=2), "decode_workers"),
+            ("no_prefetch", lambda s1, s2, env: s1.update(cuda_prefetch_batches=0), "cuda_prefetch_batches"),
+            ("no_sym", lambda s1, s2, env: s1["dataset_args"].update(apply_symmetry=False), "apply_symmetry"),
+        ]
+        for name, mutate, pattern in cases:
+            with self.subTest(case=name):
+                _, s1, s2, env = _valid_pair("5090")
+                mutate(s1, s2, env)
+                with self.assertRaisesRegex(PreflightError, pattern):
+                    validate_training_plan(s1, s2, env, profile="5090")
+                # With allow_inefficient=True, efficiency-only issues become warnings
+                warnings = validate_training_plan(s1, s2, env, profile="5090", allow_inefficient=True)
+                self.assertTrue(any(warnings))
+
+    def test_rejects_hardware_and_memfree_and_safety_violations_unconditionally(self):
+        # Unsupported GPU (4090) rejected by default
+        _, s1, s2, env = _valid_pair("5090")
+        rtx4090 = {"cuda_available": True, "name": "NVIDIA GeForce RTX 4090", "vram_gib": 24.0,
+                   "compute_capability": (8, 9), "torch_version": "2.7.0+cu128"}
+        with self.assertRaisesRegex(PreflightError, "only maintains RTX 5090"):
+            validate_training_plan(s1, s2, env, gpu_info=rtx4090)
+
+        # Profile/VRAM mismatch (5090 profile on 24 GiB 5090 D v2) is FATAL even with allow_inefficient
+        dv2_gpu = {"cuda_available": True, "name": "NVIDIA GeForce RTX 5090 D v2", "vram_gib": 23.9,
+                   "compute_capability": (12, 0), "torch_version": "2.14.0+cu130"}
+        with self.assertRaisesRegex(PreflightError, "Profile '5090' expects"):
+            validate_training_plan(s1, s2, env, profile="5090", gpu_info=dv2_gpu, allow_inefficient=True)
+
+        # SM120 + torch 2.7 + Triton VQ is FATAL
+        _, s1_t, s2_t, env_t = _valid_pair("5090")
+        s2_t["model_args"]["accelerated_search"] = True
+        gpu_5090_old = {"cuda_available": True, "name": "NVIDIA GeForce RTX 5090", "vram_gib": 31.8,
+                        "compute_capability": (12, 0), "torch_version": "2.7.0+cu128"}
+        with self.assertRaisesRegex(PreflightError, "Triton VQ"):
+            validate_training_plan(s1_t, s2_t, env_t, profile="5090", gpu_info=gpu_5090_old, allow_inefficient=True)
+
+        # Low Linux MemFree (page-cache trap) is FATAL with drop_caches hint
+        _, s1_d, s2_d, env_d = _valid_pair("5090dv2")
+        low_free = {"MemTotal": 47.0, "MemFree": 1.6, "MemAvailable": 44.0}
+        with self.assertRaisesRegex(PreflightError, "drop_caches"):
+            validate_training_plan(s1_d, s2_d, env_d, profile="5090dv2", meminfo_gib=low_free, allow_inefficient=True)
+
+        # num_worker != 0 with batched_katago_numpy is FATAL
+        s1_d["num_worker"] = 4
+        with self.assertRaisesRegex(PreflightError, "num_worker=4 is forbidden"):
+            validate_training_plan(s1_d, s2_d, env_d, profile="5090dv2", allow_inefficient=True)
+
+        # Holdout leakage is FATAL
+        _, s1_h, s2_h, env_h = _valid_pair("5090")
+        s1_h["train_datas"] = ["/tmp/ltc_validate_256/shards"]
+        with self.assertRaisesRegex(PreflightError, "Forbidden held-out"):
+            validate_training_plan(s1_h, s2_h, env_h, profile="5090", allow_inefficient=True)
+
+        # Train/val overlap is FATAL
+        _, s1_o, s2_o, env_o = _valid_pair("5090")
+        s1_o["val_datas"] = [s1_o["train_datas"][0]]
+        with self.assertRaisesRegex(PreflightError, "overlap"):
+            validate_training_plan(s1_o, s2_o, env_o, profile="5090", allow_inefficient=True)
+
+    def test_preflight_cli_and_size_parser(self):
+        self.assertAlmostEqual(parse_size_gib("36GiB"), 36.0)
+        self.assertAlmostEqual(parse_size_gib("1024MiB"), 1.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            for d in ("train", "val"):
+                (p / d).mkdir()
+                (p / d / "s0.npz").touch()
+            settings, (s1, s2) = recipe("5090", "pilot", None, None, p, p / "out")
+            c1, c2 = p / "s1.yaml", p / "s2.yaml"
+            c1.write_text(yaml.safe_dump(s1), encoding="utf-8")
+            c2.write_text(yaml.safe_dump(s2), encoding="utf-8")
+            env = build_launch_env({}, p, p / "out", p / "out/m.bin.lz4", settings)
+            with patch.dict("os.environ", env, clear=True):
+                rc = preflight_main(["--stage1", str(c1), "--stage2", str(c2),
+                                     "--profile", "5090", "--check-shards", "--skip-hardware"])
+                self.assertEqual(rc, 0)
+            bad_env = dict(env, STAGE1_DYNAMO_MODE="default")
+            with patch.dict("os.environ", bad_env, clear=True):
+                rc = preflight_main(["--stage1", str(c1), "--stage2", str(c2),
+                                     "--profile", "5090", "--check-shards", "--skip-hardware"])
+                self.assertEqual(rc, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

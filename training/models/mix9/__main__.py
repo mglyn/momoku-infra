@@ -1,4 +1,6 @@
-"""Install the Mix9 trainer adapter or train and export one B1024 experiment."""
+"""Install the Mix9 trainer adapter or train and export on RTX 5090 / 5090 D v2."""
+
+from __future__ import annotations
 
 import argparse
 import hashlib
@@ -6,24 +8,33 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 import yaml
 
-from training.scripts.b1024 import config
+from training.models.mix9.preflight import (
+    BACKENDS,
+    PROFILES,
+    PreflightError,
+    validate_training_plan,
+)
 
 
 ROOT = Path(__file__).resolve().parents[3]
 TRAINER_REV = "3aaf991663bd415fae10618588acf6eead7e35de"
 PATCHES = [ROOT / "patches" / f"trainer-{p}.patch" for p in ("vq-metrics", "line-table")]
-# Defaults describe tested software environments. Both switches are overridable.
-PROFILES = {"5090": ("graph", "keops"), "5090dv2": ("graph-fused", "triton")}
-BACKENDS = ("table", "fused", "graph", "graph-fused")
+V7_TRAIN_SUBDIRS = ("mcts_v5", "mcts_inc", "ab_w1", "ab_w2")
+V7_VAL_SUBDIRS = ("vdata_mcts", "vdata_ab")
 
 
-def verify_trainer(trainer, install=False):
+def verify_trainer(trainer: Path, install: bool = False) -> None:
     def git(*args, check=True):
-        return subprocess.run(["git", "-C", str(trainer), *args], text=True,
-                              capture_output=True, check=check)
+        return subprocess.run(
+            ["git", "-C", str(trainer), *args],
+            text=True,
+            capture_output=True,
+            check=check,
+        )
 
     if git("rev-parse", "HEAD").stdout.strip() != TRAINER_REV:
         raise ValueError(f"Expected a dedicated trainer checkout at {TRAINER_REV}")
@@ -38,18 +49,196 @@ def verify_trainer(trainer, install=False):
     git(*opts, *PATCHES)
 
 
-def recipe(profile, mode, backend, vq, data, output):
-    default_backend, default_vq = PROFILES[profile]
-    backend, vq = backend or default_backend, vq or default_vq
-    settings = {"profile": profile, "mode": mode, "backend": backend, "vq": vq,
-                "trainer_rev": TRAINER_REV, "data": str(data)}
-    configs = [config(data, output, stage, mode == "pilot", screen=mode == "screen")
-               for stage in (1, 2)]
+def resolve_data_dirs(
+    data: Path,
+    train_dirs: list[str] | None = None,
+    val_dirs: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Resolve train/val shard directories (v7 4+2 layout, train/val layout, or explicit)."""
+    if train_dirs is not None:
+        trains = [str(Path(d) if Path(d).is_absolute() else data / d) for d in train_dirs]
+    elif (data / "train").is_dir() and not (data / V7_TRAIN_SUBDIRS[0]).is_dir():
+        trains = [str(data / "train")]
+    else:
+        trains = [str(data / d) for d in V7_TRAIN_SUBDIRS]
+
+    if val_dirs is not None:
+        vals = [str(Path(d) if Path(d).is_absolute() else data / d) for d in val_dirs]
+    elif (data / "val").is_dir() and not (data / V7_VAL_SUBDIRS[0]).is_dir():
+        vals = [str(data / "val")]
+    else:
+        vals = [str(data / d) for d in V7_VAL_SUBDIRS]
+    return trains, vals
+
+
+def build_stage_config(
+    data: Path,
+    out: Path,
+    stage: int,
+    profile_name: str,
+    mode: str,
+    *,
+    batch_size: int = 4096,
+    seed: int = 42,
+    train_dirs: list[str] | None = None,
+    val_dirs: list[str] | None = None,
+) -> dict:
+    """Build a canonical RTX 5090 / 5090 D v2 Mix9s or Mix9sVQ YAML config."""
+    if profile_name not in PROFILES:
+        raise ValueError(f"Unsupported profile {profile_name!r}. Supported: {sorted(PROFILES)}")
+    prof = PROFILES[profile_name]
+    model = "mix9s" if stage == 1 else "mix9svq"
+    template = ROOT / "training" / "configs" / f"{model}_f15_stage{stage}.yaml"
+    cfg = yaml.safe_load(template.read_text(encoding="utf-8"))
+    cfg.pop("load_from", None)  # Launcher selects the verified Stage 1 EMA.
+
+    trains, vals = resolve_data_dirs(data, train_dirs, val_dirs)
+    cfg["train_datas"] = trains
+    cfg["val_datas"] = vals
+    cfg["dataset_args"]["shuffle_window_size"] = 524288
+    cfg["dataset_args"]["apply_symmetry"] = True
+    cfg["val_dataset_args"]["apply_symmetry"] = False
+    cfg["cuda_prefetch_batches"] = 2
+    cfg["num_worker"] = 0
+    cfg["data_pipeline"] = {
+        "host_memory_budget": prof.host_memory_budget,
+        "data_cpu_budget": prof.data_cpu_budget,
+        "adaptation": "manual",
+        "advanced": {
+            "decoded_cache_bytes": prof.decoded_cache_bytes,
+            "decode_workers": prof.decode_workers,
+            "decode_chunk_batches": prof.decode_chunk_batches,
+            "ready_queue_batches": prof.ready_queue_batches,
+            "pin_memory": True,
+        },
+    }
+
+    # Exact v7 sample exposure scaled to batch_size (canonical BS=4096: 48k+14k full, 8192+3072 screen, 128+64 pilot).
+    ratio = 4096.0 / float(batch_size)
+    if mode == "pilot":
+        steps = max(16, int(round((128, 64)[stage - 1] * ratio)))
+        interval = steps
+        log_interval = max(16, steps // 4)
+    elif mode == "screen":
+        steps = int(round((8192, 3072)[stage - 1] * ratio))
+        interval = steps
+        log_interval = max(64, steps // 32)
+    elif mode == "full":
+        steps = int(round((48000, 14000)[stage - 1] * ratio))
+        interval = steps // 8 if steps % 8 == 0 else steps
+        log_interval = 250 if batch_size >= 4096 else 1000
+    else:
+        raise ValueError(f"Unknown mode: {mode!r}")
+
+    # Sqrt LR scaling and per-4096-sample matched EMA decay.
+    lr_scale = (batch_size / 4096.0) ** 0.5
+    ema_exp = batch_size / 4096.0
+    cfg.update(
+        rundir=str(out / model),
+        batch_size=batch_size,
+        iterations=steps,
+        learning_rate=round((0.0028, 0.0007)[stage - 1] * lr_scale, 7),
+        ema_decay=0.999 ** ema_exp,
+        random_seed=seed,
+        log_interval=log_interval,
+        show_interval=log_interval,
+        val_interval=interval,
+        save_interval=interval,
+        temp_save_interval=interval,
+    )
+    if stage == 2:
+        cfg["model_args"]["ema_decay"] = 0.995 ** ema_exp
+    return cfg
+
+
+def recipe(
+    profile: str,
+    mode: str,
+    backend: str | None,
+    vq: str | None,
+    data: Path,
+    output: Path,
+    *,
+    batch_size: int = 4096,
+    dynamo_mode: str = "reduce-overhead",
+    seed: int = 42,
+    train_dirs: list[str] | None = None,
+    val_dirs: list[str] | None = None,
+):
+    if profile not in PROFILES:
+        raise ValueError(f"Unsupported profile {profile!r}. Supported: {sorted(PROFILES)}")
+    prof = PROFILES[profile]
+    backend = backend or prof.backend
+    vq = vq or prof.vq
+    settings = {
+        "profile": profile,
+        "mode": mode,
+        "batch_size": batch_size,
+        "backend": backend,
+        "vq": vq,
+        "dynamo_mode": dynamo_mode,
+        "seed": seed,
+        "trainer_rev": TRAINER_REV,
+        "data": str(data),
+    }
+    configs = [
+        build_stage_config(
+            data,
+            output,
+            stage,
+            profile,
+            mode,
+            batch_size=batch_size,
+            seed=seed,
+            train_dirs=train_dirs,
+            val_dirs=val_dirs,
+        )
+        for stage in (1, 2)
+    ]
     configs[1]["model_args"]["accelerated_search"] = vq == "triton"
     return settings, configs
 
 
-def launch(args):
+def build_launch_env(
+    base_env: dict[str, str],
+    trainer: Path,
+    out: Path,
+    weight: Path,
+    settings: dict,
+    *,
+    resume: bool = False,
+    allow_inefficient: bool = False,
+) -> dict[str, str]:
+    env = base_env.copy()
+    for key in ("STAGE1_IMPORT", "STAGE1_SHA256"):
+        env.pop(key, None)
+    backend = settings["backend"]
+    dynamo_mode = settings["dynamo_mode"]
+    env.update(
+        PYTHONPATH=os.pathsep.join(
+            [str(ROOT), str(trainer)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+        ),
+        TRAINER_DIR=str(trainer),
+        OUT_WEIGHT=str(weight),
+        STAGE1_CFG=str(out / "stage1.yaml"),
+        STAGE2_CFG=str(out / "stage2.yaml"),
+        MOMOKU_GPU_PROFILE=settings["profile"],
+        NUM_PROCESSES="1",
+        STAGE1_ONLY="0",
+        RESUME_STAGE2=str(int(resume)),
+        STAGE1_DYNAMO_MODE=dynamo_mode,
+        STAGE2_DYNAMO_MODE=dynamo_mode,
+        DYNAMO_BACKEND="inductor",
+        ALLOW_NONFINAL_EMA="0",
+        PYTHONUNBUFFERED="1",
+        MOMOKU_GRAPH_LINES=str(int(backend.startswith("graph"))),
+        MOMOKU_FUSE_LINES=str(int(backend.endswith("fused"))),
+        MOMOKU_ALLOW_INEFFICIENT=str(int(allow_inefficient)),
+    )
+    return env
+
+
+def launch(args) -> None:
     trainer = args.trainer.resolve(strict=True)
     verify_trainer(trainer, args.action == "prepare")
     if args.action == "prepare":
@@ -58,63 +247,103 @@ def launch(args):
     if not (trainer / ".venv/bin/accelerate").is_file():
         raise ValueError("Install the trainer dependencies in TRAINER_DIR/.venv")
     out = args.output.resolve()
-    settings, configs = recipe(args.profile, args.mode, args.backend, args.vq,
-                               args.data.resolve(), out)
-    for folder in configs[0]["train_datas"] + configs[0]["val_datas"]:
-        if not any(Path(folder).glob("*.npz")):
-            raise ValueError(f"No shards under {folder}")
+    batch_size = getattr(args, "batch_size", 4096)
+    dynamo_mode = getattr(args, "dynamo_mode", "reduce-overhead")
+    seed = getattr(args, "seed", 42)
+    train_dirs = getattr(args, "train_dirs", None)
+    val_dirs = getattr(args, "val_dirs", None)
+    allow_inefficient = bool(getattr(args, "allow_inefficient", False)) or (
+        os.environ.get("MOMOKU_ALLOW_INEFFICIENT") == "1"
+    )
+
+    settings, configs = recipe(
+        args.profile,
+        args.mode,
+        args.backend,
+        args.vq,
+        args.data.resolve(),
+        out,
+        batch_size=batch_size,
+        dynamo_mode=dynamo_mode,
+        seed=seed,
+        train_dirs=train_dirs,
+        val_dirs=val_dirs,
+    )
+    weight = out / "model.bin.lz4"
+    env = build_launch_env(
+        os.environ,
+        trainer,
+        out,
+        weight,
+        settings,
+        resume=args.resume,
+        allow_inefficient=allow_inefficient,
+    )
+
+    # Static + shard preflight BEFORE touching disk or launching subprocesses.
+    warnings = validate_training_plan(
+        configs[0],
+        configs[1],
+        env,
+        profile=args.profile,
+        stage1_only=False,
+        check_shards_exist=True,
+        allow_inefficient=allow_inefficient,
+    )
+    for w in warnings:
+        print(f"[PREFLIGHT WARNING] {w}", file=sys.stderr)
+
     manifest = out / "recipe.json"
     files = {out / f"stage{i}.yaml": cfg for i, cfg in enumerate(configs, 1)}
-    weight = out / "model.bin.lz4"
     if args.resume:
-        if weight.exists() or json.loads(manifest.read_text()) != settings:
+        if weight.exists() or json.loads(manifest.read_text(encoding="utf-8")) != settings:
             raise ValueError("Run complete or recipe changed. Use a new output directory.")
         for path, cfg in files.items():
-            if yaml.safe_load(path.read_text()) != cfg:
+            if yaml.safe_load(path.read_text(encoding="utf-8")) != cfg:
                 raise ValueError(f"Resume config differs: {path}")
     else:
         out.mkdir(parents=True, exist_ok=False)
         for path, cfg in files.items():
             path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
         manifest.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
-    env = os.environ.copy()
-    for key in ("STAGE1_IMPORT", "STAGE1_SHA256"):
-        env.pop(key, None)
-    backend = settings["backend"]
-    env.update(
-        PYTHONPATH=os.pathsep.join([str(ROOT), str(trainer)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])),
-        TRAINER_DIR=str(trainer), OUT_WEIGHT=str(weight),
-        STAGE1_CFG=str(out / "stage1.yaml"), STAGE2_CFG=str(out / "stage2.yaml"),
-        NUM_PROCESSES="1", STAGE1_ONLY="0", RESUME_STAGE2=str(int(args.resume)),
-        STAGE1_DYNAMO_MODE="default", STAGE2_DYNAMO_MODE="default", DYNAMO_BACKEND="inductor",
-        ALLOW_NONFINAL_EMA="0", PYTHONUNBUFFERED="1",
-        MOMOKU_GRAPH_LINES=str(int(backend.startswith("graph"))),
-        MOMOKU_FUSE_LINES=str(int(backend.endswith("fused"))),
-    )
+
     print(json.dumps(settings), flush=True)
     subprocess.run(["bash", str(ROOT / "training/scripts/train_mix9svq.sh")], env=env, check=True)
     sha = hashlib.sha256(weight.read_bytes()).hexdigest()
-    (out / "model.sha256").write_text(f"{sha}  {weight.name}\n")
+    (out / "model.sha256").write_text(f"{sha}  {weight.name}\n", encoding="utf-8")
     print(f"Exported {weight} ({sha})")
 
 
-def main():
+def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     commands = p.add_subparsers(dest="action", required=True)
     prepare = commands.add_parser("prepare", help="Apply patches to a pinned, isolated checkout")
-    train = commands.add_parser("train", help="Train S1, load final S1 EMA, train S2 and export")
+    train = commands.add_parser(
+        "train",
+        help="Validate 5090/5090Dv2 efficiency, train S1, load final S1 EMA, train S2 and export",
+    )
     for cmd in (prepare, train):
         cmd.add_argument("--trainer", type=Path, required=True)
     train.add_argument("--data", type=Path, required=True)
     train.add_argument("--output", type=Path, required=True)
-    train.add_argument("--profile", choices=PROFILES, required=True)
+    train.add_argument("--profile", choices=sorted(PROFILES), required=True)
     train.add_argument("--mode", choices=("pilot", "screen", "full"), default="pilot")
+    train.add_argument("--batch-size", type=int, default=4096)
     train.add_argument("--backend", choices=BACKENDS)
     train.add_argument("--vq", choices=("keops", "triton"))
+    train.add_argument("--dynamo-mode", default="reduce-overhead")
+    train.add_argument("--seed", type=int, default=42)
+    train.add_argument("--train-dirs", nargs="+", help="Override train shard subdirs under --data")
+    train.add_argument("--val-dirs", nargs="+", help="Override val shard subdirs under --data")
     train.add_argument("--resume", action="store_true")
+    train.add_argument(
+        "--allow-inefficient",
+        action="store_true",
+        help="Downgrade efficiency guardrails to warnings (for intentional profiling/ablations only)",
+    )
     try:
         launch(p.parse_args())
-    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+    except (PreflightError, ValueError, OSError, subprocess.CalledProcessError) as exc:
         p.error(getattr(exc, "stderr", None) or str(exc))
 
 

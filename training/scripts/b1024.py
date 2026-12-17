@@ -1,4 +1,9 @@
-"""Prepare a v7 matched-exposure B1024 run for train_mix9svq.sh."""
+"""[LEGACY] Prepare a historical B1024 config for archive ablations.
+
+For production RTX 5090 / 5090 D v2 training, use ``python -m training.models.mix9 train``
+which enforces BS=4096 + fused LineTable + Inductor reduce-overhead (3.13x faster) and
+runs fail-fast hardware/efficiency preflight checks.
+"""
 
 import argparse
 from pathlib import Path

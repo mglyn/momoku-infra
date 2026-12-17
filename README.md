@@ -14,7 +14,7 @@ See the [benchmarks](docs/LINE_FUSION.md) and [model development guide](training
 ## Pipeline Overview
 
 ```
-FlashKataGomo MCTS Selfplay (SM120 5090D v2 / SM80 A100)
+FlashKataGomo MCTS Selfplay (SM120 RTX 5090 / 5090 D v2)
         │  raw KataGomo .npz (400v/100v, calibrated Gold Superset openings)
         ▼
 Offline MCTS Cleaning & Audit (katagomo/scripts/audit_npz.py, clean_npz.py)
@@ -22,11 +22,11 @@ Offline MCTS Cleaning & Audit (katagomo/scripts/audit_npz.py, clean_npz.py)
         │
         │   ┌─── Momoku Alpha-Beta Selfplay (datagen/momoku_ab_datagen.py, 50k nodes, 32C EPYC AVX512VNNI)
         │   ▼
-        │   Multi-GPU KataGomo Relabeler (datagen/relabel_ab_to_npz.py, 4×RTX 4090 @ 128v)
-        │       calibrated Value (T_cp=260, 0.65 MCTS + 0.25 AB + 0.10 out) + adaptive Policy fusion
+        │   8-Symmetry b24 Teacher Labeling (evalraw / KataGomo analysis on RTX 5090 / 5090 D v2)
+        │       pure 0-search 8-sym b24 teacher value + policy (70% AB + 30% MCTS distribution)
         ▼
-Two-Stage NNUE Training (training/scripts/train_mix9svq.sh, 1×5090D v2 or 4×4090 DDP BF16)
-        │  Stage 1: Mix9s (continuous) ──► Stage 2: Mix9sVQ (65,536 codebook, rotation_trick) ──► export.py bin-lz4
+Two-Stage NNUE Training (python -m training.models.mix9 train, RTX 5090 / 5090 D v2 only, BS=4096 + fused + reduce-overhead)
+        │  Fail-fast preflight (GPU/VRAM/MemFree/anti-bubble) ──► S1 Mix9s (48k) ──► S2 Mix9sVQ (14k) ──► export.py bin-lz4
         ▼
 3-Tier Evaluation Funnel (eval/nnue_bench.py + Momoku verify-games)
         │  L1: Search-independent Oracle benchmark (1,600 pos @ 1,600v, zero noise, 8-sym)

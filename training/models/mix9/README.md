@@ -1,20 +1,55 @@
-# Mix9s → Mix9sVQ · 15×15 Freestyle
+# Mix9s → Mix9sVQ · 15×15 Freestyle (RTX 5090 / 5090 D v2 Only)
 
-This package supplies the optimized directional tower for both training stages.
-The pinned trainer supplies the policy and value heads, losses, PyTorch
-autograd, VQ, optimizer and serializer. The adapter reuses the original model
-parameters and the existing Mix9sVQ engine layout. Designed for Linux or WSL2,
-one visible CUDA GPU per run, global batch 1024.
+This package supplies the optimized directional tower, fail-fast preflight
+guardrails, and canonical `BS=4096` two-stage training recipe for **single-GPU
+NVIDIA RTX 5090 (32 GiB)** and **RTX 5090 D v2 (24 GiB)** hosts on Linux/WSL2.
+Legacy multi-GPU DDP and non-5090 GPU training recipes are no longer maintained.
 
 For quick experiments on the exported v7 incumbent, see the
 [fixed-feature training and head isolation checks](../../../docs/MIX9_FIXED.md).
 
-## Prepare a clean trainer
+## Why `BS=4096 + fused + reduce-overhead` Is Enforced
 
-Use a Python 3.12 environment with a CUDA build of PyTorch and matching
-Triton. Check CUDA availability, a C++ compiler and the CUDA toolkit first.
-The setup uses its own checkout. Avoid stacking the older hard-D4 or reversal
-pooling experiments on top of this adapter.
+Nsight Systems (`nsys`) profiling on RTX 5090 showed that the older
+`BS=1024 + graph + dynamo=default` setup left all Value/Policy heads, FakeQuant,
+loss, and optimizer launches outside CUDA Graphs (`384 cuLaunchKernel/step`,
+**82.3% GPU bubble**, only `25,277 samples/s`). Switching to
+`BS=4096 + MOMOKU_FUSE_LINES=1 + --dynamo_mode reduce-overhead` wraps the heads
+into Inductor CUDA Graphs and amortizes fixed per-step overhead by 4×, reaching
+**`79,073 samples/s` in S1 (`3.13×`)** and **`36,403 samples/s` in S2** (~68 min
+total for a full `v7`-exposure `48k + 14k` run on 1× RTX 5090). See
+[docs/LINE_FUSION.md](../../../docs/LINE_FUSION.md).
+
+## Fail-Fast Efficiency & Hardware Guardrails (`preflight.py`)
+
+Both `python -m training.models.mix9 train` and direct invocations of
+`training/scripts/train_mix9svq.sh` run
+[`training/models/mix9/preflight.py`](preflight.py) **before Stage 1 starts**
+and immediately abort with a non-zero exit code on any misconfiguration:
+
+* **GPU & Profile**: Requires CUDA on an RTX 5090 / RTX 5090 D v2 (SM 12.x),
+  `NUM_PROCESSES=1`, and VRAM matching `--profile` (`5090`: 28–36 GiB,
+  `5090dv2`: 20–28 GiB). Rejects SM120 Triton VQ (`accelerated_search=true`) on
+  PyTorch `< 2.8`.
+* **Anti-Bubble Throughput**: Requires `batch_size >= 4096`,
+  `DYNAMO_BACKEND=inductor`, `STAGE1_DYNAMO_MODE=reduce-overhead`,
+  `STAGE2_DYNAMO_MODE=reduce-overhead`, `MOMOKU_FUSE_LINES=1`, and rejects the
+  silent no-op `MOMOKU_GRAPH_LINES=1` when `batch_size != 1024`.
+* **Data Pipeline & Linux `MemFree`**: Requires `num_worker == 0` for
+  `batched_katago_numpy`, `data_pipeline.adaptation == manual`,
+  `decoded_cache_bytes >= 8GiB`, `decode_workers >= 4`, `pin_memory == true`,
+  `cuda_prefetch_batches >= 1`, `apply_symmetry == true` on train (`false` on
+  val), zero train/val overlap, zero holdout (`stc_tune_256`/`ltc_validate_256`)
+  references, and checks `/proc/meminfo` `MemFree >= decoded_cache_bytes + 2 GiB`
+  (with a clear `sync && echo 3 > /proc/sys/vm/drop_caches` hint when Linux page
+  cache would trigger `PipelineCapacityError`).
+* **Controlled Ablations**: Pass `--allow-inefficient` (or
+  `MOMOKU_ALLOW_INEFFICIENT=1`) ONLY when intentionally profiling slower settings
+  (e.g., `BS=1024` baselines). Safety/correctness errors (`num_worker != 0`,
+  overlap, holdout leakage, profile/VRAM mismatch, low `MemFree`, bad VQ args)
+  can **never** be bypassed.
+
+## Prepare a clean trainer
 
 ```bash
 # Start in the momoku-infra root. Use a new path outside this repository.
@@ -29,74 +64,55 @@ PY="$TRAINER/.venv/bin/python"
 CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD:$TRAINER" "$PY" tests/verify_line_table.py
 ```
 
-The prepare command applies the VQ initialization metric fix and the
-[training adapter](../../../patches/trainer-line-table.patch) to the pinned revision.
-It can be repeated. Point `CUDA_HOME` at your CUDA toolkit if necessary.
 On WSL2, include `/usr/lib/wsl/lib` in `LD_LIBRARY_PATH` and `LIBRARY_PATH`.
 
 ## Train and export
 
-Use your own v7-format data root with training shards under `mcts_v5`,
-`mcts_inc`, `ab_w1`, `ab_w2`, and validation shards under `vdata_mcts`,
-`vdata_ab`. Each directory must contain NPZ files. Use an unused run
-directory on local storage. The examples start a pilot only.
+Data roots may use either the v7 layout (`mcts_v5`, `mcts_inc`, `ab_w1`, `ab_w2`
++ `vdata_mcts`, `vdata_ab`), a simple `train/` + `val/` layout, or explicit
+`--train-dirs` / `--val-dirs`.
 
 ```bash
-export DATA=/path/to/blended_v7
+export DATA=/path/to/dataset
 export RUN="$HOME/momoku-runs"
-# Dedicated RTX 5090, PyTorch 2.7 / CUDA 12.8
-"$PY" -m training.models.mix9 train --trainer "$TRAINER" --data "$DATA" \
-    --output "$RUN/5090-pilot" --profile 5090 --mode pilot
 
-# Shared RTX 5090 D v2 with canhazgpu, PyTorch 2.14 / CUDA 13.0
-gpu run -g 1 -n mix9-pilot -- "$PY" -m training.models.mix9 train \
-    --trainer "$TRAINER" --data "$DATA" --output "$RUN/dv2-pilot" \
-    --profile 5090dv2 --mode pilot
+# Dedicated RTX 5090 (32 GiB, PyTorch 2.7 / CUDA 12.8)
+"$PY" -m training.models.mix9 train --trainer "$TRAINER" --data "$DATA" \
+    --output "$RUN/5090-full" --profile 5090 --mode full
+
+# Shared RTX 5090 D v2 (24 GiB, canhazgpu, PyTorch 2.14 / CUDA 13.0)
+gpu run -g 1 -n mix9-full -- "$PY" -m training.models.mix9 train \
+    --trainer "$TRAINER" --data "$DATA" --output "$RUN/dv2-full" \
+    --profile 5090dv2 --mode full
 ```
 
-| Profile | Mapping forward and backward | VQ nearest-neighbor backend |
-|---|---|---|
-| `5090` | `graph` | KeOps, avoids the observed SM120 Triton compilation failure on the older stack |
-| `5090dv2` | `graph-fused` | Trainer's accelerated Triton search with FP32 refinement |
+| Profile | GPU & VRAM | LineTable | Inductor Mode | VQ Backend | Host Cache (`decoded_cache_bytes`) |
+|---|---|---|---|---|---|
+| `5090` | RTX 5090 (32 GiB) | `fused` (`graph=0`) | `reduce-overhead` | `keops` | `36GiB` (`48GiB` budget, 8 workers) |
+| `5090dv2` | RTX 5090 D v2 (24 GiB) | `fused` (`graph=0`) | `reduce-overhead` | `triton` | `9GiB` (`20GiB` budget, 6 workers) |
 
-These are environment presets. Use `--backend table|fused|graph|graph-fused`
-and `--vq keops|triton` to isolate a change. Both stages use the selected
-mapping. Benchmark after changing PyTorch or drivers. For two independent
-GPU runs use distinct CUDA device assignments and distinct run directories.
-Graph capture in a synchronized multi-GPU job remains unvalidated.
-
-Both hardware environments completed S1 timing runs. Both presets then ran
-the complete pilot on the 5090 D v2, including validation on 182,490 rows,
-EMA handoff and export. Momoku `1c1bb84` loaded both files with its AVX2
-backend. The smoke test does not establish full-run convergence or playing strength.
-
-| Mode | S1 steps | S2 steps | Purpose |
-|---|---:|---:|---|
-| `pilot` (default) | 512 | 256 | Validate training, EMA handoff and export |
-| `screen` | 4,096 | 1,024 | Compare short schedules with the same EMA settings |
-| `full` | 192,000 | 56,000 | Matched sample exposure to v7 |
+| Mode (`BS=4096`) | S1 steps | S2 steps | Sample exposure | Purpose |
+|---|---:|---:|---:|---|
+| `pilot` (default) | 128 | 64 | 0.52M / 0.26M | Fast end-to-end smoke test (EMA handoff + export) |
+| `screen` | 8,192 | 3,072 | 33.55M / 12.58M | Matched short-compute A/B screening (~12 min on 5090) |
+| `full` | 48,000 | 14,000 | 196.61M / 57.34M | Full `v7`-exposure production training (~68 min on 5090) |
 
 The run directory contains `recipe.json`, `stage1.yaml`, `stage2.yaml`,
-`mix9s/`, `mix9svq/`, `model.bin.lz4` and `model.sha256`. To resume, repeat
-the same command with `--resume` and unchanged input files. The launcher
-rejects mismatched configurations and completed outputs. Keep the weights
-outside the repository. Verify the checksum and the target engine independently.
+`mix9s/`, `mix9svq/`, `model.bin.lz4` and `model.sha256`. To resume Stage 2,
+repeat the exact same command with `--resume`.
 
 ```bash
-OUT="$RUN/dv2-pilot"
+OUT="$RUN/5090-full"
 (cd "$OUT" && sha256sum -c model.sha256)
 "$ENGINE" bench --depth 3 --nnue "$OUT/model.bin.lz4"
 ```
 
 ## Implementation
 
-* [line_table.py](line_table.py) derives shorter contexts, reuses features,
-  and replays fixed-capacity graphs with fresh per-batch line IDs.
-* [fused_lines.py](fused_lines.py) implements the masked forward gather and
-  FP32 gradient scatter. PyTorch differentiates the linear and SiLU operations.
-* [bench_fused.py](bench_fused.py) tests both passes and alternates timings.
-  [Benchmark results and reproduction](../../../docs/LINE_FUSION.md) distinguish
-  the Mapping microbenchmark from the full S1 step.
-* [train_mix9svq.sh](../../scripts/train_mix9svq.sh) checks the final EMA,
-  passes S1 into S2 and runs the upstream binary exporter. The exporter uses
-  the original mapping to generate every line, independent of graph capture.
+* [preflight.py](preflight.py) enforces RTX 5090 / 5090 D v2 hardware,
+  anti-bubble efficiency, data-pipeline, and Linux `MemFree` checks.
+* [line_table.py](line_table.py) derives shorter contexts and reuses features.
+* [fused_lines.py](fused_lines.py) implements the Triton masked forward gather
+  and FP32 atomic backward scatter.
+* [train_mix9svq.sh](../../scripts/train_mix9svq.sh) runs `preflight.py`,
+  trains S1, validates the exact final S1 EMA, trains S2, and exports `.bin.lz4`.

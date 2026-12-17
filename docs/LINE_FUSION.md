@@ -4,7 +4,33 @@ This opt-in training experiment targets the standard 15×15 basicns mapping.
 It does not change the exported engine format. Keep the original trainer for
 official controls. These tests cover single-GPU S1, BF16, global batch 1024.
 
-## Results on 2026-12-16
+## Results on 2026-12-17 (`nsys` GPU Bubble Elimination: `BS=4096 + fused + reduce-overhead`)
+
+Nsight Systems (`nsys 2025.1.1`) tracing of the `BS=1024, graph=1, fused=0, dynamo=default`
+baseline on RTX 5090 (SM120, PyTorch 2.7.0+cu128) revealed that while `LineTable`
+hit its CUDA Graph 100% (`240/240`, active lines p50 = `30,971`), all un-graphed
+heads, FakeQuant, loss, and optimizer ops issued `973` kernels/step
+(`384 cuLaunchKernel` + `171 cudaLaunchKernel`), leaving **82.3% GPU bubble**
+(`9.32 ms` active vs `43.31 ms` idle per step).
+
+Switching to **`BS=4096 + MOMOKU_FUSE_LINES=1 + --dynamo_mode reduce-overhead`**
+cuts `cuLaunchKernel` by **4.3×** (`384 → 90/step`) and yields a **3.13×**
+end-to-end throughput gain on RTX 5090:
+
+| Stage & Config (RTX 5090) | Batch | `LineTable` | Inductor Mode | `it/s` | `samples/s` | Speedup | Full `v7`-Equiv Wall Time |
+|---|---:|---|---|---:|---:|---:|---:|
+| S1 Baseline (`Before`) | 1024 | `graph=1, fused=0` | `default` | 24.68 | 25,277 | 1.00× | 2.16 h (192k) |
+| S1 + `reduce-overhead` | 1024 | `graph=1, fused=0` | `reduce-overhead` | 42.04 | 43,053 | 1.70× | 1.27 h (192k) |
+| S1 `BS=4096` table | 4096 | `graph=0, fused=0` | `default` | 13.79 | 56,480 | 2.23× | 58.0 min (48k) |
+| S1 `BS=4096` fused | 4096 | `graph=0, fused=1` | `default` | 14.91 | 61,074 | 2.42× | 53.7 min (48k) |
+| S1 `BS=4096` table + `ro` | 4096 | `graph=0, fused=0` | `reduce-overhead` | 17.92 | 73,410 | 2.90× | 44.6 min (48k) |
+| **S1 `BS=4096` fused + `ro`** | **4096** | **`graph=0, fused=1`** | **`reduce-overhead`** | **19.30** | **79,073** | **3.13×** | **41.4 min (48k)** |
+| S2 VQ (KeOps) default | 4096 | `graph=0, fused=0` | `default` | 8.13 | 33,288 | — | 28.7 min (14k) |
+| **S2 VQ (KeOps) fused + `ro`** | **4096** | **`graph=0, fused=1`** | **`reduce-overhead`** | **8.89** | **36,403** | **1.09×** | **26.2 min (14k)** |
+
+This configuration is now enforced by [`training/models/mix9/preflight.py`](../training/models/mix9/preflight.py).
+
+## Results on 2026-12-16 (Historical `BS=1024` LineTable Micro-Study)
 
 The baseline already reuses line shapes. In each 512-step run, discard the
 first 64 steps and take the median of seven subsequent 64-step windows.

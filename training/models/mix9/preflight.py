@@ -1,0 +1,496 @@
+"""Fail-fast hardware, config, and efficiency preflight for Mix9s/VQ on RTX 5090 / 5090 D v2.
+
+This module is the single source of truth enforced by both:
+  - ``python -m training.models.mix9 train``
+  - ``training/scripts/train_mix9svq.sh`` (before Stage 1 starts)
+
+Any misconfiguration that would cause low GPU utilization (e.g., BS < 4096 launch
+bubbles, non-``reduce-overhead`` Inductor mode, unfused LineTable, auto-tuned
+data pipeline, wrong GPU, or Linux page-cache MemFree exhaustion) fails fast with
+an explicit diagnostic report instead of silently wasting GPU hours.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+import sys
+from typing import Mapping, Sequence
+
+import yaml
+
+
+class PreflightError(ValueError):
+    """Raised when a training plan violates safety or 5090/5090Dv2 efficiency rules."""
+
+
+@dataclass(frozen=True)
+class GpuProfile:
+    """Tested single-GPU software & host-memory profile for RTX 5090 / 5090 D v2."""
+
+    name: str
+    gpu_label: str
+    min_vram_gib: float
+    max_vram_gib: float
+    backend: str
+    vq: str
+    host_memory_budget: str
+    decoded_cache_bytes: str
+    data_cpu_budget: int
+    decode_workers: int
+    decode_chunk_batches: int = 4
+    ready_queue_batches: int = 32
+
+
+# Only RTX 5090 (32 GiB) and RTX 5090 D v2 (24 GiB) single-GPU training are maintained.
+PROFILES: dict[str, GpuProfile] = {
+    "5090": GpuProfile(
+        name="5090",
+        gpu_label="NVIDIA GeForce RTX 5090 (32 GiB)",
+        min_vram_gib=28.0,
+        max_vram_gib=36.0,
+        backend="fused",
+        vq="keops",
+        host_memory_budget="48GiB",
+        decoded_cache_bytes="36GiB",
+        data_cpu_budget=16,
+        decode_workers=8,
+    ),
+    "5090dv2": GpuProfile(
+        name="5090dv2",
+        gpu_label="NVIDIA GeForce RTX 5090 D v2 (24 GiB)",
+        min_vram_gib=20.0,
+        max_vram_gib=28.0,
+        backend="fused",
+        vq="triton",
+        host_memory_budget="20GiB",
+        decoded_cache_bytes="9GiB",
+        data_cpu_budget=10,
+        decode_workers=6,
+    ),
+}
+
+BACKENDS = ("table", "fused", "graph", "graph-fused")
+MIN_BATCH_SIZE = 4096
+MIN_DECODED_CACHE_GIB = 8.0
+MIN_MEMFREE_HEADROOM_GIB = 2.0
+FORBIDDEN_HOLDOUT_TOKENS = ("stc_tune_256", "ltc_validate_256")
+_SUPPORTED_GPU_RE = re.compile(r"rtx\s*5090", re.IGNORECASE)
+_SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgti]?i?b)?\s*$", re.IGNORECASE)
+
+
+def parse_size_gib(value) -> float:
+    """Parse a byte-size string like '36GiB', '9GB', or integer bytes into GiB."""
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid byte size: {value!r}")
+    if isinstance(value, (int, float)):
+        return float(value) / (1024 ** 3)
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid byte size: {value!r}")
+    m = _SIZE_RE.match(value)
+    if not m:
+        raise ValueError(f"Cannot parse byte size: {value!r}")
+    num = float(m.group(1))
+    unit = (m.group(2) or "b").lower()
+    factors = {
+        "b": 1.0 / (1024 ** 3),
+        "kb": 1e3 / (1024 ** 3),
+        "kib": 1024.0 / (1024 ** 3),
+        "mb": 1e6 / (1024 ** 3),
+        "mib": (1024.0 ** 2) / (1024 ** 3),
+        "gb": 1e9 / (1024 ** 3),
+        "gib": 1.0,
+        "tb": 1e12 / (1024 ** 3),
+        "tib": 1024.0,
+    }
+    if unit not in factors:
+        raise ValueError(f"Unsupported size unit in {value!r}")
+    return num * factors[unit]
+
+
+def read_linux_meminfo_gib(meminfo_path: Path = Path("/proc/meminfo")) -> dict[str, float] | None:
+    """Return MemFree/MemAvailable/MemTotal in GiB on Linux, or None if unavailable."""
+    if not meminfo_path.is_file():
+        return None
+    out: dict[str, float] = {}
+    for line in meminfo_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].rstrip(":") in ("MemTotal", "MemFree", "MemAvailable"):
+            key = parts[0].rstrip(":")
+            out[key] = int(parts[1]) / (1024.0 * 1024.0)  # kB -> GiB
+    return out or None
+
+
+def _parse_torch_major_minor(version_str: str) -> tuple[int, int] | None:
+    m = re.match(r"^\s*(\d+)\.(\d+)", str(version_str))
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+def _check_paths_safety(cfg: Mapping, stage_label: str, safety_errors: list[str],
+                        check_shards_exist: bool) -> None:
+    train_datas = list(cfg.get("train_datas") or [])
+    val_datas = list(cfg.get("val_datas") or [])
+    if not train_datas:
+        safety_errors.append(f"[{stage_label}] train_datas must be non-empty.")
+
+    norm_train = {os.path.normcase(os.path.normpath(str(p))) for p in train_datas}
+    norm_val = {os.path.normcase(os.path.normpath(str(p))) for p in val_datas}
+    overlap = sorted(norm_train & norm_val)
+    if overlap:
+        safety_errors.append(f"[{stage_label}] train_datas and val_datas overlap: {overlap}")
+
+    for path_str in train_datas + val_datas:
+        lower = str(path_str).lower()
+        for token in FORBIDDEN_HOLDOUT_TOKENS:
+            if token in lower:
+                safety_errors.append(
+                    f"[{stage_label}] Forbidden held-out evaluation path referenced: {path_str}"
+                )
+        if check_shards_exist:
+            folder = Path(path_str)
+            if not folder.is_dir() or not any(folder.glob("*.npz")):
+                safety_errors.append(f"[{stage_label}] No .npz shards found under {path_str}")
+
+
+def _validate_stage_config(
+    cfg: Mapping,
+    stage: int,
+    safety_errors: list[str],
+    efficiency_errors: list[str],
+    check_shards_exist: bool,
+) -> float:
+    """Validate one stage YAML config and return parsed decoded_cache_bytes in GiB (or 0)."""
+    label = f"stage{stage}"
+    expected_model = "mix9s" if stage == 1 else "mix9svq"
+    if cfg.get("model_type") != expected_model:
+        safety_errors.append(
+            f"[{label}] Expected model_type={expected_model!r}, got {cfg.get('model_type')!r}."
+        )
+
+    _check_paths_safety(cfg, label, safety_errors, check_shards_exist)
+
+    batch_size = cfg.get("batch_size")
+    if not isinstance(batch_size, int) or batch_size <= 0:
+        safety_errors.append(f"[{label}] Invalid batch_size={batch_size!r}.")
+    elif batch_size < MIN_BATCH_SIZE:
+        efficiency_errors.append(
+            f"[{label}] batch_size={batch_size} < {MIN_BATCH_SIZE}. On RTX 5090 / 5090 D v2, "
+            f"BS<4096 causes severe CUDA kernel launch bubbles (82% idle at BS=1024 vs 3.13x "
+            f"throughput at BS=4096). Use BS>=4096."
+        )
+
+    iterations = cfg.get("iterations")
+    save_interval = cfg.get("save_interval")
+    if not isinstance(iterations, int) or iterations <= 0:
+        safety_errors.append(f"[{label}] Invalid iterations={iterations!r}.")
+    elif not isinstance(save_interval, int) or save_interval <= 0 or iterations % save_interval != 0:
+        safety_errors.append(
+            f"[{label}] iterations ({iterations}) must be a positive multiple of "
+            f"save_interval ({save_interval}) so the final EMA checkpoint is saved."
+        )
+
+    ema_decay = cfg.get("ema_decay")
+    if not isinstance(ema_decay, (int, float)) or not (0.0 < float(ema_decay) < 1.0):
+        safety_errors.append(f"[{label}] ema_decay must be in (0, 1), got {ema_decay!r}.")
+
+    # Dataset & pipeline checks (PITFALLS.md 2.2)
+    dataset_type = cfg.get("dataset_type")
+    num_worker = cfg.get("num_worker", 0)
+    if dataset_type == "batched_katago_numpy" and num_worker != 0:
+        safety_errors.append(
+            f"[{label}] num_worker={num_worker} is forbidden with batched_katago_numpy "
+            f"(causes worker thrashing/corruption; must be 0)."
+        )
+
+    ds_args = cfg.get("dataset_args") or {}
+    if ds_args.get("apply_symmetry") is not True:
+        efficiency_errors.append(
+            f"[{label}] dataset_args.apply_symmetry must be true (D4 8-symmetry augmentation)."
+        )
+    if cfg.get("val_datas"):
+        val_args = cfg.get("val_dataset_args") or {}
+        if val_args.get("apply_symmetry") is not False:
+            safety_errors.append(
+                f"[{label}] val_dataset_args.apply_symmetry must be false for deterministic validation."
+            )
+
+    prefetch = cfg.get("cuda_prefetch_batches", 0)
+    if not isinstance(prefetch, int) or prefetch < 1:
+        efficiency_errors.append(
+            f"[{label}] cuda_prefetch_batches={prefetch!r} must be >= 1 to hide H2D transfer."
+        )
+
+    cache_gib = 0.0
+    dp = cfg.get("data_pipeline")
+    if not isinstance(dp, Mapping) or dp.get("adaptation") != "manual":
+        efficiency_errors.append(
+            f"[{label}] data_pipeline.adaptation must be 'manual' with explicit cache/workers "
+            f"(empty or auto-adapted pipeline starves RTX 5090 / 5090 D v2)."
+        )
+    else:
+        adv = dp.get("advanced") if isinstance(dp.get("advanced"), Mapping) else {}
+        raw_cache = adv.get("decoded_cache_bytes")
+        if raw_cache is None:
+            efficiency_errors.append(
+                f"[{label}] data_pipeline.advanced.decoded_cache_bytes must be set (>= {MIN_DECODED_CACHE_GIB:.0f}GiB)."
+            )
+        else:
+            try:
+                cache_gib = parse_size_gib(raw_cache)
+            except ValueError as exc:
+                safety_errors.append(f"[{label}] {exc}")
+            else:
+                if cache_gib < MIN_DECODED_CACHE_GIB:
+                    efficiency_errors.append(
+                        f"[{label}] decoded_cache_bytes={raw_cache} ({cache_gib:.1f} GiB) < "
+                        f"{MIN_DECODED_CACHE_GIB:.0f} GiB minimum."
+                    )
+        decode_workers = adv.get("decode_workers", 0)
+        if not isinstance(decode_workers, int) or decode_workers < 4:
+            efficiency_errors.append(
+                f"[{label}] data_pipeline.advanced.decode_workers={decode_workers!r} must be >= 4."
+            )
+        if adv.get("pin_memory") is not True:
+            efficiency_errors.append(
+                f"[{label}] data_pipeline.advanced.pin_memory must be true."
+            )
+
+    if stage == 2:
+        margs = cfg.get("model_args") or {}
+        if margs.get("codebook_size") != 65536:
+            safety_errors.append(
+                f"[{label}] Mix9sVQ codebook_size must be 65536, got {margs.get('codebook_size')!r}."
+            )
+        for flag in ("rotation_trick", "kmeans_init", "ema_update"):
+            if margs.get(flag) is not True:
+                safety_errors.append(f"[{label}] Mix9sVQ model_args.{flag} must be true.")
+
+    return cache_gib
+
+
+def validate_training_plan(
+    stage1_cfg: Mapping,
+    stage2_cfg: Mapping | None,
+    env: Mapping[str, str],
+    *,
+    profile: str | None = None,
+    stage1_only: bool = False,
+    check_shards_exist: bool = False,
+    gpu_info: Mapping | None = None,
+    meminfo_gib: Mapping[str, float] | None = None,
+    allow_inefficient: bool = False,
+) -> list[str]:
+    """Validate configs, launch env, GPU hardware, and Linux MemFree.
+
+    Raises ``PreflightError`` on any safety violation, and on any efficiency
+    violation unless ``allow_inefficient=True`` (in which case efficiency
+    warnings are returned as a list of strings).
+    """
+    safety_errors: list[str] = []
+    efficiency_errors: list[str] = []
+
+    if profile is not None and profile not in PROFILES:
+        safety_errors.append(
+            f"Unsupported profile {profile!r}. Only RTX 5090 / 5090 D v2 profiles are maintained: "
+            f"{sorted(PROFILES)}."
+        )
+
+    num_procs = str(env.get("NUM_PROCESSES", "1"))
+    if num_procs != "1":
+        efficiency_errors.append(
+            f"NUM_PROCESSES={num_procs!r} is unsupported. Only single-GPU RTX 5090 / 5090 D v2 "
+            f"(NUM_PROCESSES=1) is maintained."
+        )
+
+    dynamo_backend = str(env.get("DYNAMO_BACKEND", "inductor"))
+    if dynamo_backend != "inductor":
+        efficiency_errors.append(
+            f"DYNAMO_BACKEND={dynamo_backend!r} must be 'inductor' (eager/no loses >2x throughput)."
+        )
+
+    s1_mode = str(env.get("STAGE1_DYNAMO_MODE", ""))
+    if s1_mode != "reduce-overhead":
+        efficiency_errors.append(
+            f"STAGE1_DYNAMO_MODE={s1_mode!r} must be 'reduce-overhead' "
+            f"(default leaves heads un-graphed with ~384 cuLaunchKernel/step; max-autotune stalls startup)."
+        )
+
+    if not stage1_only:
+        s2_mode = str(env.get("STAGE2_DYNAMO_MODE", ""))
+        if s2_mode != "reduce-overhead":
+            efficiency_errors.append(
+                f"STAGE2_DYNAMO_MODE={s2_mode!r} must be 'reduce-overhead'."
+            )
+
+    fuse_lines = str(env.get("MOMOKU_FUSE_LINES", "0"))
+    if fuse_lines != "1":
+        efficiency_errors.append(
+            f"MOMOKU_FUSE_LINES={fuse_lines!r} must be '1' (Triton fused gather/scatter gives +9% free throughput)."
+        )
+
+    cache_gib = _validate_stage_config(stage1_cfg, 1, safety_errors, efficiency_errors, check_shards_exist)
+    s1_bs = stage1_cfg.get("batch_size")
+
+    if not stage1_only:
+        if stage2_cfg is None:
+            safety_errors.append("Stage 2 config is required unless STAGE1_ONLY=1.")
+        else:
+            c2 = _validate_stage_config(stage2_cfg, 2, safety_errors, efficiency_errors, check_shards_exist)
+            cache_gib = max(cache_gib, c2)
+            s2_bs = stage2_cfg.get("batch_size")
+            if isinstance(s1_bs, int) and isinstance(s2_bs, int) and s1_bs != s2_bs:
+                safety_errors.append(
+                    f"Stage 1 batch_size ({s1_bs}) != Stage 2 batch_size ({s2_bs})."
+                )
+
+    graph_lines = str(env.get("MOMOKU_GRAPH_LINES", "0"))
+    if graph_lines == "1" and isinstance(s1_bs, int) and s1_bs != 1024:
+        efficiency_errors.append(
+            f"MOMOKU_GRAPH_LINES=1 is a silent no-op at batch_size={s1_bs} "
+            f"(LineTable graph capture is hardcoded to BS=1024). Set MOMOKU_GRAPH_LINES=0."
+        )
+
+    # Hardware validation (when live CUDA info is supplied)
+    if gpu_info is not None:
+        if not gpu_info.get("cuda_available"):
+            safety_errors.append("CUDA is not available. Mix9 training requires an RTX 5090 or RTX 5090 D v2 GPU.")
+        else:
+            gpu_name = str(gpu_info.get("name", ""))
+            vram_gib = float(gpu_info.get("vram_gib", 0.0))
+            cc = tuple(gpu_info.get("compute_capability", (0, 0)))
+            if not _SUPPORTED_GPU_RE.search(gpu_name):
+                efficiency_errors.append(
+                    f"Unsupported GPU {gpu_name!r} ({vram_gib:.1f} GiB). "
+                    f"This training facility only maintains RTX 5090 and RTX 5090 D v2."
+                )
+            elif cc and cc[0] != 12:
+                efficiency_errors.append(
+                    f"Unexpected compute capability SM {cc[0]}.{cc[1]} on {gpu_name!r} (expected SM 12.x)."
+                )
+
+            if profile in PROFILES:
+                prof = PROFILES[profile]
+                if not (prof.min_vram_gib <= vram_gib <= prof.max_vram_gib):
+                    safety_errors.append(
+                        f"Profile {profile!r} expects {prof.gpu_label} "
+                        f"({prof.min_vram_gib:.0f}-{prof.max_vram_gib:.0f} GiB VRAM), "
+                        f"but detected {gpu_name!r} ({vram_gib:.1f} GiB). "
+                        f"Use the matching --profile to prevent host RAM / VRAM OOM."
+                    )
+
+            # Check known SM120 + torch<2.8 Triton VQ compilation failure
+            if not stage1_only and stage2_cfg is not None:
+                accel_vq = bool((stage2_cfg.get("model_args") or {}).get("accelerated_search", False))
+                ver = _parse_torch_major_minor(str(gpu_info.get("torch_version", "")))
+                if accel_vq and ver is not None and ver < (2, 8) and cc and cc[0] >= 12:
+                    safety_errors.append(
+                        f"Stage 2 accelerated_search=true (Triton VQ) fails on SM {cc[0]}.{cc[1]} "
+                        f"with PyTorch {gpu_info.get('torch_version')}. Use --vq keops or PyTorch >= 2.8."
+                    )
+
+    # Linux MemFree check (pytorch-nnue-trainer checks MemFree, NOT MemAvailable!)
+    if meminfo_gib is not None and cache_gib > 0.0:
+        mem_free = meminfo_gib.get("MemFree")
+        mem_avail = meminfo_gib.get("MemAvailable")
+        required_free = cache_gib + MIN_MEMFREE_HEADROOM_GIB
+        if mem_free is not None and mem_free < required_free:
+            avail_note = f", MemAvailable={mem_avail:.1f} GiB" if mem_avail is not None else ""
+            safety_errors.append(
+                f"Insufficient Linux MemFree ({mem_free:.1f} GiB < {required_free:.1f} GiB needed "
+                f"for decoded_cache_bytes={cache_gib:.1f} GiB + {MIN_MEMFREE_HEADROOM_GIB:.0f} GiB headroom"
+                f"{avail_note}). pytorch-nnue-trainer inspects MemFree and will crash with "
+                f"PipelineCapacityError. Drop page cache first: sync && echo 3 > /proc/sys/vm/drop_caches"
+            )
+
+    if safety_errors or (efficiency_errors and not allow_inefficient):
+        lines = ["MIX9 PREFLIGHT FAILED — refusing to launch misconfigured or inefficient training:"]
+        for err in safety_errors:
+            lines.append(f"  [FATAL] {err}")
+        for err in efficiency_errors:
+            lines.append(f"  [INEFFICIENT] {err}")
+        if efficiency_errors and not safety_errors:
+            lines.append(
+                "  Set MOMOKU_ALLOW_INEFFICIENT=1 (or --allow-inefficient) ONLY for intentional profiling/ablations."
+            )
+        raise PreflightError("\n".join(lines))
+
+    return efficiency_errors
+
+
+def probe_cuda_hardware() -> dict:
+    """Inspect active CUDA device 0 via PyTorch."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return {"cuda_available": False, "torch_version": torch.__version__}
+    props = torch.cuda.get_device_properties(0)
+    return {
+        "cuda_available": True,
+        "name": props.name,
+        "vram_gib": props.total_memory / (1024.0 ** 3),
+        "compute_capability": (props.major, props.minor),
+        "torch_version": torch.__version__,
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Validate Mix9s/VQ 5090/5090Dv2 config & runtime efficiency.")
+    p.add_argument("--stage1", type=Path, required=True)
+    p.add_argument("--stage2", type=Path)
+    p.add_argument("--profile", choices=sorted(PROFILES))
+    p.add_argument("--stage1-only", action="store_true")
+    p.add_argument("--check-shards", action="store_true")
+    p.add_argument("--skip-hardware", action="store_true")
+    p.add_argument("--allow-inefficient", action="store_true")
+    args = p.parse_args(argv)
+
+    env = os.environ
+    stage1_only = args.stage1_only or env.get("STAGE1_ONLY") == "1"
+    allow_inefficient = args.allow_inefficient or env.get("MOMOKU_ALLOW_INEFFICIENT") == "1"
+    profile = args.profile or env.get("MOMOKU_GPU_PROFILE") or None
+    skip_hw = args.skip_hardware or env.get("MOMOKU_SKIP_HARDWARE_CHECK") == "1"
+
+    s1 = yaml.safe_load(args.stage1.read_text(encoding="utf-8"))
+    s2 = yaml.safe_load(args.stage2.read_text(encoding="utf-8")) if (args.stage2 and not stage1_only) else None
+    gpu_info = None if skip_hw else probe_cuda_hardware()
+    meminfo = None if skip_hw else read_linux_meminfo_gib()
+
+    try:
+        warnings = validate_training_plan(
+            s1,
+            s2,
+            env,
+            profile=profile,
+            stage1_only=stage1_only,
+            check_shards_exist=args.check_shards,
+            gpu_info=gpu_info,
+            meminfo_gib=meminfo,
+            allow_inefficient=allow_inefficient,
+        )
+    except PreflightError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    for w in warnings:
+        print(f"[PREFLIGHT WARNING] {w}", file=sys.stderr)
+    hw_desc = (
+        f"{gpu_info['name']} ({gpu_info['vram_gib']:.1f} GiB, torch {gpu_info['torch_version']})"
+        if gpu_info and gpu_info.get("cuda_available")
+        else "hardware check skipped"
+    )
+    print(
+        f"[PREFLIGHT OK] profile={profile or 'auto'} BS={s1['batch_size']} "
+        f"dynamo={env.get('DYNAMO_BACKEND','inductor')}/{env.get('STAGE1_DYNAMO_MODE')} "
+        f"fused={env.get('MOMOKU_FUSE_LINES')} graph={env.get('MOMOKU_GRAPH_LINES','0')} | {hw_desc}",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

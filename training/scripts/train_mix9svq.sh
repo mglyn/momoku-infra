@@ -2,10 +2,11 @@
 set -euo pipefail
 
 # End-to-end Stage 1 (Mix9s) -> Stage 2 (Mix9sVQ) -> .bin.lz4 export launcher.
-# Supports both single-GPU (NUM_PROCESSES=1) and multi-GPU DDP (e.g. NUM_PROCESSES=4).
+# Maintained strictly for single-GPU RTX 5090 / RTX 5090 D v2 training.
+# Runs fail-fast efficiency, hardware, and MemFree preflight before Stage 1.
 #
 # Usage:
-#   TRAINER_DIR=/path/to/pytorch-nnue-trainer NUM_PROCESSES=4 \
+#   TRAINER_DIR=/path/to/pytorch-nnue-trainer MOMOKU_GPU_PROFILE=5090 \
 #   STAGE1_CFG=... STAGE2_CFG=... OUT_WEIGHT=... bash training/scripts/train_mix9svq.sh
 
 : "${TRAINER_DIR:?Set TRAINER_DIR}"
@@ -18,6 +19,9 @@ if [[ "$STAGE1_ONLY" == 1 && -n "${STAGE1_IMPORT:-}" ]]; then
   exit 1
 fi
 : "${OUT_WEIGHT:?Set OUT_WEIGHT (output .bin.lz4 path)}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INFRA_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 # Resolve all caller-supplied paths to absolute paths BEFORE changing directories
 STAGE1_CFG="$(realpath "$STAGE1_CFG")"
@@ -32,19 +36,38 @@ fi
 
 NUM_PROCESSES="${NUM_PROCESSES:-1}"
 DYNAMO_BACKEND="${DYNAMO_BACKEND:-inductor}"
-STAGE1_DYNAMO_MODE="${STAGE1_DYNAMO_MODE:-max-autotune}"
-STAGE2_DYNAMO_MODE="${STAGE2_DYNAMO_MODE:-default}"
+STAGE1_DYNAMO_MODE="${STAGE1_DYNAMO_MODE:-reduce-overhead}"
+STAGE2_DYNAMO_MODE="${STAGE2_DYNAMO_MODE:-reduce-overhead}"
+MOMOKU_FUSE_LINES="${MOMOKU_FUSE_LINES:-1}"
+MOMOKU_GRAPH_LINES="${MOMOKU_GRAPH_LINES:-0}"
+MOMOKU_ALLOW_INEFFICIENT="${MOMOKU_ALLOW_INEFFICIENT:-0}"
+MOMOKU_SKIP_HARDWARE_CHECK="${MOMOKU_SKIP_HARDWARE_CHECK:-0}"
 RESUME_STAGE2="${RESUME_STAGE2:-0}"
 ALLOW_NONFINAL_EMA="${ALLOW_NONFINAL_EMA:-0}"
 CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+
+export NUM_PROCESSES DYNAMO_BACKEND STAGE1_DYNAMO_MODE STAGE2_DYNAMO_MODE
+export STAGE1_ONLY MOMOKU_FUSE_LINES MOMOKU_GRAPH_LINES MOMOKU_ALLOW_INEFFICIENT
+export MOMOKU_SKIP_HARDWARE_CHECK
 export CUDA_HOME
 export CUDA_PATH="$CUDA_HOME"
 export LIBRARY_PATH="$CUDA_HOME/lib64:${LIBRARY_PATH:-}"
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
+export PYTHONPATH="${INFRA_ROOT}:${TRAINER_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 
 cd "$TRAINER_DIR"
 VENV_PY="$TRAINER_DIR/.venv/bin/python"
 VENV_ACC="$TRAINER_DIR/.venv/bin/accelerate"
+
+# Mandatory fail-fast 5090 / 5090 D v2 efficiency, GPU, and MemFree preflight
+PREFLIGHT_ARGS=(--stage1 "$STAGE1_CFG" --stage2 "$STAGE2_CFG" --check-shards)
+if [[ "$STAGE1_ONLY" == 1 ]]; then
+  PREFLIGHT_ARGS+=(--stage1-only)
+fi
+if [[ -n "${MOMOKU_GPU_PROFILE:-}" ]]; then
+  PREFLIGHT_ARGS+=(--profile "$MOMOKU_GPU_PROFILE")
+fi
+"$VENV_PY" -m training.models.mix9.preflight "${PREFLIGHT_ARGS[@]}"
 
 find_stage_ema_ckpt() {
   local cfg_path="$1"
@@ -151,7 +174,9 @@ PY
 }
 
 # Pre-flight Stage 2 clean-rundir check BEFORE spending GPU time on Stage 1
-check_stage2_clean_rundir "$STAGE2_CFG" "$RESUME_STAGE2"
+if [[ "$STAGE1_ONLY" != 1 ]]; then
+  check_stage2_clean_rundir "$STAGE2_CFG" "$RESUME_STAGE2"
+fi
 
 if [[ -n "${STAGE1_IMPORT:-}" ]]; then
   "$VENV_PY" - "$STAGE1_CFG" "$STAGE1_IMPORT" <<'PY'
@@ -170,7 +195,7 @@ model.load_state_dict(state, strict=True)
 PY
   STAGE1_CKPT="$STAGE1_IMPORT"
 else
-  echo "=== Stage 1: Mix9s (num_processes=${NUM_PROCESSES}, backend=${DYNAMO_BACKEND}/${STAGE1_DYNAMO_MODE}) ==="
+  echo "=== Stage 1: Mix9s (num_processes=${NUM_PROCESSES}, backend=${DYNAMO_BACKEND}/${STAGE1_DYNAMO_MODE}, fused=${MOMOKU_FUSE_LINES}, graph=${MOMOKU_GRAPH_LINES}) ==="
   "$VENV_ACC" launch --mixed_precision bf16 \
     --num_processes "$NUM_PROCESSES" --num_machines 1 \
     --dynamo_backend "$DYNAMO_BACKEND" --dynamo_mode "$STAGE1_DYNAMO_MODE" \
@@ -185,7 +210,7 @@ fi
 
 check_stage2_clean_rundir "$STAGE2_CFG" "$RESUME_STAGE2"
 
-echo "=== Stage 2: Mix9sVQ (num_processes=${NUM_PROCESSES}, backend=${DYNAMO_BACKEND}/${STAGE2_DYNAMO_MODE}) ==="
+echo "=== Stage 2: Mix9sVQ (num_processes=${NUM_PROCESSES}, backend=${DYNAMO_BACKEND}/${STAGE2_DYNAMO_MODE}, fused=${MOMOKU_FUSE_LINES}, graph=${MOMOKU_GRAPH_LINES}) ==="
 "$VENV_ACC" launch --mixed_precision bf16 \
   --num_processes "$NUM_PROCESSES" --num_machines 1 \
   --dynamo_backend "$DYNAMO_BACKEND" --dynamo_mode "$STAGE2_DYNAMO_MODE" \
