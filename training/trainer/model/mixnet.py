@@ -676,6 +676,7 @@ class Mix9sNet(QuantizedHeadMixin, TraceableModel):
         table = self._get_line_table(device)
         if codes is None:
             codes = table.encode_board(data["board_input"])
+        vq_data = data if "line_encoding" in data else {**data, "line_encoding": codes}
         if table.fused and codes.is_cuda and "_trace" not in self.__dict__:
             is_s1 = type(self).do_unique_feature_quantization is Mix9sNet.do_unique_feature_quantization
             f1, u1, inv1, f2, u2, inv2 = table.dual_unique_features(
@@ -685,7 +686,7 @@ class Mix9sNet(QuantizedHeadMixin, TraceableModel):
                 aux_losses, aux_outputs = {}, {}
             else:
                 f1, f2, aux_losses, aux_outputs = self.do_unique_feature_quantization(
-                    f1, u1, inv1, f2, u2, inv2, data, codes.shape
+                    f1, u1, inv1, f2, u2, inv2, vq_data, codes.shape
                 )
                 f1 = fake_quant(torch.clamp(f1, min=-16, max=511 / 32), scale=32, num_bits=16)
                 f2 = fake_quant(torch.clamp(f2, min=-16, max=511 / 32), scale=32, num_bits=16)
@@ -696,7 +697,6 @@ class Mix9sNet(QuantizedHeadMixin, TraceableModel):
         feature = self._lookup_lines(codes)
         self._trace("feature.directional", feature)
         feature = torch.clamp(feature, min=-511 / 32, max=511 / 32)  # [-511/32,511/32]
-        vq_data = data if "line_encoding" in data else {**data, "line_encoding": codes}
         feature, aux_losses, aux_outputs = self.do_feature_quantization(feature, vq_data)
         feature = torch.clamp(feature, min=-16, max=511 / 32)  # [-512/32,511/32]
         feature = fake_quant(feature, scale=32, num_bits=16)  # int16, scale=32, [-16,511/32]

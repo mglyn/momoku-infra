@@ -158,8 +158,8 @@ def _exact_fp32_l2_argmin(x: torch.Tensor, cb: torch.Tensor, chunk_size: int = 2
     return out
 
 
-def check_chunked_triton_vq(num_queries: int = 85000, dim: int = 64, codebook_size: int = 65536, *, check_flash: bool = True) -> dict:
-    """Verify chunked Triton VQ & SM80+ Flash-VQ (>65,536 queries) match exact FP32 Euclidean argmin."""
+def check_chunked_triton_vq(num_queries: int = 85003, dim: int = 64, codebook_size: int = 65536, *, check_flash: bool = True) -> dict:
+    """Verify chunked Triton VQ & SM80+ Flash-VQ (>65,536 queries, U % 8 != 0) match exact FP32 Euclidean argmin."""
     from model.ops.vector_quantization import accelerated_l2_argmin
 
     torch.manual_seed(20261217)
@@ -174,12 +174,13 @@ def check_chunked_triton_vq(num_queries: int = 85000, dim: int = 64, codebook_si
     res = {"chunked_vq_pass": True, "num_queries": num_queries, "triton_mismatches": mismatches}
     if check_flash:
         idx_flash = flash_vq_l2_argmin(x, cb)
-        if idx_flash is not None:
-            flash_mm = int((idx_flash != idx_ref).sum().item())
-            assert flash_mm == 0, f"Flash-VQ mismatch vs exact FP32: {flash_mm}/{num_queries}"
-            res["flash_vq_mismatches"] = flash_mm
-        else:
-            res["flash_vq_mismatches"] = None
+        assert idx_flash is not None, (
+            "Flash-VQ was requested (--vq flash) but flash_vq_l2_argmin returned None "
+            "(missing nvcc or compilation failed). Install `cuda-toolkit[nvcc]` or set MOMOKU_NVCC."
+        )
+        flash_mm = int((idx_flash != idx_ref).sum().item())
+        assert flash_mm == 0, f"Flash-VQ mismatch vs exact FP32: {flash_mm}/{num_queries}"
+        res["flash_vq_mismatches"] = flash_mm
     return res
 
 

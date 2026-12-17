@@ -120,6 +120,15 @@ if [[ "$CPU_ONLY" == 1 ]]; then
 else
   echo "[setup_env] Installing PyTorch ${TORCH_VERSION}+${TORCH_CUDA_TAG} from ${PYTORCH_INDEX_URL}..."
   install_pkgs "torch==${TORCH_VERSION}+${TORCH_CUDA_TAG}" --index-url "$PYTORCH_INDEX_URL"
+  CTK_VER="$("$PY" -c 'import importlib.metadata as m; print(m.version("cuda-toolkit"))' 2>/dev/null || true)"
+  if [[ -n "$CTK_VER" ]]; then
+    echo "[setup_env] Installing cuda-toolkit[nvcc]==${CTK_VER} for SM80+ Flash-VQ..."
+    NVCC_ARGS=("cuda-toolkit[nvcc]==${CTK_VER}")
+    if [[ -n "${PIP_INDEX_URL:-}" ]]; then
+      NVCC_ARGS+=(-i "$PIP_INDEX_URL")
+    fi
+    install_pkgs "${NVCC_ARGS[@]}"
+  fi
 fi
 
 echo "[setup_env] Installing trainer & infra requirements from ${REQ_FILE}..."
@@ -156,7 +165,7 @@ cat > "$VENV_DIR/env.sh" <<EOF
 export MOMOKU_INFRA_ROOT="$REPO_ROOT"
 export TRAINER_DIR="$TRAINER_DIR"
 export MOMOKU_TRAINER_PYTHON="$PY"
-export PATH="$VENV_DIR/bin:\$PATH"
+export PATH="$VENV_DIR/bin${CU13_HOME:+:$CU13_HOME/bin}:\$PATH"
 export PYTHONPATH="$REPO_ROOT:$TRAINER_DIR\${PYTHONPATH:+:\$PYTHONPATH}"
 export OMP_NUM_THREADS="\${OMP_NUM_THREADS:-2}"
 export OPENBLAS_NUM_THREADS="\${OPENBLAS_NUM_THREADS:-1}"

@@ -20,7 +20,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import sysconfig
 import threading
+import warnings
 
 import torch
 
@@ -187,6 +189,7 @@ __global__ void __launch_bounds__(256, 2) flash_vq_mma_top2_bm256_fp32refine(
     }
 
     const int grp_base = group << 2;
+    const uint32_t grp_mask = 0xFu << grp_base;
     #pragma unroll
     for (int s = 0; s < 4; ++s) {
         int r = rows[s];
@@ -194,14 +197,15 @@ __global__ void __launch_bounds__(256, 2) flash_vq_mma_top2_bm256_fp32refine(
         int32_t my_i1 = b1_i[s];
         float best_dist = FLT_MAX;
         int32_t best_idx = 0;
-        const float* qr = (r < U) ? &Qf[(size_t)r * D] : nullptr;
-        // Exact FP32 squared-L2 refinement over all 8 per-lane Top-2 candidates
-        // (zero inner-loop overhead; guarantees exact FP32 argmin even on 3+-way FP16 near-ties).
-        #pragma unroll
-        for (int kl = 0; kl < 4; ++kl) {
-            int32_t c0 = __shfl_sync(0xffffffff, my_i0, grp_base + kl);
-            int32_t c1 = __shfl_sync(0xffffffff, my_i1, grp_base + kl);
-            if (r < U) {
+        if (r < U) {
+            const float* qr = &Qf[(size_t)r * D];
+            // Exact FP32 squared-L2 refinement over all 8 per-lane Top-2 candidates.
+            // All 4 lanes in grp_mask share identical r, keeping shuffles warp-convergent
+            // under SM >= 70 independent thread scheduling even when U % 8 != 0.
+            #pragma unroll
+            for (int kl = 0; kl < 4; ++kl) {
+                int32_t c0 = __shfl_sync(grp_mask, my_i0, grp_base + kl);
+                int32_t c1 = __shfl_sync(grp_mask, my_i1, grp_base + kl);
                 if (c0 < 0 || c0 >= K) c0 = 0;
                 if (c1 < 0 || c1 >= K) c1 = c0;
                 const float* e0 = &Ef[(size_t)c0 * D];
@@ -215,10 +219,10 @@ __global__ void __launch_bounds__(256, 2) flash_vq_mma_top2_bm256_fp32refine(
                     d0 += a * a;
                     d1 += b * b;
                 }
-                d0 += __shfl_xor_sync(0xffffffff, d0, 1);
-                d0 += __shfl_xor_sync(0xffffffff, d0, 2);
-                d1 += __shfl_xor_sync(0xffffffff, d1, 1);
-                d1 += __shfl_xor_sync(0xffffffff, d1, 2);
+                d0 += __shfl_xor_sync(grp_mask, d0, 1);
+                d0 += __shfl_xor_sync(grp_mask, d0, 2);
+                d1 += __shfl_xor_sync(grp_mask, d1, 1);
+                d1 += __shfl_xor_sync(grp_mask, d1, 2);
                 if (d0 < best_dist || (d0 == best_dist && c0 < best_idx)) {
                     best_dist = d0;
                     best_idx = c0;
@@ -228,9 +232,9 @@ __global__ void __launch_bounds__(256, 2) flash_vq_mma_top2_bm256_fp32refine(
                     best_idx = c1;
                 }
             }
-        }
-        if (r < U && tid_in_grp == 0) {
-            out_best[r] = (int64_t)best_idx;
+            if (tid_in_grp == 0) {
+                out_best[r] = (int64_t)best_idx;
+            }
         }
     }
 }
@@ -254,6 +258,19 @@ extern "C" int launch_flash_vq_mma_bm256(
 
 _LIB_LOCK = threading.Lock()
 _LIB_CACHE: dict[tuple[int, int], ctypes.CDLL | None] = {}
+_FALLBACK_WARNED = False
+
+
+def _warn_fallback_once(reason: str) -> None:
+    global _FALLBACK_WARNED
+    if not _FALLBACK_WARNED:
+        _FALLBACK_WARNED = True
+        warnings.warn(
+            f"[Flash-VQ] Falling back to chunked Triton VQ ({reason}). "
+            "Install `cuda-toolkit[nvcc]` or set MOMOKU_NVCC=/path/to/nvcc to enable SM80+ Flash-VQ.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
 
 
 def _find_nvcc() -> str | None:
@@ -266,12 +283,23 @@ def _find_nvcc() -> str | None:
     if found:
         candidates.append(found)
     candidates.append(str(Path(sys.prefix) / "bin" / "nvcc"))
+    # Scan venv site-packages (e.g. `cuda-toolkit[nvcc]` installs nvidia/cu13/bin/nvcc)
+    seen_dirs: set[str] = set()
+    for scheme_key in ("purelib", "platlib"):
+        sp = sysconfig.get_path(scheme_key)
+        if sp and sp not in seen_dirs:
+            seen_dirs.add(sp)
+            candidates.append(str(Path(sp) / "nvidia" / "cu13" / "bin" / "nvcc"))
+            candidates.extend(
+                sorted(glob.glob(str(Path(sp) / "nvidia" / "cu*" / "bin" / "nvcc")), reverse=True)
+            )
     try:
         import importlib.util
-        spec = importlib.util.find_spec("nvidia.cuda_nvcc")
-        if spec and spec.submodule_search_locations:
-            for loc in spec.submodule_search_locations:
-                candidates.append(str(Path(loc) / "bin" / "nvcc"))
+        for mod_name in ("nvidia.cu13", "nvidia.cuda_nvcc"):
+            spec = importlib.util.find_spec(mod_name)
+            if spec and spec.submodule_search_locations:
+                for loc in spec.submodule_search_locations:
+                    candidates.append(str(Path(loc) / "bin" / "nvcc"))
     except Exception:
         pass
     candidates.append("/usr/local/cuda/bin/nvcc")
@@ -293,6 +321,7 @@ def _get_lib(device: torch.device) -> ctypes.CDLL | None:
             return _LIB_CACHE[cc]
         nvcc = _find_nvcc()
         if nvcc is None:
+            _warn_fallback_once("nvcc not found in MOMOKU_NVCC, CUDA_HOME, PATH, or site-packages/nvidia/cu*")
             _LIB_CACHE[cc] = None
             return None
         arch = f"sm_{cc[0]}{cc[1]}"
@@ -304,28 +333,32 @@ def _get_lib(device: torch.device) -> ctypes.CDLL | None:
             cu_path = cache_dir / f"flash_vq_{arch}_{src_hash}.cu"
             tmp_so = cache_dir / f"libflash_vq_{arch}_{src_hash}.{os.getpid()}.tmp.so"
             cu_path.write_text(_CUDA_SOURCE, encoding="utf-8")
+            nvcc_cmd = [
+                nvcc,
+                "-shared",
+                "-Xcompiler",
+                "-fPIC",
+                f"-arch={arch}",
+                "-O3",
+                "--use_fast_math",
+            ]
+            nvcc_inc = Path(nvcc).resolve().parent.parent / "include"
+            if (nvcc_inc / "cuda_fp16.h").is_file():
+                nvcc_cmd.append(f"-I{nvcc_inc}")
+            nvcc_cmd.extend([str(cu_path), "-o", str(tmp_so)])
             try:
                 subprocess.run(
-                    [
-                        nvcc,
-                        "-shared",
-                        "-Xcompiler",
-                        "-fPIC",
-                        f"-arch={arch}",
-                        "-O3",
-                        "--use_fast_math",
-                        str(cu_path),
-                        "-o",
-                        str(tmp_so),
-                    ],
+                    nvcc_cmd,
                     check=True,
                     capture_output=True,
                     text=True,
                 )
                 os.replace(tmp_so, so_path)
-            except (OSError, subprocess.CalledProcessError):
+            except (OSError, subprocess.CalledProcessError) as exc:
                 if tmp_so.exists():
                     tmp_so.unlink(missing_ok=True)
+                detail = getattr(exc, "stderr", "") or str(exc)
+                _warn_fallback_once(f"nvcc compile failed ({nvcc}): {detail.strip()[:240]}")
                 _LIB_CACHE[cc] = None
                 return None
         lib = ctypes.CDLL(str(so_path))
