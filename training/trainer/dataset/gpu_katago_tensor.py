@@ -1,10 +1,13 @@
-"""GPU-resident (with pinned-RAM fallback) compact KataGo NPZ dataset for 15x15 Freestyle.
+"""GPU-resident (with pinned-staging RAM fallback) compact KataGo NPZ dataset for 15x15 Freestyle.
 
 Eliminates Python GIL contention, per-step zlib decompression, CPU ``np.unpackbits``,
 CPU D4 symmetry transforms, and per-step H2D PCIe traffic by storing the entire dataset
 in lossless compact form (521 B/row: 6.26 GiB for 12.89M rows) and fusing gather,
 bit-unpacking, per-sample random D4 symmetry, and policy normalization into a single
-~0.04 ms Triton kernel on GPU.
+~0.07 ms Triton kernel on GPU.
+
+Supports exact deterministic checkpoint continuation (``--resume``) via ``BaseTrainer``'s
+``file_stream_v1`` cursor protocol (``_GpuTensorResumeStream`` + ``BatchEnvelope``).
 """
 
 from __future__ import annotations
@@ -13,7 +16,6 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 import threading
 import time
-from typing import Iterable
 
 import numpy as np
 import torch
@@ -21,6 +23,8 @@ from torch.utils.data.dataset import IterableDataset
 
 from utils.data_utils import Rule, Symmetry
 from . import DATASETS
+from .core import DatasetCapabilities
+from .stream import BatchEnvelope
 
 try:
     import triton
@@ -92,7 +96,7 @@ def _load_one_shard(
     expected_hw: int,
     expected_packed_bytes: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Read one KataGo .npz shard into compact lossless arrays."""
+    """Read one KataGo .npz shard into compact lossless arrays with strict dtype/range checks."""
     with np.load(path) as data:
         packed = data["binaryInputNCHWPacked"]
         g_in = data["globalInputNC"]
@@ -133,7 +137,13 @@ def _load_one_shard(
 
         board_packed = np.ascontiguousarray(packed[:, 1:3, :], dtype=np.uint8)
         if g_in.shape[1] == 1:
-            stm = np.ascontiguousarray(g_in[:, [0]].astype(np.int8))
+            stm_raw = g_in[:, [0]]
+            if stm_raw.size > 0 and not np.all((stm_raw == -1) | (stm_raw == 0) | (stm_raw == 1)):
+                raise ValueError(
+                    f"Shard {path} globalInputNC[:, 0] contains values outside {{-1, 0, 1}}; "
+                    "cannot store losslessly as int8 (use --dataset-type batched_katago_numpy)."
+                )
+            stm = np.ascontiguousarray(stm_raw.astype(np.int8))
         else:
             stm = np.ascontiguousarray(np.where(g_in[:, [5]] > 0, 1, -1).astype(np.int8))
 
@@ -144,21 +154,117 @@ def _load_one_shard(
             raise ValueError(
                 f"Shard {path} policyTargetsNCMove last dim={p_tgt.shape[2]}, expected {expected_hw + 1}"
             )
-        pol = np.ascontiguousarray(p_tgt[:, 0, :expected_hw], dtype=np.int16)
+        pol_slice = p_tgt[:, 0, :expected_hw]
+        if not np.issubdtype(pol_slice.dtype, np.integer):
+            raise ValueError(
+                f"Shard {path} policyTargetsNCMove has non-integer dtype {pol_slice.dtype}; "
+                "gpu_katago_tensor requires integer quantized policy targets in [0, 32767] "
+                "(use --dataset-type batched_katago_numpy for floating-point policy shards)."
+            )
+        if pol_slice.size > 0:
+            p_min = int(pol_slice.min())
+            p_max = int(pol_slice.max())
+            if p_min < 0 or p_max > 32767:
+                raise ValueError(
+                    f"Shard {path} policyTargetsNCMove values [{p_min}, {p_max}] exceed int16 [0, 32767]; "
+                    "refusing to silently overflow (use --dataset-type batched_katago_numpy)."
+                )
+        pol = np.ascontiguousarray(pol_slice, dtype=np.int16)
         return board_packed, stm, val, pol
+
+
+class _GpuTensorResumeStream:
+    """Lightweight exact continuation cursor implementing BaseTrainer's file_stream_v1 contract."""
+
+    def __init__(self, dataset: GpuKatagoTensorDataset) -> None:
+        self._dataset = dataset
+        self.capabilities = dataset.capabilities
+        self.resume_unsupported_reason = None
+        self._committed_epoch = 0
+        self._committed_batch_offset = 0
+
+    @property
+    def committed_epoch(self) -> int:
+        return self._committed_epoch
+
+    @property
+    def committed_batch_offset(self) -> int:
+        return self._committed_batch_offset
+
+    def signature_state(self) -> dict:
+        ds = self._dataset
+        file_identities = []
+        for path in ds.file_list:
+            ap = os.path.abspath(os.fspath(path))
+            st = os.stat(ap)
+            file_identities.append([ap, int(st.st_size), int(st.st_mtime_ns)])
+        ctx = getattr(ds, "runtime_context", None)
+        seed = 42 if ctx is None else int(ctx.seed)
+        return {
+            "kind": "gpu_katago_tensor_stream_v1",
+            "files": file_identities,
+            "num_rows": int(ds.num_rows),
+            "batch_size": int(ds.batch_size),
+            "board_size": [int(ds.board_h), int(ds.board_w)],
+            "value_td_level": int(ds.value_td_level),
+            "rule_index": ds.rule_index,
+            "apply_symmetry": ds.apply_symmetry,
+            "shuffle": bool(ds.shuffle),
+            "drop_last": bool(ds.drop_last),
+            "seed": seed,
+        }
+
+    def state_dict(self) -> dict:
+        return {
+            "version": 1,
+            "epoch": int(self._committed_epoch),
+            "batch_offset": int(self._committed_batch_offset),
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        if not isinstance(state, dict) or state.get("version") != 1:
+            raise RuntimeError(f"Unsupported gpu_katago_tensor resume state: {state!r}")
+        epoch = int(state["epoch"])
+        batch_offset = int(state["batch_offset"])
+        if epoch < 0 or batch_offset < 0 or batch_offset > len(self._dataset):
+            raise RuntimeError(
+                f"Invalid gpu_katago_tensor cursor (epoch={epoch}, batch_offset={batch_offset}, "
+                f"batches_per_epoch={len(self._dataset)})"
+            )
+        self._committed_epoch = epoch
+        self._committed_batch_offset = batch_offset
+        self._dataset.set_resume_cursor(epoch, batch_offset)
+
+    def prepare_commit(self, tokens) -> tuple[int, int]:
+        if not tokens:
+            return (self._committed_epoch, self._committed_batch_offset)
+        last_epoch, next_batch_offset, total_batches = tokens[-1]
+        if next_batch_offset >= total_batches:
+            return (int(last_epoch) + 1, 0)
+        return (int(last_epoch), int(next_batch_offset))
+
+    def commit_prepared(self, prepared: tuple[int, int]) -> None:
+        self._committed_epoch, self._committed_batch_offset = int(prepared[0]), int(prepared[1])
 
 
 @DATASETS.register("gpu_katago_tensor")
 class GpuKatagoTensorDataset(IterableDataset):
-    """Lossless compact KataGo NPZ dataset resident in GPU VRAM (or pinned host RAM).
+    """Lossless compact KataGo NPZ dataset resident in GPU VRAM (or staged from pageable host RAM).
 
     Yields ready-to-train batches directly on CUDA (zero DataLoader CPU threads,
-    zero Python GIL contention, ~0.04 ms/batch via fused Triton unpack+D4 kernel).
+    zero Python GIL contention, ~0.07 ms/batch via fused Triton unpack+D4 kernel)
+    and supports exact ``--resume`` continuation via ``file_stream_v1``.
     """
 
     FILE_EXTS = [".npz"]
     YIELDS_BATCHES = True
     is_internal_shuffleable = True
+    capabilities = DatasetCapabilities(
+        yields_batches=True,
+        resumable=True,
+        deterministic=True,
+        supports_batch_pipeline=False,
+    )
 
     def __init__(
         self,
@@ -209,6 +315,8 @@ class GpuKatagoTensorDataset(IterableDataset):
         self.batch_size = int(batch_size)
         self.drop_last = bool(drop_last)
         self._active_epoch = 0
+        self._resume_batch_offset = 0
+        self._emit_envelope = False
         self._lock = threading.Lock()
 
         t0 = time.perf_counter()
@@ -237,7 +345,9 @@ class GpuKatagoTensorDataset(IterableDataset):
         val_np = np.empty((total_rows, 3), dtype=np.float32)
         pol_np = np.empty((total_rows, self.hw), dtype=np.int16)
         offset = 0
-        for bp, st, vt, pt in chunks:
+        for i in range(len(chunks)):
+            bp, st, vt, pt = chunks[i]
+            chunks[i] = None  # release per-shard buffers progressively to curb peak RAM
             m = bp.shape[0]
             if m == 0:
                 continue
@@ -251,10 +361,11 @@ class GpuKatagoTensorDataset(IterableDataset):
         total_bytes = board_np.nbytes + stm_np.nbytes + val_np.nbytes + pol_np.nbytes
         total_gib = total_bytes / (1024.0 ** 3)
 
-        # Tier 1: GPU VRAM resident (0 H2D, ~0.04 ms/batch).
-        # Tier 2: Pinned host RAM fallback if dataset exceeds available VRAM headroom.
+        # Tier 1: GPU VRAM resident (0 H2D, ~0.07 ms/batch).
+        # Tier 2: Pageable host RAM + small pinned staging buffer (2.1 MB/batch true async H2D).
         self.storage_tier = "cpu"
         self.device = torch.device("cpu")
+        self._pin_staging: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         if torch.cuda.is_available():
             self.device = torch.device("cuda", torch.cuda.current_device())
             free_vram, _ = torch.cuda.mem_get_info(self.device)
@@ -267,16 +378,29 @@ class GpuKatagoTensorDataset(IterableDataset):
                 else auto_budget
             )
             if total_bytes <= budget:
+                # Transfer and drop host arrays one by one to avoid 2x host RAM spikes.
                 self.board_packed = torch.from_numpy(board_np).to(self.device)
+                del board_np
                 self.stm_input = torch.from_numpy(stm_np).to(self.device)
+                del stm_np
                 self.value_target = torch.from_numpy(val_np).to(self.device)
+                del val_np
                 self.policy_i16 = torch.from_numpy(pol_np).to(self.device)
+                del pol_np
                 self.storage_tier = "gpu_vram"
             else:
-                self.board_packed = torch.from_numpy(board_np).pin_memory()
-                self.stm_input = torch.from_numpy(stm_np).pin_memory()
-                self.value_target = torch.from_numpy(val_np).pin_memory()
-                self.policy_i16 = torch.from_numpy(pol_np).pin_memory()
+                # Keep full dataset in normal pageable CPU tensors (no 20+ GiB mlock);
+                # gather into a small ~2.1 MB pinned staging buffer per step for true async H2D.
+                self.board_packed = torch.from_numpy(board_np)
+                self.stm_input = torch.from_numpy(stm_np)
+                self.value_target = torch.from_numpy(val_np)
+                self.policy_i16 = torch.from_numpy(pol_np)
+                self._pin_staging = (
+                    torch.empty((self.batch_size, 2, self.packed_bytes), dtype=torch.uint8, pin_memory=True),
+                    torch.empty((self.batch_size, self.hw), dtype=torch.int16, pin_memory=True),
+                    torch.empty((self.batch_size, 3), dtype=torch.float32, pin_memory=True),
+                    torch.empty((self.batch_size, 1), dtype=torch.int8, pin_memory=True),
+                )
                 self.storage_tier = "pinned_ram"
         else:
             self.board_packed = torch.from_numpy(board_np)
@@ -292,6 +416,7 @@ class GpuKatagoTensorDataset(IterableDataset):
         )
         self._board_size_cache: dict[int, torch.Tensor] = {}
         self._rule_index_cache: dict[int, torch.Tensor] = {}
+        self._is_real_cache: dict[int, np.ndarray] = {}
 
         elapsed = time.perf_counter() - t0
         print(
@@ -304,8 +429,34 @@ class GpuKatagoTensorDataset(IterableDataset):
     def is_fixed_side_input(self) -> bool:
         return self.fixed_side_input
 
+    def _check_single_rank(self) -> None:
+        ctx = getattr(self, "runtime_context", None)
+        if ctx is None:
+            return
+        world_size = getattr(ctx, "world_size", None)
+        if world_size is None:
+            ident = getattr(ctx, "rank_local_identity", None)
+            world_size = getattr(ident, "world_size", 1) if ident is not None else 1
+        if int(world_size) > 1:
+            raise ValueError(
+                f"gpu_katago_tensor only supports single-GPU training (world_size=1, got {world_size}); "
+                "use --dataset-type batched_katago_numpy for multi-rank DDP."
+            )
+
+    def _build_partitioned_stream(self) -> _GpuTensorResumeStream:
+        self._check_single_rank()
+        self._emit_envelope = True
+        return _GpuTensorResumeStream(self)
+
     def set_epoch(self, epoch: int) -> None:
-        self._active_epoch = int(epoch)
+        with self._lock:
+            self._active_epoch = int(epoch)
+            self._resume_batch_offset = 0
+
+    def set_resume_cursor(self, epoch: int, batch_offset: int) -> None:
+        with self._lock:
+            self._active_epoch = int(epoch)
+            self._resume_batch_offset = int(batch_offset)
 
     def _get_static_meta(self, bs: int) -> tuple[torch.Tensor, torch.Tensor | None]:
         bs_t = self._board_size_cache.get(bs)
@@ -354,10 +505,21 @@ class GpuKatagoTensorDataset(IterableDataset):
             stm = self.stm_input.index_select(0, idx).to(torch.float32)
         elif self.storage_tier == "pinned_ram" and _HAS_TRITON:
             idx_cpu = idx.cpu() if idx.is_cuda else idx
-            bp_gpu = self.board_packed.index_select(0, idx_cpu).to(self.device, non_blocking=True)
-            pol_gpu = self.policy_i16.index_select(0, idx_cpu).to(self.device, non_blocking=True)
-            val = self.value_target.index_select(0, idx_cpu).to(self.device, non_blocking=True)
-            stm = self.stm_input.index_select(0, idx_cpu).to(self.device, non_blocking=True).to(torch.float32)
+            if self._pin_staging is not None and bs <= self._pin_staging[0].shape[0]:
+                pin_bp, pin_pol, pin_val, pin_stm = (t[:bs] for t in self._pin_staging)
+                torch.index_select(self.board_packed, 0, idx_cpu, out=pin_bp)
+                torch.index_select(self.policy_i16, 0, idx_cpu, out=pin_pol)
+                torch.index_select(self.value_target, 0, idx_cpu, out=pin_val)
+                torch.index_select(self.stm_input, 0, idx_cpu, out=pin_stm)
+                bp_gpu = pin_bp.to(self.device, non_blocking=True)
+                pol_gpu = pin_pol.to(self.device, non_blocking=True)
+                val = pin_val.to(self.device, non_blocking=True)
+                stm = pin_stm.to(self.device, non_blocking=True).to(torch.float32)
+            else:
+                bp_gpu = self.board_packed.index_select(0, idx_cpu).to(self.device, non_blocking=True)
+                pol_gpu = self.policy_i16.index_select(0, idx_cpu).to(self.device, non_blocking=True)
+                val = self.value_target.index_select(0, idx_cpu).to(self.device, non_blocking=True)
+                stm = self.stm_input.index_select(0, idx_cpu).to(self.device, non_blocking=True).to(torch.float32)
             local_idx = torch.arange(bs, device=self.device, dtype=torch.int64)
             out_board = torch.empty((bs, 2, self.board_h, self.board_w), dtype=torch.int8, device=self.device)
             out_policy = torch.empty((bs, self.board_h, self.board_w), dtype=torch.float32, device=self.device)
@@ -416,11 +578,14 @@ class GpuKatagoTensorDataset(IterableDataset):
         return (self.num_rows + self.batch_size - 1) // self.batch_size
 
     def __iter__(self):
+        self._check_single_rank()
         ctx = getattr(self, "runtime_context", None)
         root_seed = 42 if ctx is None else int(ctx.seed)
         with self._lock:
             epoch = self._active_epoch
-            self._active_epoch += 1
+            start_batch = self._resume_batch_offset
+            self._active_epoch = epoch + 1
+            self._resume_batch_offset = 0
 
         gen_dev = self.device if self.storage_tier == "gpu_vram" else torch.device("cpu")
         gen = torch.Generator(device=gen_dev)
@@ -438,9 +603,24 @@ class GpuKatagoTensorDataset(IterableDataset):
             )
 
         bs = self.batch_size
-        limit = (self.num_rows // bs) * bs if self.drop_last else self.num_rows
-        for start in range(0, limit, bs):
+        total_batches = len(self)
+        for batch_idx in range(start_batch, total_batches):
+            start = batch_idx * bs
             end = min(start + bs, self.num_rows)
             idx = perm[start:end]
             syms = sym_all[start:end] if sym_all is not None else None
-            yield self.assemble_batch(idx, syms)
+            batch = self.assemble_batch(idx, syms)
+            if self._emit_envelope:
+                cur_bs = end - start
+                is_real = self._is_real_cache.get(cur_bs)
+                if is_real is None:
+                    is_real = np.ones((cur_bs,), dtype=bool)
+                    self._is_real_cache[cur_bs] = is_real
+                yield BatchEnvelope(
+                    data=batch,
+                    token=(epoch, batch_idx + 1, total_batches),
+                    is_real=is_real,
+                    sample_keys=(),
+                )
+            else:
+                yield batch
