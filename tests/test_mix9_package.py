@@ -37,7 +37,7 @@ class Mix9PackageTests(unittest.TestCase):
         self.assertEqual(set(PROFILES), {"5090", "5090dv2"})
         expected = [
             ("5090", "graph-fused", False, "36GiB", 8),
-            ("5090dv2", "graph-fused", True, "9GiB", 6),
+            ("5090dv2", "fused", True, "9GiB", 6),
         ]
         for profile, backend, triton, cache, workers in expected:
             settings, (s1, s2) = recipe(profile, "full", None, None, Path("data"), Path("output"))
@@ -122,7 +122,7 @@ class Mix9PackageTests(unittest.TestCase):
             run.side_effect = lambda *a, **kw: weight.write_bytes(b"model")
             launch(args)
             env = run.call_args.kwargs["env"]
-            self.assertEqual((env["MOMOKU_FUSE_LINES"], env["MOMOKU_GRAPH_LINES"]), ("1", "1"))
+            self.assertEqual((env["MOMOKU_FUSE_LINES"], env["MOMOKU_GRAPH_LINES"]), ("1", "0"))
             self.assertEqual((env["STAGE1_DYNAMO_MODE"], env["STAGE2_DYNAMO_MODE"]), ("reduce-overhead", "reduce-overhead"))
             self.assertEqual(env["MOMOKU_GPU_PROFILE"], "5090dv2")
             self.assertEqual(env["RESUME_STAGE2"], "0")
@@ -213,6 +213,12 @@ class Mix9PreflightGuardrailTests(unittest.TestCase):
                         "compute_capability": (12, 0), "torch_version": "2.7.0+cu128"}
         with self.assertRaisesRegex(PreflightError, "Triton VQ"):
             validate_training_plan(s1_t, s2_t, env_t, profile="5090", gpu_info=gpu_5090_old, allow_inefficient=True)
+
+        # Nested LineTable graph + reduce-overhead on 5090dv2 / torch>=2.10 is FATAL
+        _, s1_n, s2_n, env_n = _valid_pair("5090dv2")
+        env_n["MOMOKU_GRAPH_LINES"] = "1"
+        with self.assertRaisesRegex(PreflightError, "CUDA_ERROR_ILLEGAL_ADDRESS"):
+            validate_training_plan(s1_n, s2_n, env_n, profile="5090dv2", allow_inefficient=True)
 
         # Low Linux MemFree (page-cache trap) is FATAL with drop_caches hint
         _, s1_d, s2_d, env_d = _valid_pair("5090dv2")

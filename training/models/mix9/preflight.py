@@ -116,7 +116,7 @@ PROFILES: dict[str, GpuProfile] = {
         gpu_label="NVIDIA GeForce RTX 5090 D v2 (24 GiB)",
         min_vram_gib=20.0,
         max_vram_gib=28.0,
-        backend="graph-fused",
+        backend="fused",
         vq="triton",
         host_memory_budget="20GiB",
         decoded_cache_bytes="9GiB",
@@ -402,10 +402,18 @@ def validate_training_plan(
                 )
 
     graph_lines = str(env.get("MOMOKU_GRAPH_LINES", "0"))
+    torch_ver = _parse_torch_major_minor(str(gpu_info.get("torch_version", ""))) if gpu_info else None
+    is_nested_graph_unsafe = (profile == "5090dv2") or (torch_ver is not None and torch_ver >= (2, 10))
     if isinstance(s1_bs, int):
-        if s1_bs in SUPPORTED_GRAPH_BATCH_SIZES and graph_lines != "1":
+        if is_nested_graph_unsafe and graph_lines == "1" and s1_mode == "reduce-overhead":
+            safety_errors.append(
+                f"MOMOKU_GRAPH_LINES=1 combined with reduce-overhead causes CUDA_ERROR_ILLEGAL_ADDRESS "
+                f"on PyTorch >= 2.10 / profile 5090dv2 (nested make_graphed_callables + CUDAGraphTrees). "
+                f"Use MOMOKU_GRAPH_LINES=0 with fused DCHW + reduce-overhead."
+            )
+        elif not is_nested_graph_unsafe and s1_bs in SUPPORTED_GRAPH_BATCH_SIZES and graph_lines != "1":
             efficiency_errors.append(
-                f"MOMOKU_GRAPH_LINES={graph_lines!r} must be '1' at batch_size={s1_bs} "
+                f"MOMOKU_GRAPH_LINES={graph_lines!r} must be '1' at batch_size={s1_bs} on profile 5090 "
                 f"(LineTable CUDA Graph cuts cuLaunchKernel from 93 to 1/step and raises GPU active to 90.8% @ p50)."
             )
         elif s1_bs not in SUPPORTED_GRAPH_BATCH_SIZES and graph_lines == "1":

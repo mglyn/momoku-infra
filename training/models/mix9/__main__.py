@@ -257,6 +257,7 @@ def launch(args) -> None:
             "--batch-size", str(args.batch_size),
             "--steps", str(args.steps),
             "--vq", vq,
+            "--graph" if prof.backend.startswith("graph") else "--no-graph",
             "--stamp", str(stamp),
         ]
         if args.data is not None:
