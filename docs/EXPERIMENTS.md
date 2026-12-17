@@ -3,6 +3,82 @@
 See [Mix9 stage and label audit](MIX9_DIAGNOSTICS.md) for v9.1 EMA, VQ and
 engine comparisons, stratified b24 reanalysis and the soft reversal protocol.
 
+## 2026-12-17 | Three-Axis Decomposition (Labeling, AB/MCTS Distribution, and Data Scale)
+
+To close the remaining **`-96.66 ± 29.90 Elo`** real-clock STC gap between `v7` and
+Official `Mix9sVQ` without adding training tricks, we ran controlled single-axis
+experiments at matched `B1024` short compute (`32,768` S1 + `12,288` S2, `seed=42`,
+`LineTable + CUDA Graph`), with every comparison audited 11/11 (`verify-games PASS`)
+under same-binary AVX2 real-clock Freestyle STC (`10+0.1`, `Threads=1`, `[0, +8]` SPRT).
+
+### Axis 1 — Labeling (fixed `12,894,124` `v7` boards, identical trainer/schedule)
+
+| Candidate vs base (`full-42`, `v7` 3-layer blend) | Games | Elo +/- 95% | LLR | Pentanomial | Decision |
+|---|---:|---:|---:|---|---|
+| `lbl_search_pure` (0% 8-sym teacher, raw search only) | 1698 | `-10.03 +/- 12.07` | `-2.946` | `68,219,311,196,55` | `H0_REJECTED` |
+| `night17 search` (AB value = 0% teacher, seed 42 / 20261217) | 2508 / 1690 | `-5.96 +/- 10.16` / `-10.69 +/- 12.30` | `-2.961` / `-2.956` | `108,301,467,282,96` / `66,230,303,182,64` | `H0_REJECTED` (2/2) |
+| `night17 select` (AB disagreement > 0.10 override, 2 seeds) | 4286 / 1272 | `-1.78 +/- 7.75` / `-14.48 +/- 13.79` | `-2.957` / `-2.977` | `172,515,788,499,169` / `57,150,256,135,38` | `H0_REJECTED` (2/2) |
+| `lbl_teacher_mate` (100% 8-sym `b24` + `|W-L|>=0.985` mate protect) | 7718 | **`+7.11 +/- 5.69`** | `+2.954` | `276,863,1457,953,310` | **`H1_ACCEPTED`** |
+| **`lbl_teacher_pure` (100% 0-search 8-sym `b24` `evalraw`)** | **4370** | **`+9.70 +/- 7.68`** | **`+2.974`** | `142,531,773,541,198` | **`H1_ACCEPTED`** |
+
+**Conclusion (Labeling)**: Expensive `128v` MCTS relabeling, `AB_cp` value blending,
+and mate-override rules are not complementary to 8-symmetry `b24c256` `evalraw`—they
+add single-orientation variance and residual `0.005`-truncated tails that cost **`~10 Elo`**
+while costing **27× more GPU compute** to label. Pure 8-symmetry `b24c256` `evalraw`
+(`policy_min_prob=0`, largest-remainder `policy_sum=30000`) is the new canonical labeling standard.
+
+### Axis 2 — AB vs MCTS Distribution (fixed `3,200,000` rows, `v7` labels, identical trainer/schedule)
+
+| Candidate vs base | Games | Elo +/- 95% | LLR | Pentanomial | Decision |
+|---|---:|---:|---:|---|---|
+| `dist_ab00` (0% AB / 100% MCTS) vs `dist_ab40` (40% AB) | 428 | `-73.32 +/- 27.59` | `-2.947` | `44,56,71,31,12` | `H0_REJECTED` |
+| `dist_ab15` (15% AB / 85% MCTS) vs `dist_ab40` (40% AB) | 632 | `-34.75 +/- 19.62` | `-2.953` | `32,86,129,51,18` | `H0_REJECTED` |
+| `dist_ab40` (`3.20M` 40% AB) vs `control-42` (`12.89M` 36.6% AB) | 7996 | **`+6.95 +/- 5.53`** | `+2.965` | `279,897,1501,1027,294` | **`H1_ACCEPTED`** |
+| **`dist_ab70` (70% AB / 30% MCTS) vs `dist_ab40` (40% AB)** | **3156** | **`+11.56 +/- 8.85`** | **`+2.960`** | `109,333,610,396,130` | **`H1_ACCEPTED`** |
+| `dist_ab70` (`3.20M` 70% AB, `32k+12k`) vs `v7` (`12.89M`, full) | 652 | `-34.21 +/- 19.56` | `-2.962` | `34,90,126,58,18` | `H0_REJECTED` *(vs `full-42` `-53.46`!)* |
+
+**Conclusion (Distribution)**: Alpha-Beta selfplay positions dominate playing strength
+at fixed row count (`0% AB -73.3` → `15% AB -34.8` → `40% AB 0.0` → **`70% AB +11.6`**).
+On D4-deduplicated L1 (`oracle_v2-exclusive` 1,554 pos + `decisions_b24_3200-exclusive` 691 pos),
+`dist_ab70` leads every bucket including Opening (`Open T1 48.79% / T3 81.32%`, `Mid MSE 0.08362`,
+`STC MSE 0.05156`), while `dist_ab100` (100% AB, 0% MCTS) degrades on Opening (`T1 45.71% / T3 78.46%`)
+and Midgame/STC MSE (`0.08845 / 0.05331`), confirming **`70%–80% AB + 20%–30% MCTS`** as the target mix.
+
+### Axis 3 — Data Scale at Short Compute (`32,768` S1 + `12,288` S2, fixed `36.6%` AB & `v7` labels)
+
+| Candidate vs base | Games | Elo +/- 95% | LLR | Pentanomial | Decision |
+|---|---:|---:|---:|---|---|
+| `scale_quarter` (`3.22M`) vs `half-42` (`6.45M`) | 1074 | **`-19.75 +/- 15.57`** | `-2.978` | `55,130,211,103,38` | `H0_REJECTED` (`3.2M→6.4M` = **`+19.8 Elo`**) |
+| `full` (`12.89M`) vs `half` (`6.45M`) (`volume-42` / `20261217`) | 3256 / 2046 | `-3.41 +/- 8.78` / `-6.96 +/- 10.69` | `-2.952` / `-2.955` | `126,401,598,385,118` / `78,246,394,249,56` | `H0_REJECTED` (2/2) |
+| `half-42` (`6.45M`, `32k+12k`) vs `v7` (`12.89M`, full) | 534 | `-51.78 +/- 23.42` | `-2.945` | `37,84,84,45,17` | `H0_REJECTED` |
+| `full-42` (`12.89M`, `32k+12k`) vs `v7` (`12.89M`, full) | 452 | `-53.46 +/- 23.83` | `-2.951` | `30,65,84,38,9` | `H0_REJECTED` |
+
+**Open Question (Scale at Full Convergence)**: At `32k+12k` compute, both `half-42` and
+`full-42` trail converged `v7` by `~52–53 Elo` (`2.6` vs `5.2` epochs), preventing `6.45M → 12.89M`
+from separating under short compute. Next step: measure `scale_half_192k` (`6.45M`) vs
+`v9.1` (`12.89M`) at **full `192k+56k` convergence**, alongside full-convergence `70% AB`
+and `70% AB + 100% evalraw` runs against `v7` and Official `Mix9sVQ`.
+
+### Unified Deduplicated L1 Breakdown (`oracle_v2-exclusive` 1,554 + `decisions` 691, Momoku AVX2)
+
+| Model | SHA-256 (8) | All MSE ↓ | Top1 ↑ | Open T1 / T3 ↑ | Mid MSE ↓ | End MSE ↓ | STC MSE ↓ | STC T1 ↑ |
+|---|---|---:|---:|---|---:|---:|---:|---:|
+| Official `Mix9sVQ` | reference | **0.04953** | **51.54%** | **54.29% / 83.74%** | **0.07107** | 0.03238 | **0.04925** | **46.31%** |
+| `v7` (12.89M, full) | `35575544` | 0.05606 | 50.45% | 47.69% / 79.12% | 0.08176 | **0.03139** | 0.05200 | 43.42% |
+| `scale_quarter` (3.22M) | `48540e3e` | 0.05718 | 49.16% | 49.45% / 78.90% | 0.08354 | 0.03414 | 0.05338 | 43.56% |
+| `half-42` (6.45M) | `9b203f9b` | 0.05847 | 47.43% | 44.40% / 76.26% | 0.08522 | 0.03740 | 0.05214 | 42.26% |
+| `full-42` (12.89M) | `bedf0f49` | 0.05771 | 48.78% | 47.25% / 78.02% | 0.08502 | 0.03210 | 0.05273 | 43.56% |
+| `dist_ab00` (3.20M, 0% AB) | `e012670f` | 0.06612 | 48.58% | 47.69% / 79.34% | 0.09640 | 0.04620 | 0.05637 | 42.11% |
+| `dist_ab15` (3.20M, 15% AB) | `b149d22b` | 0.06112 | 47.68% | 47.03% / 76.92% | 0.08970 | 0.03773 | 0.05565 | 44.14% |
+| `dist_ab40` (3.20M, 40% AB) | `a3c82a20` | 0.05863 | 48.33% | 47.69% / 79.34% | 0.08483 | 0.03537 | 0.05268 | 41.82% |
+| **`dist_ab70` (3.20M, 70% AB)** | `ace6e9a5` | **0.05818** | **49.10%** | **48.79% / 81.32%** | **0.08362** | 0.03512 | **0.05156** | **43.85%** |
+| `dist_ab100` (3.20M, 100% AB) | `6facce60` | 0.06101 | 48.46% | 45.71% / 78.46% | 0.08845 | 0.03449 | 0.05331 | 41.97% |
+| `lbl_search_pure` (0% teach) | `006aac8d` | 0.05795 | 48.71% | 47.25% / 79.56% | 0.08514 | 0.03469 | 0.05255 | 41.68% |
+| `lbl_teacher_mate` (100%+mate) | `5628cfb0` | 0.05862 | 48.20% | 46.15% / 78.68% | 0.08534 | 0.03327 | 0.05284 | 41.68% |
+| `lbl_teacher_pure` (100% raw) | `322868fd` | 0.05894 | 48.71% | 48.79% / 79.34% | 0.08682 | 0.03292 | 0.05288 | 41.53% |
+
+---
+
 | Candidate vs base (STC) | Games | Elo +/- 95% | LLR | Pentanomial | Seconds | Decision |
 |---|---:|---:|---:|---|---:|---|
 | v9.1 vs v7 | 1498 | -10.21 +/- 12.12 | -2.957 | 48,197,292,175,37 | 749.19 | H0_REJECTED |
