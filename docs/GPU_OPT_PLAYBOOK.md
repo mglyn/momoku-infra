@@ -73,12 +73,16 @@ Measure four exact numbers from `CUPTI_ACTIVITY_KIND_KERNEL` and `CUPTI_ACTIVITY
 ### 3.4 Optimizer & EMA (Already Fast in Pinned Trainer)
 * Verify the trainer's `MultiTensorAdamW` (single Triton launch, `~12 µs` GPU, 3-slot pinned pointer ring) and `ModelEMA` (`torch._foreach_lerp_` on `_ema_stream`) are active rather than PyTorch's default `AdamW(fused=True)` (which recomputes FP64 `pow(beta, step)` per thread at 1/64 rate on consumer GPUs).
 
-### 3.5 Data Pipeline & Linux `MemFree` Trap
-* Always set `num_worker: 0` with `batched_katago_numpy`, `data_pipeline.adaptation: manual`, `pin_memory: true`, `cuda_prefetch_batches: 2`, and profile-matched `decoded_cache_bytes` (`36GiB` on 5090 / `9GiB` on 5090 D v2).
-* `pytorch-nnue-trainer` checks Linux `/proc/meminfo` `MemFree` (not `MemAvailable`). Heavy prior NPZ creation fills Linux page cache and triggers `PipelineCapacityError`. Clear cache before training:
-  ```bash
-  sync && echo 3 > /proc/sys/vm/drop_caches
-  ```
+### 3.5 Data Pipeline: Eliminating Python GIL Bottleneck (`gpu_katago_tensor`)
+* Even after moving 11-cell `line_encoding` to GPU, `batched_katago_numpy` (`backend=packed`) still runs 8–16 Python threads in the same process for `np.unpackbits`, CPU D4 symmetry, policy normalization, and windowed shuffle — contending on the Python GIL (`16.8–18.1 ms/batch`, `p95 = 50–154 ms` on a 2.1 GHz Xeon, capping RTX 5090 Stage 1 at `38–42 it/s` and `57%` GPU utilization).
+* **Fix (`dataset_type: gpu_katago_tensor`)**:
+  * Packs the entire dataset losslessly at **521 B/row** (`board_packed [N,2,29] uint8`, `stm [N,1] int8`, `value [N,3] fp32`, `policy [N,225] int16` = **`6.26 GiB`** for 12.89M rows), loading 263 shards once at startup in ~15–22 s.
+  * Auto-tiers into **GPU VRAM** when it fits with ≥10 GiB headroom (0 CPU threads, 0 GIL, 0 H2D traffic), or **Pinned Host RAM** for >25M–100M row datasets (single C++ gather + async H2D of 2.1 MB/batch).
+  * Fuses gather, bit-unpack, per-sample random D4 8-symmetry, and `policy / (sum + 1e-9)` into one **`0.069 ms/batch` (`14,419 it/s`, 262× faster)** Triton kernel, verified bit-exact against `KatagoNumpyDataset` across all 8 D4 symmetries.
+  * **Verified full 263-shard `DS-v7` throughput on RTX 5090**:
+    * Stage 1 (`Mix9s`): **`66.8–67.3 it/s`** (`274k–276k samples/s`, `14.9 ms/step`, 48k steps in **`~11.9 min`**)
+    * Stage 2 (`Mix9sVQ + Flash-VQ`): **`41.3–41.5 it/s`** (`170k samples/s`, **`98–99%` GPU util**, **`475 W`**, `11.0 GiB` VRAM, 14k steps in **`~5.6 min`**)
+* Legacy `--dataset-type batched_katago_numpy` remains supported for ablations (note Linux `/proc/meminfo` `MemFree` requirement and `sync && echo 3 > /proc/sys/vm/drop_caches`).
 
 ---
 

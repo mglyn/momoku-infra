@@ -12,7 +12,7 @@ model_args:
 # 11-cell line encoding runs bit-exact on GPU via Triton (_encode_boards_11_15x15).
 data_pipelines: {}
 
-dataset_type: batched_katago_numpy
+dataset_type: gpu_katago_tensor
 train_datas:
 - /path/to/cleaned/tdata
 dataset_args:
@@ -20,7 +20,6 @@ dataset_args:
   rule: freestyle
   boardsizes: 15
   apply_symmetry: true
-  shuffle_window_size: 524288
   value_td_level: 4
 val_datas:
 - /path/to/cleaned/vdata
@@ -31,17 +30,7 @@ val_dataset_args:
   boardsizes: 15
   apply_symmetry: false
   value_td_level: 4
-data_pipeline:
-  host_memory_budget: 48GiB
-  data_cpu_budget: 16
-  adaptation: manual
-  advanced:
-    decoded_cache_bytes: 36GiB
-    decode_workers: 8
-    decode_chunk_batches: 4
-    ready_queue_batches: 32
-    pin_memory: true
-cuda_prefetch_batches: 4
+cuda_prefetch_batches: 0
 performance_level: 2
 num_worker: 0
 

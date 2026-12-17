@@ -47,6 +47,7 @@ class NativeMix9TrainerLayoutTests(unittest.TestCase):
                 "training/models/mix9/line_table.py",
                 "training/models/mix9/fused_lines.py",
                 "training/models/mix9/flash_vq.py",
+                "training/trainer/dataset/gpu_katago_tensor.py",
                 "training/trainer/model/mixnet.py",
                 "training/trainer/model/mixnet_vq.py",
                 "training/trainer/model/vq.py",
@@ -387,6 +388,72 @@ class Stage2OptimizationAccuracyTests(unittest.TestCase):
             self.assertIn("cuda-toolkit[nvcc]", str(caught[0].message))
         finally:
             fv._FALLBACK_WARNED = prev_warned
+
+    def test_gpu_katago_tensor_matches_katago_numpy_all_d4_symmetries(self):
+        """GpuKatagoTensorDataset must match KatagoNumpyDataset bit-for-bit across all 8 D4 symmetries."""
+        import tempfile
+        from pathlib import Path
+        import numpy as np
+        from dataset.katago import KatagoNumpyDataset
+        from dataset.gpu_katago_tensor import GpuKatagoTensorDataset
+        from utils.data_utils import Symmetry
+
+        rng = np.random.default_rng(12345)
+        n = 16
+        hw = 225
+        packed = np.zeros((n, 3, 29), dtype=np.uint8)
+        # Channel 0: full 15x15 board mask
+        mask = np.ones((n, hw), dtype=np.uint8)
+        packed[:, 0, :] = np.packbits(mask, axis=1, bitorder="big")
+        b1 = (rng.random((n, hw)) < 0.15).astype(np.uint8)
+        b2 = ((rng.random((n, hw)) < 0.15) & (b1 == 0)).astype(np.uint8)
+        packed[:, 1, :] = np.packbits(b1, axis=1, bitorder="big")
+        packed[:, 2, :] = np.packbits(b2, axis=1, bitorder="big")
+
+        g_in = rng.standard_normal((n, 19)).astype(np.float32)
+        g_tgt = rng.uniform(0.0, 1.0, size=(n, 64)).astype(np.float32)
+        p_tgt = np.zeros((n, 2, hw + 1), dtype=np.int16)
+        p_tgt[:, 0, :hw] = rng.integers(0, 500, size=(n, hw), dtype=np.int16)
+        p_tgt[0, 0, :] = 0  # edge case: all-zero policy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shard = str(Path(tmp) / "shard_0.npz")
+            np.savez_compressed(
+                shard,
+                binaryInputNCHWPacked=packed,
+                globalInputNC=g_in,
+                globalTargetsNC=g_tgt,
+                policyTargetsNCMove=p_tgt,
+            )
+            ref = KatagoNumpyDataset(
+                file_list=[shard],
+                boardsizes={(15, 15)},
+                apply_symmetry=False,
+                value_td_level=4,
+                rule="freestyle",
+            )
+            ds = GpuKatagoTensorDataset(
+                file_list=[shard],
+                boardsizes={(15, 15)},
+                apply_symmetry=True,
+                value_td_level=4,
+                rule="freestyle",
+                batch_size=8,
+                drop_last=False,
+            )
+            idx = torch.arange(n, dtype=torch.int64, device=ds.device)
+            for sym_id in range(8):
+                syms = torch.full((n,), sym_id, dtype=torch.int32, device=ds.device)
+                batch = ds.assemble_batch(idx, syms)
+                sym = Symmetry(sym_id)
+                for r in range(n):
+                    ref_item = ref[r]
+                    exp_b = sym.apply_to_array(ref_item["board_input"])
+                    exp_p = sym.apply_to_array(ref_item["policy_target"])
+                    np.testing.assert_array_equal(batch["board_input"][r].cpu().numpy(), exp_b)
+                    np.testing.assert_allclose(batch["policy_target"][r].cpu().numpy(), exp_p, atol=1e-6, rtol=1e-6)
+                    np.testing.assert_allclose(batch["value_target"][r].cpu().numpy(), ref_item["value_target"], atol=0, rtol=0)
+                    np.testing.assert_allclose(batch["stm_input"][r].cpu().numpy(), ref_item["stm_input"], atol=0, rtol=0)
 
 
 if __name__ == "__main__":

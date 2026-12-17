@@ -143,6 +143,53 @@ def check_triton_ops() -> dict:
     bc_idx = torch.randint(0, 65536, (95000,), device="cuda", dtype=torch.int64)
     torch.testing.assert_close(fast_bincount(bc_idx, 65536), torch.bincount(bc_idx, minlength=65536), atol=0, rtol=0)
 
+    # 6. GpuKatagoTensorDataset Triton unpack + D4 8-symmetry kernel vs KatagoNumpyDataset (bit-exact)
+    import tempfile
+    from dataset.katago import KatagoNumpyDataset
+    from dataset.gpu_katago_tensor import GpuKatagoTensorDataset
+    from utils.data_utils import Symmetry
+    ds_rng = np.random.default_rng(20261217)
+    n_ds = 32
+    packed_ds = np.zeros((n_ds, 3, 29), dtype=np.uint8)
+    packed_ds[:, 0, :] = np.packbits(np.ones((n_ds, 225), dtype=np.uint8), axis=1, bitorder="big")
+    b1_ds = (ds_rng.random((n_ds, 225)) < 0.15).astype(np.uint8)
+    b2_ds = ((ds_rng.random((n_ds, 225)) < 0.15) & (b1_ds == 0)).astype(np.uint8)
+    packed_ds[:, 1, :] = np.packbits(b1_ds, axis=1, bitorder="big")
+    packed_ds[:, 2, :] = np.packbits(b2_ds, axis=1, bitorder="big")
+    gin_ds = ds_rng.standard_normal((n_ds, 19)).astype(np.float32)
+    gtgt_ds = ds_rng.uniform(0.0, 1.0, size=(n_ds, 64)).astype(np.float32)
+    ptgt_ds = np.zeros((n_ds, 2, 226), dtype=np.int16)
+    ptgt_ds[:, 0, :225] = ds_rng.integers(0, 500, size=(n_ds, 225), dtype=np.int16)
+    ptgt_ds[0, 0, :] = 0
+    with tempfile.TemporaryDirectory() as td_ds:
+        shard_ds = str(Path(td_ds) / "s0.npz")
+        np.savez_compressed(
+            shard_ds,
+            binaryInputNCHWPacked=packed_ds,
+            globalInputNC=gin_ds,
+            globalTargetsNC=gtgt_ds,
+            policyTargetsNCMove=ptgt_ds,
+        )
+        ref_ds = KatagoNumpyDataset(
+            file_list=[shard_ds], boardsizes={(15, 15)}, apply_symmetry=False, value_td_level=4, rule="freestyle"
+        )
+        gpu_ds = GpuKatagoTensorDataset(
+            file_list=[shard_ds], boardsizes={(15, 15)}, apply_symmetry=True, value_td_level=4,
+            rule="freestyle", batch_size=16, drop_last=False,
+        )
+        assert gpu_ds.storage_tier == "gpu_vram", f"Expected gpu_vram tier, got {gpu_ds.storage_tier}"
+        idx_ds = torch.arange(n_ds, device="cuda", dtype=torch.int64)
+        for sym_id in range(8):
+            syms_ds = torch.full((n_ds,), sym_id, device="cuda", dtype=torch.int32)
+            out_ds = gpu_ds.assemble_batch(idx_ds, syms_ds)
+            sym_obj = Symmetry(sym_id)
+            for r in range(n_ds):
+                ref_row = ref_ds[r]
+                np.testing.assert_array_equal(out_ds["board_input"][r].cpu().numpy(), sym_obj.apply_to_array(ref_row["board_input"]))
+                np.testing.assert_allclose(out_ds["policy_target"][r].cpu().numpy(), sym_obj.apply_to_array(ref_row["policy_target"]), atol=1e-6, rtol=1e-6)
+                np.testing.assert_allclose(out_ds["value_target"][r].cpu().numpy(), ref_row["value_target"], atol=0, rtol=0)
+                np.testing.assert_allclose(out_ds["stm_input"][r].cpu().numpy(), ref_row["stm_input"], atol=0, rtol=0)
+
     return {"triton_ops_pass": True, "max_bwd_err_fp32": max_bwd_fp32, "max_bwd_err_bf16": max_bwd_bf16}
 
 

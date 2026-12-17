@@ -20,8 +20,10 @@ from training.models.mix9.preflight import (
 )
 
 
-def _valid_pair(profile="5090", mode="full"):
-    settings, (s1, s2) = recipe(profile, mode, None, None, Path("data"), Path("output"))
+def _valid_pair(profile="5090", mode="full", dataset_type="gpu_katago_tensor"):
+    settings, (s1, s2) = recipe(
+        profile, mode, None, None, Path("data"), Path("output"), dataset_type=dataset_type
+    )
     env = build_launch_env(
         {},
         Path("trainer"),
@@ -45,8 +47,14 @@ class Mix9PackageTests(unittest.TestCase):
             self.assertEqual(settings["vq"], vq)
             self.assertEqual(settings["batch_size"], 4096)
             self.assertEqual(settings["dynamo_mode"], "reduce-overhead")
+            self.assertEqual(settings["dataset_type"], "gpu_katago_tensor")
+            self.assertEqual(s1["dataset_type"], "gpu_katago_tensor")
+            self.assertEqual(s2["dataset_type"], "gpu_katago_tensor")
+            self.assertEqual(s1["val_dataset_type"], "batched_katago_numpy")
             self.assertEqual(s1["data_pipelines"], {})
             self.assertEqual(s2["data_pipelines"], {})
+            self.assertNotIn("data_pipeline", s1)
+            self.assertEqual(s1["cuda_prefetch_batches"], 0)
             self.assertEqual(s2["model_args"]["accelerated_search"], triton)
             self.assertNotIn("accelerated_search", s1["model_args"])
             self.assertEqual([s1["iterations"], s2["iterations"]], [48000, 14000])
@@ -56,10 +64,16 @@ class Mix9PackageTests(unittest.TestCase):
             self.assertAlmostEqual(s2["learning_rate"], 0.0007)
             self.assertAlmostEqual(s1["ema_decay"], 0.999)
             self.assertAlmostEqual(s2["model_args"]["ema_decay"], 0.995)
-            self.assertEqual(s1["data_pipeline"]["adaptation"], "manual")
-            self.assertEqual(s1["data_pipeline"]["advanced"]["decoded_cache_bytes"], cache)
-            self.assertEqual(s1["data_pipeline"]["advanced"]["decode_workers"], workers)
             self.assertEqual(s1["train_datas"], s2["train_datas"])
+
+            # Legacy batched_katago_numpy override preserves explicit manual data_pipeline settings
+            _, (lb1, _) = recipe(
+                profile, "full", None, None, Path("data"), Path("output"),
+                dataset_type="batched_katago_numpy",
+            )
+            self.assertEqual(lb1["data_pipeline"]["adaptation"], "manual")
+            self.assertEqual(lb1["data_pipeline"]["advanced"]["decoded_cache_bytes"], cache)
+            self.assertEqual(lb1["data_pipeline"]["advanced"]["decode_workers"], workers)
 
     def test_pilot_schedule_and_rejects_short_screen_mode(self):
         _, (p1, p2) = recipe("5090dv2", "pilot", None, None, Path("a"), Path("b"))
@@ -188,7 +202,12 @@ class Mix9PreflightGuardrailTests(unittest.TestCase):
         ]
         for name, mutate, pattern in cases:
             with self.subTest(case=name):
-                _, s1, s2, env = _valid_pair("5090")
+                ds_type = (
+                    "batched_katago_numpy"
+                    if name in ("auto_pipeline", "tiny_cache", "no_pin", "few_workers", "no_prefetch")
+                    else "gpu_katago_tensor"
+                )
+                _, s1, s2, env = _valid_pair("5090", dataset_type=ds_type)
                 mutate(s1, s2, env)
                 with self.assertRaisesRegex(PreflightError, pattern):
                     validate_training_plan(s1, s2, env, profile="5090")
@@ -226,16 +245,20 @@ class Mix9PreflightGuardrailTests(unittest.TestCase):
             with self.assertRaisesRegex(PreflightError, "CUDA_ERROR_ILLEGAL_ADDRESS"):
                 validate_training_plan(s1_n, s2_n, env_n, profile=prof_name, allow_inefficient=True)
 
-        # Low Linux MemFree (page-cache trap) is FATAL with drop_caches hint
-        _, s1_d, s2_d, env_d = _valid_pair("5090dv2")
+        # Low Linux MemFree (page-cache trap) is FATAL with drop_caches hint for batched_katago_numpy
+        _, s1_d, s2_d, env_d = _valid_pair("5090dv2", dataset_type="batched_katago_numpy")
         low_free = {"MemTotal": 47.0, "MemFree": 1.6, "MemAvailable": 44.0}
         with self.assertRaisesRegex(PreflightError, "drop_caches"):
             validate_training_plan(s1_d, s2_d, env_d, profile="5090dv2", meminfo_gib=low_free, allow_inefficient=True)
 
-        # num_worker != 0 with batched_katago_numpy is FATAL
+        # num_worker != 0 with batched_katago_numpy or gpu_katago_tensor is FATAL
         s1_d["num_worker"] = 4
         with self.assertRaisesRegex(PreflightError, "num_worker=4 is forbidden"):
             validate_training_plan(s1_d, s2_d, env_d, profile="5090dv2", allow_inefficient=True)
+        _, s1_g, s2_g, env_g = _valid_pair("5090", dataset_type="gpu_katago_tensor")
+        s1_g["num_worker"] = 2
+        with self.assertRaisesRegex(PreflightError, "num_worker=2 is forbidden"):
+            validate_training_plan(s1_g, s2_g, env_g, profile="5090", allow_inefficient=True)
 
         # Holdout leakage is FATAL
         _, s1_h, s2_h, env_h = _valid_pair("5090")

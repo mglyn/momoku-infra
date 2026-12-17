@@ -109,14 +109,14 @@ bash scripts/pipeline.sh clean /path/to/raw_selfplay_out/vdata /path/to/clean_mc
 
 ### Step 3 — Mix9 / Mix9sVQ 训练与导出 (Parity Gate → S1 → S2 → `.bin.lz4`)
 
-Both profiles run the **exact same unified compute path** (`BS=4096`, `fused=1`, `graph=1` via TorchInductor `CUDAGraphTrees` `_CompiledDualTower`, GPU Triton 11-cell `line_encoding` (`data_pipelines: {}`), `dynamo=inductor/reduce-overhead`, `vq=flash` with automatic chunked-Triton fallback); only VRAM and host cache limits differ:
+Both profiles run the **exact same unified compute & data path** (`BS=4096`, `dataset_type=gpu_katago_tensor` with Triton unpack+D4 symmetry & automatic VRAM/Pinned-RAM tiering, `fused=1`, `graph=1` via TorchInductor `CUDAGraphTrees` `_CompiledDualTower`, GPU Triton 11-cell `line_encoding`, `dynamo=inductor/reduce-overhead`, `vq=flash` with automatic chunked-Triton fallback):
 
-| Profile | GPU & VRAM | LineTable / VQ | Host Cache (`decoded_cache_bytes`) | Verified `torch 2.14.0+cu132` Warm Throughput (`BS=4096`) |
-|---|---|---|---|---|
-| `5090` | RTX 5090 (32 GiB) | `graph-fused` (`Inductor CUDAGraphTrees`) + `flash` VQ (`4.04 ms`) | `36GiB` (`48GiB` budget, 8 workers) | S1 **`48.4 avg / 56.8 peak it/s`** (`198k–232k/s`) · S2 **`33.2 avg / 35.4 peak it/s`** (`136k–145k/s`) |
-| `5090dv2` | RTX 5090 D v2 (24 GiB) | `graph-fused` (`Inductor CUDAGraphTrees`) + `flash` VQ | `9GiB` (`20GiB` budget, 6 workers) | S1 **`53.0–56.5 it/s`** (`217k–232k/s`) · S2 **`30.9–32.2 it/s`** (`127k–132k/s`) |
+| Profile | GPU & VRAM | Data / LineTable / VQ | Verified `torch 2.14.0+cu132` Full-Dataset (`DS-v7`, 263 shards) Throughput (`BS=4096`) |
+|---|---|---|---|
+| `5090` | RTX 5090 (32 GiB) | `gpu_katago_tensor` (`0.069 ms/b`, `6.26 GiB` VRAM) + `graph-fused` + `flash` VQ | S1 **`66.8–67.3 it/s`** (`274k–276k/s`, `14.9 ms/st`) · S2 **`41.3–41.5 it/s`** (`170k/s`, `98–99%` GPU, `475W`) |
+| `5090dv2` | RTX 5090 D v2 (24 GiB) | `gpu_katago_tensor` (auto VRAM / Pinned-RAM tier) + `graph-fused` + `flash` VQ | S1 **`53.0–56.5+ it/s`** · S2 **`30.9–32.2+ it/s`** |
 
-Full `v7`-exposure two-stage run (`48k` S1 + `14k` S2 + EMA validation + export): **`~24–25 min`** end-to-end on either 1× RTX 5090 or 1× RTX 5090 D v2.
+Full `v7`-exposure two-stage run (`48k` S1 + `14k` S2 + EMA validation + export): **`~19–20 min`** end-to-end on 1× RTX 5090 (`~11.9 min` S1 + `~5.6 min` S2 + validation/export).
 
 #### 3a. Run Zero-KeOps GPU Parity Gate (Once After Code Changes)
 

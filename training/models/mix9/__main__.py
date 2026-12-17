@@ -102,12 +102,15 @@ def build_stage_config(
     *,
     batch_size: int = 4096,
     seed: int = 42,
+    dataset_type: str = "gpu_katago_tensor",
     train_dirs: list[str] | None = None,
     val_dirs: list[str] | None = None,
 ) -> dict:
     """Build a canonical RTX 5090 / 5090 D v2 Mix9s or Mix9sVQ YAML config."""
     if profile_name not in PROFILES:
         raise ValueError(f"Unsupported profile {profile_name!r}. Supported: {sorted(PROFILES)}")
+    if dataset_type not in ("gpu_katago_tensor", "batched_katago_numpy"):
+        raise ValueError(f"Unsupported dataset_type {dataset_type!r}")
     prof = PROFILES[profile_name]
     model = "mix9s" if stage == 1 else "mix9svq"
     template = ROOT / "training" / "configs" / f"{model}_f15_stage{stage}.yaml"
@@ -115,26 +118,33 @@ def build_stage_config(
     cfg.pop("load_from", None)  # Launcher selects the verified Stage 1 EMA.
 
     trains, vals = resolve_data_dirs(data, train_dirs, val_dirs)
+    cfg["dataset_type"] = dataset_type
     cfg["train_datas"] = trains
     cfg["val_datas"] = vals
+    cfg["val_dataset_type"] = "batched_katago_numpy"
     cfg["data_pipelines"] = {}
-    cfg["dataset_args"]["shuffle_window_size"] = 524288
     cfg["dataset_args"]["apply_symmetry"] = True
     cfg["val_dataset_args"]["apply_symmetry"] = False
-    cfg["cuda_prefetch_batches"] = 4
     cfg["num_worker"] = 0
-    cfg["data_pipeline"] = {
-        "host_memory_budget": prof.host_memory_budget,
-        "data_cpu_budget": prof.data_cpu_budget,
-        "adaptation": "manual",
-        "advanced": {
-            "decoded_cache_bytes": prof.decoded_cache_bytes,
-            "decode_workers": prof.decode_workers,
-            "decode_chunk_batches": prof.decode_chunk_batches,
-            "ready_queue_batches": prof.ready_queue_batches,
-            "pin_memory": True,
-        },
-    }
+    if dataset_type == "gpu_katago_tensor":
+        cfg["dataset_args"].pop("shuffle_window_size", None)
+        cfg.pop("data_pipeline", None)
+        cfg["cuda_prefetch_batches"] = 0
+    else:
+        cfg["dataset_args"]["shuffle_window_size"] = 524288
+        cfg["cuda_prefetch_batches"] = 4
+        cfg["data_pipeline"] = {
+            "host_memory_budget": prof.host_memory_budget,
+            "data_cpu_budget": prof.data_cpu_budget,
+            "adaptation": "manual",
+            "advanced": {
+                "decoded_cache_bytes": prof.decoded_cache_bytes,
+                "decode_workers": prof.decode_workers,
+                "decode_chunk_batches": prof.decode_chunk_batches,
+                "ready_queue_batches": prof.ready_queue_batches,
+                "pin_memory": True,
+            },
+        }
 
     # Exact v7 sample exposure scaled to batch_size (canonical BS=4096: 48k+14k full, 128+64 pilot).
     ratio = 4096.0 / float(batch_size)
@@ -181,6 +191,7 @@ def recipe(
     batch_size: int = 4096,
     dynamo_mode: str = "reduce-overhead",
     seed: int = 42,
+    dataset_type: str = "gpu_katago_tensor",
     train_dirs: list[str] | None = None,
     val_dirs: list[str] | None = None,
 ):
@@ -196,6 +207,7 @@ def recipe(
         "backend": backend,
         "vq": vq,
         "dynamo_mode": dynamo_mode,
+        "dataset_type": dataset_type,
         "seed": seed,
         "trainer": "native",
         "code_sha256": code_fingerprint(),
@@ -210,6 +222,7 @@ def recipe(
             mode,
             batch_size=batch_size,
             seed=seed,
+            dataset_type=dataset_type,
             train_dirs=train_dirs,
             val_dirs=val_dirs,
         )
@@ -296,6 +309,7 @@ def launch(args) -> None:
     batch_size = getattr(args, "batch_size", 4096)
     dynamo_mode = getattr(args, "dynamo_mode", "reduce-overhead")
     seed = getattr(args, "seed", 42)
+    dataset_type = getattr(args, "dataset_type", "gpu_katago_tensor")
     train_dirs = getattr(args, "train_dirs", None)
     val_dirs = getattr(args, "val_dirs", None)
     allow_inefficient = bool(getattr(args, "allow_inefficient", False)) or (
@@ -312,6 +326,7 @@ def launch(args) -> None:
         batch_size=batch_size,
         dynamo_mode=dynamo_mode,
         seed=seed,
+        dataset_type=dataset_type,
         train_dirs=train_dirs,
         val_dirs=val_dirs,
     )
@@ -399,6 +414,11 @@ def main() -> None:
     train.add_argument("--backend", choices=BACKENDS)
     train.add_argument("--vq", choices=("flash", "keops", "triton"))
     train.add_argument("--dynamo-mode", default="reduce-overhead")
+    train.add_argument(
+        "--dataset-type",
+        choices=("gpu_katago_tensor", "batched_katago_numpy"),
+        default="gpu_katago_tensor",
+    )
     train.add_argument("--seed", type=int, default=42)
     train.add_argument("--train-dirs", nargs="+", help="Override train shard subdirs under --data")
     train.add_argument("--val-dirs", nargs="+", help="Override val shard subdirs under --data")
