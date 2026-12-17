@@ -44,6 +44,7 @@ runs are historical references. Current release decisions use real clocks.
 ## Directory Layout
 
 - `docs/`
+  - [`GPU_OPT_PLAYBOOK.md`](docs/GPU_OPT_PLAYBOOK.md): Reusable RTX 5090 / 5090 D v2 `nsys` profiling, CUDA Graph, Triton fusion, and numerical parity playbook for Mix9/Mix10/future architectures.
   - [`PITFALLS.md`](docs/PITFALLS.md): Verified hardware, CUDA, PyKeOps, VQ trainer, cross-paradigm data-label, and ops pitfalls.
   - [`BENCHMARKS.md`](docs/BENCHMARKS.md): FlashKataGomo SM 12.0 (RTX 5090D v2) & SM 8.0 (2× A100) throughput and quantization accuracy records.
   - [`EXPERIMENTS.md`](docs/EXPERIMENTS.md): NNUE recipes, historical experiments, Oracle scores and audited STC/LTC decisions.
