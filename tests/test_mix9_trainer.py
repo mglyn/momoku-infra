@@ -455,6 +455,170 @@ class Stage2OptimizationAccuracyTests(unittest.TestCase):
                     np.testing.assert_allclose(batch["value_target"][r].cpu().numpy(), ref_item["value_target"], atol=0, rtol=0)
                     np.testing.assert_allclose(batch["stm_input"][r].cpu().numpy(), ref_item["stm_input"], atol=0, rtol=0)
 
+    def test_gpu_katago_tensor_rejects_unsafe_dtypes_and_ddp_multirank(self):
+        """P0-2 & P1-2: reject float/overflow policy, non-ternary stm, and world_size > 1."""
+        import tempfile
+        from pathlib import Path
+        import numpy as np
+        from dataset.core import DatasetRuntimeContext
+        from dataset.gpu_katago_tensor import GpuKatagoTensorDataset
+
+        n, hw = 8, 225
+        packed = np.zeros((n, 3, 29), dtype=np.uint8)
+        packed[:, 0, :] = np.packbits(np.ones((n, hw), dtype=np.uint8), axis=1, bitorder="big")
+        g_in = np.ones((n, 19), dtype=np.float32)
+        g_tgt = np.full((n, 64), 0.33, dtype=np.float32)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Float policy must raise (never silently truncate to zeros)
+            f_path = str(Path(tmp) / "float_pol.npz")
+            np.savez_compressed(
+                f_path,
+                binaryInputNCHWPacked=packed,
+                globalInputNC=g_in,
+                globalTargetsNC=g_tgt,
+                policyTargetsNCMove=np.full((n, 2, hw + 1), 0.004, dtype=np.float32),
+            )
+            with self.assertRaisesRegex(ValueError, "non-integer dtype"):
+                GpuKatagoTensorDataset(
+                    file_list=[f_path], boardsizes={(15, 15)}, value_td_level=4, batch_size=4
+                )
+
+            # 2) int32 policy > 32767 must raise (never silently overflow int16)
+            ov_path = str(Path(tmp) / "overflow_pol.npz")
+            p_ov = np.zeros((n, 2, hw + 1), dtype=np.int32)
+            p_ov[0, 0, 0] = 40000
+            np.savez_compressed(
+                ov_path,
+                binaryInputNCHWPacked=packed,
+                globalInputNC=g_in,
+                globalTargetsNC=g_tgt,
+                policyTargetsNCMove=p_ov,
+            )
+            with self.assertRaisesRegex(ValueError, "exceed int16"):
+                GpuKatagoTensorDataset(
+                    file_list=[ov_path], boardsizes={(15, 15)}, value_td_level=4, batch_size=4
+                )
+
+            # 3) Single-column non-ternary globalInputNC must raise
+            stm_path = str(Path(tmp) / "bad_stm.npz")
+            np.savez_compressed(
+                stm_path,
+                binaryInputNCHWPacked=packed,
+                globalInputNC=np.full((n, 1), 0.5, dtype=np.float32),
+                globalTargetsNC=g_tgt,
+                policyTargetsNCMove=np.zeros((n, 2, hw + 1), dtype=np.int16),
+            )
+            with self.assertRaisesRegex(ValueError, r"outside \{-1, 0, 1\}"):
+                GpuKatagoTensorDataset(
+                    file_list=[stm_path], boardsizes={(15, 15)}, value_td_level=4, batch_size=4
+                )
+
+            # 4) Valid shard rejected on world_size > 1 (DDP duplicate-sampling guard)
+            ok_path = str(Path(tmp) / "ok.npz")
+            np.savez_compressed(
+                ok_path,
+                binaryInputNCHWPacked=packed,
+                globalInputNC=g_in,
+                globalTargetsNC=g_tgt,
+                policyTargetsNCMove=np.ones((n, 2, hw + 1), dtype=np.int16),
+            )
+            ds = GpuKatagoTensorDataset(
+                file_list=[ok_path], boardsizes={(15, 15)}, value_td_level=4, batch_size=4
+            )
+            ds.runtime_context = DatasetRuntimeContext(
+                global_batch_size=8, local_batch_size=4, world_size=2, rank=0, seed=42, mode="train"
+            )
+            with self.assertRaisesRegex(ValueError, "single-GPU"):
+                ds._build_partitioned_stream()
+            with self.assertRaisesRegex(ValueError, "single-GPU"):
+                next(iter(ds))
+
+    def test_gpu_katago_tensor_exact_resume_stream_cursor(self):
+        """P0-1: _GpuTensorResumeStream must resume bit-identically mid-epoch and across epoch boundary."""
+        import tempfile
+        from pathlib import Path
+        import numpy as np
+        from dataset.core import DatasetRuntimeContext
+        from dataset.gpu_katago_tensor import GpuKatagoTensorDataset
+        from dataset.stream import BatchEnvelope
+
+        rng = np.random.default_rng(99)
+        n, hw = 24, 225  # 6 batches of 4
+        packed = np.zeros((n, 3, 29), dtype=np.uint8)
+        packed[:, 0, :] = np.packbits(np.ones((n, hw), dtype=np.uint8), axis=1, bitorder="big")
+        b1 = (rng.random((n, hw)) < 0.15).astype(np.uint8)
+        b2 = ((rng.random((n, hw)) < 0.15) & (b1 == 0)).astype(np.uint8)
+        packed[:, 1, :] = np.packbits(b1, axis=1, bitorder="big")
+        packed[:, 2, :] = np.packbits(b2, axis=1, bitorder="big")
+        g_in = rng.standard_normal((n, 19)).astype(np.float32)
+        g_tgt = rng.uniform(0.0, 1.0, size=(n, 64)).astype(np.float32)
+        p_tgt = np.zeros((n, 2, hw + 1), dtype=np.int16)
+        p_tgt[:, 0, :hw] = rng.integers(0, 500, size=(n, hw), dtype=np.int16)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shard = str(Path(tmp) / "s0.npz")
+            np.savez_compressed(
+                shard,
+                binaryInputNCHWPacked=packed,
+                globalInputNC=g_in,
+                globalTargetsNC=g_tgt,
+                policyTargetsNCMove=p_tgt,
+            )
+            ctx = DatasetRuntimeContext(
+                global_batch_size=4, local_batch_size=4, world_size=1, rank=0, seed=123, mode="train"
+            )
+
+            # Uninterrupted reference stream: 2 full epochs (12 batches)
+            ref_ds = GpuKatagoTensorDataset(
+                file_list=[shard], boardsizes={(15, 15)}, apply_symmetry=True,
+                shuffle=True, value_td_level=4, rule="freestyle", batch_size=4,
+            )
+            ref_ds.runtime_context = ctx
+            ref_stream = ref_ds._build_partitioned_stream()
+            ref_batches = []
+            for _ep in range(2):
+                for env in ref_ds:
+                    self.assertIsInstance(env, BatchEnvelope)
+                    prep = ref_stream.prepare_commit([env.token])
+                    ref_stream.commit_prepared(prep)
+                    ref_batches.append(env.data)
+            self.assertEqual(len(ref_batches), 12)
+            self.assertEqual(ref_stream.committed_epoch, 2)
+
+            # Interrupted stream: commit 3 batches -> save state_dict -> fresh dataset load_state_dict -> resume
+            ds1 = GpuKatagoTensorDataset(
+                file_list=[shard], boardsizes={(15, 15)}, apply_symmetry=True,
+                shuffle=True, value_td_level=4, rule="freestyle", batch_size=4,
+            )
+            ds1.runtime_context = ctx
+            st1 = ds1._build_partitioned_stream()
+            it1 = iter(ds1)
+            for _ in range(3):
+                env = next(it1)
+                st1.commit_prepared(st1.prepare_commit([env.token]))
+            saved = st1.state_dict()
+            self.assertEqual(saved, {"version": 1, "epoch": 0, "batch_offset": 3})
+
+            ds2 = GpuKatagoTensorDataset(
+                file_list=[shard], boardsizes={(15, 15)}, apply_symmetry=True,
+                shuffle=True, value_td_level=4, rule="freestyle", batch_size=4,
+            )
+            ds2.runtime_context = ctx
+            st2 = ds2._build_partitioned_stream()
+            self.assertEqual(st2.signature_state(), st1.signature_state())
+            st2.load_state_dict(saved)
+
+            resumed = []
+            for _ep in range(2):
+                for env in ds2:
+                    st2.commit_prepared(st2.prepare_commit([env.token]))
+                    resumed.append(env.data)
+            self.assertEqual(len(resumed), 9)  # remaining 3 in epoch 0 + 6 in epoch 1
+            for got, exp in zip(resumed, ref_batches[3:]):
+                for key in ("board_input", "policy_target", "value_target", "stm_input"):
+                    torch.testing.assert_close(got[key], exp[key], atol=0, rtol=0)
+
 
 if __name__ == "__main__":
     unittest.main()
