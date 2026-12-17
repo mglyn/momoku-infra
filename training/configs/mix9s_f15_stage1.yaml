@@ -9,10 +9,8 @@ model_args:
   dim_value: 64
   dim_dwconv: 32
   input_type: basicns
-data_pipelines:
-  line_encoding:
-    line_length: 11
-    raw_code: false
+# 11-cell line encoding runs bit-exact on GPU via Triton (_encode_boards_11_15x15).
+data_pipelines: {}
 
 dataset_type: batched_katago_numpy
 train_datas:
@@ -43,7 +41,7 @@ data_pipeline:
     decode_chunk_batches: 4
     ready_queue_batches: 32
     pin_memory: true
-cuda_prefetch_batches: 2
+cuda_prefetch_batches: 4
 performance_level: 2
 num_worker: 0
 

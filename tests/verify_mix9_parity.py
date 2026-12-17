@@ -35,7 +35,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from training.models.mix9.fused_lines import gather_mean4_chw, gather_rows, gather_rows_dchw
+from training.models.mix9.flash_vq import flash_vq_l2_argmin
+from training.models.mix9.fused_lines import encode_boards_to_lines, gather_mean4_chw, gather_rows, gather_rows_dchw
 from training.models.mix9.line_table import LineTable
 from training.models.mix9.preflight import PARITY_HASH_FILES, code_fingerprint
 
@@ -124,6 +125,24 @@ def check_triton_ops() -> dict:
                     max_bwd_bf16 = max(max_bwd_bf16, diffm)
                     torch.testing.assert_close(gm_got1, gm_ref1, atol=2e-2, rtol=2e-2)
                     torch.testing.assert_close(gm_got2, gm_ref2, atol=2e-2, rtol=2e-2)
+    # 4. encode_boards_to_lines GPU Triton kernel vs line_encoding_cpp (bit-exact)
+    import line_encoding_cpp as codec
+    rng = np.random.default_rng(777)
+    states = rng.choice([0, 1, 2], size=(256, 15, 15), p=[0.7, 0.15, 0.15])
+    boards_np = np.stack([(states == 1).astype(np.int8), (states == 2).astype(np.int8)], axis=1)
+    boards_np[0, 0, 0, 0] = 1
+    boards_np[0, 1, 0, 0] = 1
+    boards_np[1] = 0
+    cpu_codes = np.empty((256, 4, 15, 15), dtype=np.int32)
+    codec.transform_boards_to_line_encoding(boards_np, cpu_codes, 11, raw_code=False)
+    gpu_codes = encode_boards_to_lines(torch.from_numpy(boards_np).cuda())
+    torch.testing.assert_close(gpu_codes.cpu(), torch.from_numpy(cpu_codes), atol=0, rtol=0)
+
+    # 5. fast_bincount exactness vs torch.bincount (zero D2H syncs)
+    from model.ops.vector_quantization import fast_bincount
+    bc_idx = torch.randint(0, 65536, (95000,), device="cuda", dtype=torch.int64)
+    torch.testing.assert_close(fast_bincount(bc_idx, 65536), torch.bincount(bc_idx, minlength=65536), atol=0, rtol=0)
+
     return {"triton_ops_pass": True, "max_bwd_err_fp32": max_bwd_fp32, "max_bwd_err_bf16": max_bwd_bf16}
 
 
@@ -139,20 +158,29 @@ def _exact_fp32_l2_argmin(x: torch.Tensor, cb: torch.Tensor, chunk_size: int = 2
     return out
 
 
-def check_chunked_triton_vq(num_queries: int = 85000, dim: int = 64, codebook_size: int = 65536) -> dict:
-    """Verify chunked Triton VQ (>65,536 queries) matches exact FP32 Euclidean argmin with 0 mismatches."""
+def check_chunked_triton_vq(num_queries: int = 85000, dim: int = 64, codebook_size: int = 65536, *, check_flash: bool = True) -> dict:
+    """Verify chunked Triton VQ & SM80+ Flash-VQ (>65,536 queries) match exact FP32 Euclidean argmin."""
     from model.ops.vector_quantization import accelerated_l2_argmin
 
     torch.manual_seed(20261217)
     torch.cuda.manual_seed_all(20261217)
     x = torch.randn(num_queries, dim, device="cuda", dtype=torch.float32)
     cb = torch.randn(codebook_size, dim, device="cuda", dtype=torch.float32)
+    idx_ref = _exact_fp32_l2_argmin(x, cb)
     idx_triton = accelerated_l2_argmin(x, cb)
     assert idx_triton is not None, "Chunked Triton VQ returned None for >65,536 queries"
-    idx_ref = _exact_fp32_l2_argmin(x, cb)
     mismatches = int((idx_triton != idx_ref).sum().item())
     assert mismatches == 0, f"Chunked Triton VQ mismatch vs exact FP32: {mismatches}/{num_queries}"
-    return {"chunked_vq_pass": True, "num_queries": num_queries, "mismatches": mismatches}
+    res = {"chunked_vq_pass": True, "num_queries": num_queries, "triton_mismatches": mismatches}
+    if check_flash:
+        idx_flash = flash_vq_l2_argmin(x, cb)
+        if idx_flash is not None:
+            flash_mm = int((idx_flash != idx_ref).sum().item())
+            assert flash_mm == 0, f"Flash-VQ mismatch vs exact FP32: {flash_mm}/{num_queries}"
+            res["flash_vq_mismatches"] = flash_mm
+        else:
+            res["flash_vq_mismatches"] = None
+    return res
 
 
 def _load_real_batches(data_dir: Path | None, batch_size: int, steps: int, seed: int) -> list[dict[str, torch.Tensor]]:
@@ -328,7 +356,7 @@ def run_stage_parity(
     fused: bool,
     graph: bool,
     dynamo_mode: str,
-    vq_triton: bool,
+    vq: str,
 ) -> dict:
     from model import build_model
     from utils.model_ema import ModelEMA
@@ -336,6 +364,7 @@ def run_stage_parity(
 
     torch.manual_seed(1234 + stage)
     torch.cuda.manual_seed_all(1234 + stage)
+    vq_triton = vq in ("flash", "triton")
     if stage == 1:
         mtype = "mix9s"
         margs = dict(dim_middle=128, dim_feature=64, dim_policy=32, dim_value=64, dim_dwconv=32, input_type="basicns")
@@ -349,6 +378,37 @@ def run_stage_parity(
             ema_decay=0.995, rotation_trick=True, accelerated_search=vq_triton,
         )
         lr = 0.0007
+
+    prev_flash_vq = os.environ.get("MOMOKU_FLASH_VQ")
+    os.environ["MOMOKU_FLASH_VQ"] = "0"
+    try:
+        return _run_stage_parity_inner(
+            stage, batches, mtype, margs, lr,
+            fused=fused, graph=graph, dynamo_mode=dynamo_mode, vq=vq, vq_triton=vq_triton,
+        )
+    finally:
+        if prev_flash_vq is None:
+            os.environ.pop("MOMOKU_FLASH_VQ", None)
+        else:
+            os.environ["MOMOKU_FLASH_VQ"] = prev_flash_vq
+
+
+def _run_stage_parity_inner(
+    stage: int,
+    batches: list[dict[str, torch.Tensor]],
+    mtype: str,
+    margs: dict,
+    lr: float,
+    *,
+    fused: bool,
+    graph: bool,
+    dynamo_mode: str,
+    vq: str,
+    vq_triton: bool,
+) -> dict:
+    from model import build_model
+    from utils.model_ema import ModelEMA
+    from utils.training_utils import build_optimizer, clip_grad_norm
 
     # Phase 1: Run unmodified eager reference on all steps, recording metrics/tensors on CPU.
     # - Stage 1: unmodified upstream dense 2D Mapping (zero LineTable, zero Triton, zero compile).
@@ -456,7 +516,8 @@ def run_stage_parity(
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
 
-    # Phase 2: Run full optimized candidate path (LineTable + Inductor reduce-overhead + EMA)
+    # Phase 2: Run full optimized candidate path (GPU line_encoding + Inductor-graphed LineTable + Flash-VQ + EMA)
+    os.environ["MOMOKU_FLASH_VQ"] = "1" if vq == "flash" else "0"
     cand_model = build_model(mtype, **margs).cuda().train()
     cand_model.load_state_dict(init_state, strict=True)
     cand_table = LineTable("cuda", fused=fused, graph=graph)
@@ -467,10 +528,11 @@ def run_stage_parity(
 
     step_reports = []
     for step_idx, (batch, (ref_loss_val, ref_v_cpu, ref_p_cpu, ref_g, ref_w)) in enumerate(zip(batches, ref_records), 1):
+        cand_batch = {k: v for k, v in batch.items() if k != "line_encoding"}
         cand_opt.zero_grad(set_to_none=True)
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            cand_out = cand_exec(batch)
-            cand_loss, cand_v, cand_p, _ = _compute_kl_loss(cand_out, batch, stage == 2)
+            cand_out = cand_exec(cand_batch)
+            cand_loss, cand_v, cand_p, _ = _compute_kl_loss(cand_out, cand_batch, stage == 2)
         cand_loss.backward()
         clip_grad_norm(list(cand_model.parameters()), max_norm=1.0)
         cand_g = _flat_grads(cand_model).cpu()
@@ -520,9 +582,10 @@ def run_stage_parity(
     # Also verify 1 real MultiTensorAdamW step runs cleanly with finite updated weights
     adam_opt = build_optimizer("adamw", cand_model, lr=lr, weight_decay=1e-7)
     adam_opt.zero_grad(set_to_none=True)
+    adam_batch = {k: v for k, v in batches[0].items() if k != "line_encoding"}
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        a_out = cand_exec(batches[0])
-        a_loss, _, _, _ = _compute_kl_loss(a_out, batches[0], stage == 2)
+        a_out = cand_exec(adam_batch)
+        a_loss, _, _, _ = _compute_kl_loss(a_out, adam_batch, stage == 2)
     a_loss.backward()
     clip_grad_norm(list(cand_model.parameters()), max_norm=1.0)
     adam_opt.step()
@@ -621,9 +684,9 @@ def main(argv=None) -> int:
     p.add_argument("--batch-size", type=int, default=4096)
     p.add_argument("--steps", type=int, default=5)
     p.add_argument("--fused", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--graph", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--graph", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--dynamo-mode", default="reduce-overhead")
-    p.add_argument("--vq", choices=("keops", "triton"), default="triton")
+    p.add_argument("--vq", choices=("flash", "keops", "triton"), default="flash")
     p.add_argument("--stages", nargs="+", type=int, choices=(1, 2), default=[1, 2])
     p.add_argument("--stamp", type=Path, help="Write signed parity stamp JSON on PASS")
     args = p.parse_args(argv)
@@ -647,9 +710,9 @@ def main(argv=None) -> int:
     print(f"[PARITY GATE] Triton ops PASS: {ops_res}", flush=True)
 
     chunked_vq_res = None
-    if args.vq == "triton" and 2 in args.stages:
-        chunked_vq_res = check_chunked_triton_vq()
-        print(f"[PARITY GATE] Chunked Triton VQ (>65k) PASS: {chunked_vq_res}", flush=True)
+    if args.vq in ("flash", "triton") and 2 in args.stages:
+        chunked_vq_res = check_chunked_triton_vq(check_flash=(args.vq == "flash"))
+        print(f"[PARITY GATE] VQ exactness (>65k) PASS: {chunked_vq_res}", flush=True)
 
     batches = _load_real_batches(args.data.resolve() if args.data else None, args.batch_size, args.steps, seed=20261217)
     stage_results = {}
@@ -663,7 +726,7 @@ def main(argv=None) -> int:
             fused=args.fused,
             graph=args.graph,
             dynamo_mode=args.dynamo_mode,
-            vq_triton=(args.vq == "triton"),
+            vq=args.vq,
         )
         stage_results[f"stage{st}"] = res
         status = "PASS" if res["pass"] else "FAIL"

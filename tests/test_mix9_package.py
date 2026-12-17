@@ -36,14 +36,17 @@ class Mix9PackageTests(unittest.TestCase):
     def test_presets_only_5090_and_5090dv2_bs4096(self):
         self.assertEqual(set(PROFILES), {"5090", "5090dv2"})
         expected = [
-            ("5090", "fused", True, "36GiB", 8),
-            ("5090dv2", "fused", True, "9GiB", 6),
+            ("5090", "graph-fused", "flash", True, "36GiB", 8),
+            ("5090dv2", "graph-fused", "flash", True, "9GiB", 6),
         ]
-        for profile, backend, triton, cache, workers in expected:
+        for profile, backend, vq, triton, cache, workers in expected:
             settings, (s1, s2) = recipe(profile, "full", None, None, Path("data"), Path("output"))
             self.assertEqual(settings["backend"], backend)
+            self.assertEqual(settings["vq"], vq)
             self.assertEqual(settings["batch_size"], 4096)
             self.assertEqual(settings["dynamo_mode"], "reduce-overhead")
+            self.assertEqual(s1["data_pipelines"], {})
+            self.assertEqual(s2["data_pipelines"], {})
             self.assertEqual(s2["model_args"]["accelerated_search"], triton)
             self.assertNotIn("accelerated_search", s1["model_args"])
             self.assertEqual([s1["iterations"], s2["iterations"]], [48000, 14000])
@@ -121,7 +124,7 @@ class Mix9PackageTests(unittest.TestCase):
             run.side_effect = lambda *a, **kw: weight.write_bytes(b"model")
             launch(args)
             env = run.call_args.kwargs["env"]
-            self.assertEqual((env["MOMOKU_FUSE_LINES"], env["MOMOKU_GRAPH_LINES"]), ("1", "0"))
+            self.assertEqual((env["MOMOKU_FUSE_LINES"], env["MOMOKU_GRAPH_LINES"], env["MOMOKU_FLASH_VQ"]), ("1", "1", "1"))
             self.assertEqual((env["STAGE1_DYNAMO_MODE"], env["STAGE2_DYNAMO_MODE"]), ("reduce-overhead", "reduce-overhead"))
             self.assertEqual(env["MOMOKU_GPU_PROFILE"], "5090dv2")
             self.assertEqual(env["RESUME_STAGE2"], "0")
@@ -171,7 +174,8 @@ class Mix9PreflightGuardrailTests(unittest.TestCase):
             ("dynamo_no", lambda s1, s2, env: env.update(DYNAMO_BACKEND="no"), "DYNAMO_BACKEND='no'"),
             ("s1_default", lambda s1, s2, env: env.update(STAGE1_DYNAMO_MODE="default"), "STAGE1_DYNAMO_MODE='default'"),
             ("s2_default", lambda s1, s2, env: env.update(STAGE2_DYNAMO_MODE="default"), "STAGE2_DYNAMO_MODE='default'"),
-            ("unfused", lambda s1, s2, env: env.update(MOMOKU_FUSE_LINES="0"), "MOMOKU_FUSE_LINES='0'"),
+            ("unfused", lambda s1, s2, env: env.update(MOMOKU_FUSE_LINES="0", MOMOKU_GRAPH_LINES="0"), "MOMOKU_FUSE_LINES='0'"),
+            ("ungraphed", lambda s1, s2, env: env.update(MOMOKU_GRAPH_LINES="0"), "MOMOKU_GRAPH_LINES='0'"),
             ("ddp_4gpu", lambda s1, s2, env: env.update(NUM_PROCESSES="4"), "NUM_PROCESSES='4'"),
             ("auto_pipeline", lambda s1, s2, env: s1.update(data_pipeline={}), "adaptation must be 'manual'"),
             ("tiny_cache", lambda s1, s2, env: s1["data_pipeline"]["advanced"].update(decoded_cache_bytes="4GiB"), "< 8 GiB"),
@@ -179,6 +183,8 @@ class Mix9PreflightGuardrailTests(unittest.TestCase):
             ("few_workers", lambda s1, s2, env: s1["data_pipeline"]["advanced"].update(decode_workers=2), "decode_workers"),
             ("no_prefetch", lambda s1, s2, env: s1.update(cuda_prefetch_batches=0), "cuda_prefetch_batches"),
             ("no_sym", lambda s1, s2, env: s1["dataset_args"].update(apply_symmetry=False), "apply_symmetry"),
+            ("cpu_line_enc", lambda s1, s2, env: s1.update(data_pipelines={"line_encoding": {"line_length": 11}}), "data_pipelines.line_encoding"),
+            ("slow_keops", lambda s1, s2, env: (env.update(MOMOKU_FLASH_VQ="0"), s2["model_args"].update(accelerated_search=False)), "MOMOKU_FLASH_VQ='0'"),
         ]
         for name, mutate, pattern in cases:
             with self.subTest(case=name):
@@ -212,9 +218,10 @@ class Mix9PreflightGuardrailTests(unittest.TestCase):
         with self.assertRaisesRegex(PreflightError, "Triton VQ"):
             validate_training_plan(s1_t, s2_t, env_t, profile="5090", gpu_info=gpu_5090_old, allow_inefficient=True)
 
-        # Nested LineTable graph + reduce-overhead on unified torch>=2.10 (both 5090 and 5090dv2) is FATAL
+        # Legacy unfused make_graphed_callables + reduce-overhead on unified torch>=2.10 is FATAL
         for prof_name in ("5090", "5090dv2"):
             _, s1_n, s2_n, env_n = _valid_pair(prof_name)
+            env_n["MOMOKU_FUSE_LINES"] = "0"
             env_n["MOMOKU_GRAPH_LINES"] = "1"
             with self.assertRaisesRegex(PreflightError, "CUDA_ERROR_ILLEGAL_ADDRESS"):
                 validate_training_plan(s1_n, s2_n, env_n, profile=prof_name, allow_inefficient=True)

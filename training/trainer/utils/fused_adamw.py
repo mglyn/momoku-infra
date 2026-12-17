@@ -156,19 +156,18 @@ def _supports_fast_path(param: Tensor, grad: Tensor, state: dict) -> bool:
     )
 
 
-def _grad_layout_unchanged(param: Tensor, layout: tuple) -> bool:
+def _grad_layout_unchanged(param: Tensor, layout: tuple, is_contig: bool = False) -> bool:
     """Whether a freshly allocated gradient still matches the cached plan.
 
     Only the gradient can have been replaced, and the kernel only cares that it
     walks the same elements in the same order, so nothing else is re-checked.
     """
     grad = param.grad
-    return (
-        grad.dtype == torch.float32
-        and grad.is_cuda
-        and not grad.is_sparse
-        and _flat_layout(grad) == layout
-    )
+    if grad.dtype != torch.float32 or not grad.is_cuda or grad.is_sparse:
+        return False
+    if is_contig and grad.is_contiguous():
+        return True
+    return _flat_layout(grad) == layout
 
 
 class _LaunchPlan:
@@ -182,6 +181,7 @@ class _LaunchPlan:
         "arguments",
         "num_chunks",
         "fast_layouts",
+        "fast_is_contig",
         "_grad_staging",
         "_grad_staging_view",
         "_staging_slot",
@@ -195,6 +195,7 @@ class _LaunchPlan:
         self.arguments = arguments
         self.num_chunks = num_chunks
         self.fast_layouts = [_flat_layout(p) for p in fast]
+        self.fast_is_contig = [p.is_contiguous() for p in fast]
         self._staging_slot = 0
         # The gradient pointer table is the one kernel argument that changes
         # between steps, and uploading it must never make the host wait on the
@@ -426,8 +427,8 @@ class MultiTensorAdamW(Optimizer):
                 for before, after in zip(plan.grad_addresses, grad_addresses)
             )
             and all(
-                _grad_layout_unchanged(q, layout)
-                for q, layout in zip(plan.fast, plan.fast_layouts)
+                _grad_layout_unchanged(q, layout, is_contig)
+                for q, layout, is_contig in zip(plan.fast, plan.fast_layouts, plan.fast_is_contig)
             )
         ):
             plan.grad_addresses = grad_addresses

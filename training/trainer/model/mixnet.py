@@ -671,18 +671,24 @@ class Mix9sNet(QuantizedHeadMixin, TraceableModel):
 
     @torch.compiler.disable
     def _lookup_lines_reduced(self, data):
-        codes = data["line_encoding"]
-        table = self._get_line_table(codes.device)
+        codes = data.get("line_encoding")
+        device = codes.device if codes is not None else data["board_input"].device
+        table = self._get_line_table(device)
+        if codes is None:
+            codes = table.encode_board(data["board_input"])
         if table.fused and codes.is_cuda and "_trace" not in self.__dict__:
-            f1, u1, inv1 = table.unique_features(self.mapping1, codes[:, :2])
-            f2, u2, inv2 = table.unique_features(self.mapping2, codes[:, 2:])
-            f1 = torch.clamp(f1, min=-511 / 32, max=511 / 32)
-            f2 = torch.clamp(f2, min=-511 / 32, max=511 / 32)
-            f1, f2, aux_losses, aux_outputs = self.do_unique_feature_quantization(
-                f1, u1, inv1, f2, u2, inv2, data, codes.shape
+            is_s1 = type(self).do_unique_feature_quantization is Mix9sNet.do_unique_feature_quantization
+            f1, u1, inv1, f2, u2, inv2 = table.dual_unique_features(
+                self.mapping1, self.mapping2, codes, apply_s1_quant=is_s1
             )
-            f1 = fake_quant(torch.clamp(f1, min=-16, max=511 / 32), scale=32, num_bits=16)
-            f2 = fake_quant(torch.clamp(f2, min=-16, max=511 / 32), scale=32, num_bits=16)
+            if is_s1:
+                aux_losses, aux_outputs = {}, {}
+            else:
+                f1, f2, aux_losses, aux_outputs = self.do_unique_feature_quantization(
+                    f1, u1, inv1, f2, u2, inv2, data, codes.shape
+                )
+                f1 = fake_quant(torch.clamp(f1, min=-16, max=511 / 32), scale=32, num_bits=16)
+                f2 = fake_quant(torch.clamp(f2, min=-16, max=511 / 32), scale=32, num_bits=16)
             b, _, h, w = codes.shape
             feature = table.gather_mean4_chw(f1, inv1, f2, inv2, b, h, w)
             return feature, aux_losses, aux_outputs
@@ -690,16 +696,14 @@ class Mix9sNet(QuantizedHeadMixin, TraceableModel):
         feature = self._lookup_lines(codes)
         self._trace("feature.directional", feature)
         feature = torch.clamp(feature, min=-511 / 32, max=511 / 32)  # [-511/32,511/32]
-        feature, aux_losses, aux_outputs = self.do_feature_quantization(feature, data)
+        vq_data = data if "line_encoding" in data else {**data, "line_encoding": codes}
+        feature, aux_losses, aux_outputs = self.do_feature_quantization(feature, vq_data)
         feature = torch.clamp(feature, min=-16, max=511 / 32)  # [-512/32,511/32]
         feature = fake_quant(feature, scale=32, num_bits=16)  # int16, scale=32, [-16,511/32]
         feature = torch.mean(feature, dim=1)  # [B, dim_feature, H, W] int16, scale=128, [-16,16]
         return feature, aux_losses, aux_outputs
 
-    def get_feature(self, data, inv_side=False):
-        if inv_side or self.input_type != "basicns":
-            raise ValueError("Mix9s LineTable lookup expects side-to-move basicns lines")
-        feature, aux_losses, aux_outputs = self._lookup_lines_reduced(data)
+    def _finish_get_feature(self, feature):
         self._trace("feature.reduced", feature)
         # apply relu activation
         feature = F.relu(feature)  # [B, dim_feature, H, W] int16, scale=128, [0,16]
@@ -718,14 +722,30 @@ class Mix9sNet(QuantizedHeadMixin, TraceableModel):
 
         feature = torch.cat([feat_dwconv, feat_direct], dim=1)  # [B, dim_feature, H, W]
         self._trace("feature.output", feature)
+        return feature
 
+    def get_feature(self, data, inv_side=False):
+        if inv_side or self.input_type != "basicns":
+            raise ValueError("Mix9s LineTable lookup expects side-to-move basicns lines")
+        feature, aux_losses, aux_outputs = self._lookup_lines_reduced(data)
+        feature = self._finish_get_feature(feature)
         return feature, aux_losses, aux_outputs
 
     def forward(self, data):
         _, _, dim_policy, _, _ = self.model_size
 
-        # get feature from single side
-        feature, aux_losses, aux_outputs = self.get_feature(data, False)  # [B, dim_feature, H, W]
+        # Call _lookup_lines_reduced directly in forward when get_feature is not
+        # overridden (on subclass or instance) so Dynamo creates one resume graph instead of two.
+        if (
+            type(self).get_feature is Mix9sNet.get_feature
+            and "get_feature" not in self.__dict__
+        ):
+            if self.input_type != "basicns":
+                raise ValueError("Mix9s LineTable lookup expects side-to-move basicns lines")
+            feature, aux_losses, aux_outputs = self._lookup_lines_reduced(data)
+            feature = self._finish_get_feature(feature)
+        else:
+            feature, aux_losses, aux_outputs = self.get_feature(data, False)  # [B, dim_feature, H, W]
         B, _, H, W = feature.shape
 
         # global feature accumulator
