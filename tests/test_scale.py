@@ -6,7 +6,6 @@ import numpy as np
 
 from datagen.scale_subsets import selections, split
 from eval.scale_curve import compare, errors
-from training.scripts.scale_mix9 import configs
 
 
 class ScaleTest(unittest.TestCase):
@@ -32,15 +31,6 @@ class ScaleTest(unittest.TestCase):
                     np.testing.assert_equal(data["other"], sel[arm]*2)
             with np.load(src) as data:
                 np.testing.assert_equal(data["globalTargetsNC"], x)
-
-    def test_schedule(self):
-        source = Path("original")
-        a, b = [configs(data, source, Path("out"))[0] for data in (Path("quarter"), source)]
-        self.assertNotEqual(a.pop("train_datas"), b.pop("train_datas"))
-        self.assertEqual(a, b)
-        self.assertEqual(a["iterations"]*a["batch_size"], 33554432)
-        self.assertNotIn("load_from", a)
-        self.assertEqual(a["val_datas"], [str(source/k) for k in ("vdata_mcts", "vdata_ab")])
 
     def test_pair(self):
         rows = [dict(id=f"op_stc_{i}", oracle_wdl_stm=[1., 0., 0.],

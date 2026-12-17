@@ -58,20 +58,19 @@ class Mix9PackageTests(unittest.TestCase):
             self.assertEqual(s1["data_pipeline"]["advanced"]["decode_workers"], workers)
             self.assertEqual(s1["train_datas"], s2["train_datas"])
 
-    def test_screen_and_pilot_schedules(self):
-        _, (s1, s2) = recipe("5090", "screen", None, None, Path("a"), Path("b"))
-        self.assertEqual([s1["iterations"], s2["iterations"]], [8192, 3072])
-        self.assertEqual(s1["iterations"] * s1["batch_size"], 33554432)
+    def test_pilot_schedule_and_rejects_short_screen_mode(self):
         _, (p1, p2) = recipe("5090dv2", "pilot", None, None, Path("a"), Path("b"))
         self.assertEqual([p1["iterations"], p2["iterations"]], [128, 64])
         self.assertEqual(p1["iterations"], p1["save_interval"])
         self.assertEqual(p2["iterations"], p2["save_interval"])
+        with self.assertRaisesRegex(ValueError, "Unknown mode"):
+            recipe("5090", "screen", None, None, Path("a"), Path("b"))
 
     def test_ablation_overrides(self):
-        settings, configs = recipe("5090dv2", "screen", "table", "keops", Path("a"), Path("b"))
+        settings, configs = recipe("5090dv2", "full", "table", "keops", Path("a"), Path("b"))
         self.assertEqual(settings["backend"], "table")
         self.assertFalse(configs[1]["model_args"]["accelerated_search"])
-        self.assertEqual([c["iterations"] for c in configs], [8192, 3072])
+        self.assertEqual([c["iterations"] for c in configs], [48000, 14000])
 
     def test_train_val_layout_autodetect(self):
         with tempfile.TemporaryDirectory() as tmp:

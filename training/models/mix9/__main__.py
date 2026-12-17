@@ -113,16 +113,12 @@ def build_stage_config(
         },
     }
 
-    # Exact v7 sample exposure scaled to batch_size (canonical BS=4096: 48k+14k full, 8192+3072 screen, 128+64 pilot).
+    # Exact v7 sample exposure scaled to batch_size (canonical BS=4096: 48k+14k full, 128+64 pilot).
     ratio = 4096.0 / float(batch_size)
     if mode == "pilot":
         steps = max(16, int(round((128, 64)[stage - 1] * ratio)))
         interval = steps
         log_interval = max(16, steps // 4)
-    elif mode == "screen":
-        steps = int(round((8192, 3072)[stage - 1] * ratio))
-        interval = steps
-        log_interval = max(64, steps // 32)
     elif mode == "full":
         steps = int(round((48000, 14000)[stage - 1] * ratio))
         interval = steps // 8 if steps % 8 == 0 else steps
@@ -369,7 +365,7 @@ def main() -> None:
     train.add_argument("--data", type=Path, required=True)
     train.add_argument("--output", type=Path, required=True)
     train.add_argument("--profile", choices=sorted(PROFILES), required=True)
-    train.add_argument("--mode", choices=("pilot", "screen", "full"), default="pilot")
+    train.add_argument("--mode", choices=("pilot", "full"), default="full")
     train.add_argument("--batch-size", type=int, default=4096)
     train.add_argument("--backend", choices=BACKENDS)
     train.add_argument("--vq", choices=("keops", "triton"))

@@ -107,13 +107,12 @@ gpu run -g 1 -n mix9-full -- "$PY" -m training.models.mix9 train \
 | Profile | GPU & VRAM | LineTable | Inductor Mode | VQ Backend | Host Cache (`decoded_cache_bytes`) |
 |---|---|---|---|---|---|
 | `5090` | RTX 5090 (32 GiB) | `graph-fused` (`dchw + graph`) | `reduce-overhead` | `keops` | `36GiB` (`48GiB` budget, 8 workers) |
-| `5090dv2` | RTX 5090 D v2 (24 GiB) | `graph-fused` (`dchw + graph`) | `reduce-overhead` | `triton` | `9GiB` (`20GiB` budget, 6 workers) |
+| `5090dv2` | RTX 5090 D v2 (24 GiB) | `fused` (`dchw`, `graph=0`) | `reduce-overhead` | `triton` | `9GiB` (`20GiB` budget, 6 workers) |
 
 | Mode (`BS=4096`) | S1 steps | S2 steps | Sample exposure | Purpose |
 |---|---:|---:|---:|---|
-| `pilot` (default) | 128 | 64 | 0.52M / 0.26M | Fast end-to-end smoke test (EMA handoff + export) |
-| `screen` | 8,192 | 3,072 | 33.55M / 12.58M | Matched short-compute A/B screening (~12 min on 5090) |
-| `full` | 48,000 | 14,000 | 196.61M / 57.34M | Full `v7`-exposure production training (~68 min on 5090) |
+| `pilot` | 128 | 64 | 0.52M / 0.26M | Fast end-to-end smoke test (EMA handoff + export only) |
+| `full` (default) | 48,000 | 14,000 | 196.61M / 57.34M | Full-convergence production training (~53 min on 5090) |
 
 The run directory contains `recipe.json`, `stage1.yaml`, `stage2.yaml`,
 `mix9s/`, `mix9svq/`, `model.bin.lz4` and `model.sha256`. To resume Stage 2,

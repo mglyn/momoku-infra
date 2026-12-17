@@ -11,7 +11,7 @@ from pathlib import Path
 import yaml
 
 
-def config(data, out, stage, pilot, reversal_pool=False, screen=False):
+def config(data, out, stage, pilot, reversal_pool=False):
     model = "mix9s" if stage == 1 else "mix9svq"
     template = Path(__file__).resolve().parents[1] / "configs" / f"{model}_f15_stage{stage}.yaml"
     cfg = yaml.safe_load(template.read_text(encoding="utf-8"))
@@ -25,8 +25,6 @@ def config(data, out, stage, pilot, reversal_pool=False, screen=False):
                      "decode_chunk_batches": 4, "ready_queue_batches": 32, "pin_memory": True},
     }
     steps = (192000, 56000)[stage - 1] if not pilot else (512, 256)[stage - 1]
-    if screen:
-        steps = (4096, 1024)[stage - 1]
     interval = steps if pilot else steps // 8
     # Match decay per 4096 samples. Scale peak AdamW LR by sqrt(batch ratio).
     cfg.update(rundir=str(out / model), batch_size=1024, iterations=steps,
@@ -36,10 +34,6 @@ def config(data, out, stage, pilot, reversal_pool=False, screen=False):
                save_interval=interval, temp_save_interval=interval)
     if stage == 2:
         cfg["model_args"]["ema_decay"] = 0.995 ** 0.25
-    if screen:
-        # Short schedule for paired convergence and throughput tests only.
-        cfg.update(log_interval=256, show_interval=256, save_interval=steps,
-                   temp_save_interval=steps, val_interval=steps, ema_decay=0.998)
     if reversal_pool:
         cfg["model_args"]["reversal_pool"] = True
     return cfg
@@ -49,15 +43,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    duration = parser.add_mutually_exclusive_group()
-    duration.add_argument("--pilot", action="store_true")
-    duration.add_argument("--screen", action="store_true",
-                          help="4096 + 1024 steps for matched short comparisons, not release evaluation")
+    parser.add_argument("--pilot", action="store_true")
     parser.add_argument("--reversal-pool", action="store_true",
                         help="Requires trainer-reversal-pool.patch in the trainer checkout")
     args = parser.parse_args()
     out = args.output.resolve()
-    configs = [config(args.data.resolve(), out, stage, args.pilot, args.reversal_pool, args.screen)
+    configs = [config(args.data.resolve(), out, stage, args.pilot, args.reversal_pool)
                for stage in (1, 2)]
     for path in configs[0]["train_datas"] + configs[0]["val_datas"]:
         if not any(Path(path).glob("*.npz")):
