@@ -573,6 +573,10 @@ def build_dataset(
             "prefetch_threads", "prefetch_batches", "pin_memory", "observability",
             "shuffle_window_size", "shuffle_buffer_bytes", "steps_per_epoch",
         },
+        "gpu_katago_tensor": {
+            "rule", "has_pass_move", "value_td_level",
+            "shuffle_window_size", "vram_budget_gib", "drop_last",
+        },
         "batched_processed_katago_numpy": {
             "rule",
             "has_pass_move", "filter_stm", "filter_condition",

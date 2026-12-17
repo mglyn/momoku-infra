@@ -32,6 +32,7 @@ PARITY_HASH_FILES = (
     ROOT / "training/models/mix9/line_table.py",
     ROOT / "training/models/mix9/fused_lines.py",
     ROOT / "training/models/mix9/flash_vq.py",
+    ROOT / "training/trainer/dataset/gpu_katago_tensor.py",
     ROOT / "training/trainer/model/mixnet.py",
     ROOT / "training/trainer/model/mixnet_vq.py",
     ROOT / "training/trainer/model/vq.py",
@@ -262,9 +263,9 @@ def _validate_stage_config(
     # Dataset & pipeline checks (PITFALLS.md 2.2)
     dataset_type = cfg.get("dataset_type")
     num_worker = cfg.get("num_worker", 0)
-    if dataset_type == "batched_katago_numpy" and num_worker != 0:
+    if dataset_type in ("batched_katago_numpy", "gpu_katago_tensor") and num_worker != 0:
         safety_errors.append(
-            f"[{label}] num_worker={num_worker} is forbidden with batched_katago_numpy "
+            f"[{label}] num_worker={num_worker} is forbidden with {dataset_type} "
             f"(causes worker thrashing/corruption; must be 0)."
         )
 
@@ -280,12 +281,6 @@ def _validate_stage_config(
                 f"[{label}] val_dataset_args.apply_symmetry must be false for deterministic validation."
             )
 
-    prefetch = cfg.get("cuda_prefetch_batches", 0)
-    if not isinstance(prefetch, int) or prefetch < 1:
-        efficiency_errors.append(
-            f"[{label}] cuda_prefetch_batches={prefetch!r} must be >= 1 to hide H2D transfer."
-        )
-
     cpu_pipelines = cfg.get("data_pipelines")
     if isinstance(cpu_pipelines, Mapping) and "line_encoding" in cpu_pipelines:
         efficiency_errors.append(
@@ -295,39 +290,46 @@ def _validate_stage_config(
         )
 
     cache_gib = 0.0
-    dp = cfg.get("data_pipeline")
-    if not isinstance(dp, Mapping) or dp.get("adaptation") != "manual":
-        efficiency_errors.append(
-            f"[{label}] data_pipeline.adaptation must be 'manual' with explicit cache/workers "
-            f"(empty or auto-adapted pipeline starves RTX 5090 / 5090 D v2)."
-        )
-    else:
-        adv = dp.get("advanced") if isinstance(dp.get("advanced"), Mapping) else {}
-        raw_cache = adv.get("decoded_cache_bytes")
-        if raw_cache is None:
+    if dataset_type != "gpu_katago_tensor":
+        prefetch = cfg.get("cuda_prefetch_batches", 0)
+        if not isinstance(prefetch, int) or prefetch < 1:
             efficiency_errors.append(
-                f"[{label}] data_pipeline.advanced.decoded_cache_bytes must be set (>= {MIN_DECODED_CACHE_GIB:.0f}GiB)."
+                f"[{label}] cuda_prefetch_batches={prefetch!r} must be >= 1 to hide H2D transfer."
+            )
+
+        dp = cfg.get("data_pipeline")
+        if not isinstance(dp, Mapping) or dp.get("adaptation") != "manual":
+            efficiency_errors.append(
+                f"[{label}] data_pipeline.adaptation must be 'manual' with explicit cache/workers "
+                f"(empty or auto-adapted pipeline starves RTX 5090 / 5090 D v2)."
             )
         else:
-            try:
-                cache_gib = parse_size_gib(raw_cache)
-            except ValueError as exc:
-                safety_errors.append(f"[{label}] {exc}")
+            adv = dp.get("advanced") if isinstance(dp.get("advanced"), Mapping) else {}
+            raw_cache = adv.get("decoded_cache_bytes")
+            if raw_cache is None:
+                efficiency_errors.append(
+                    f"[{label}] data_pipeline.advanced.decoded_cache_bytes must be set (>= {MIN_DECODED_CACHE_GIB:.0f}GiB)."
+                )
             else:
-                if cache_gib < MIN_DECODED_CACHE_GIB:
-                    efficiency_errors.append(
-                        f"[{label}] decoded_cache_bytes={raw_cache} ({cache_gib:.1f} GiB) < "
-                        f"{MIN_DECODED_CACHE_GIB:.0f} GiB minimum."
-                    )
-        decode_workers = adv.get("decode_workers", 0)
-        if not isinstance(decode_workers, int) or decode_workers < 4:
-            efficiency_errors.append(
-                f"[{label}] data_pipeline.advanced.decode_workers={decode_workers!r} must be >= 4."
-            )
-        if adv.get("pin_memory") is not True:
-            efficiency_errors.append(
-                f"[{label}] data_pipeline.advanced.pin_memory must be true."
-            )
+                try:
+                    cache_gib = parse_size_gib(raw_cache)
+                except ValueError as exc:
+                    safety_errors.append(f"[{label}] {exc}")
+                else:
+                    if cache_gib < MIN_DECODED_CACHE_GIB:
+                        efficiency_errors.append(
+                            f"[{label}] decoded_cache_bytes={raw_cache} ({cache_gib:.1f} GiB) < "
+                            f"{MIN_DECODED_CACHE_GIB:.0f} GiB minimum."
+                        )
+            decode_workers = adv.get("decode_workers", 0)
+            if not isinstance(decode_workers, int) or decode_workers < 4:
+                efficiency_errors.append(
+                    f"[{label}] data_pipeline.advanced.decode_workers={decode_workers!r} must be >= 4."
+                )
+            if adv.get("pin_memory") is not True:
+                efficiency_errors.append(
+                    f"[{label}] data_pipeline.advanced.pin_memory must be true."
+                )
 
     if stage == 2:
         margs = cfg.get("model_args") or {}

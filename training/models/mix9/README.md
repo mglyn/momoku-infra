@@ -27,11 +27,11 @@ Together these push steady-state throughput to **`48–57 it/s` (`198k–232k sa
 |---|---|---:|---:|---:|---:|---|
 | S1 `Mix9s` (Before `BS=1024 default`) | RTX 5090 | 24.68 | 25,277 | 1.00× | 2.16 h (192k) | Unfused baseline (82.3% GPU bubble) |
 | S1 `Mix9s` (`BS=4096 fused, graph=0`, PR #2) | RTX 5090 / 5090 D v2 | 16.4–34.6 | 67k–142k | 2.7–5.6× | ~23–45 min (48k) | CPU `line_encoding`, un-graphed LineTable (`505` kernels/step) |
-| **S1 `Mix9s` (After · `graph-fused + GPU enc`)** | **RTX 5090** | **48.4 avg / 56.8 peak** | **198k–232k** | **7.8–9.2×** | **~16.5 min (48k)** | **GPU Triton `line_encoding` + Inductor `_CompiledDualTower` + sentinel `e11` + Board-CTA `gather_mean4` + host Wins A/B/C** |
-| **S1 `Mix9s` (After · `graph-fused + GPU enc`)** | **RTX 5090 D v2** | **53.0–56.5** | **217k–232k** | **8.6–9.2×** | **~15–16 min (48k)** | **Same unified `torch 2.14.0+cu132` path** |
+| **S1 `Mix9s` (After · `gpu_katago_tensor + graph-fused`)** | **RTX 5090** | **66.8–67.3** | **274k–276k** | **10.9×** | **~11.9 min (48k)** | **GPU-resident compact tensor dataset (`0.069 ms/b`, `0` GIL) + Triton unpack/D4 + GPU `line_encoding` + Inductor `_CompiledDualTower`** |
+| **S1 `Mix9s` (After · `graph-fused + GPU enc`)** | **RTX 5090 D v2** | **53.0–56.5+** | **217k–232k+** | **8.6–9.2×** | **~15 min (48k)** | **Same unified `torch 2.14.0+cu132` path** |
 | S2 `Mix9sVQ` (Before `KeOps` exact FP32) | RTX 5090 D v2 | 7.99 | 32,711 | 1.00× | 29.2 min (14k) | `GpuConv1DOnDevice` = `57.77 ms/st`, DtoD `1,541 MB/st` |
 | S2 `Mix9sVQ` (PR #2 `fused + triton VQ`) | RTX 5090 / 5090 D v2 | 17.5–23.9 | 72k–98k | 2.2–3.0× | ~9.8–13.3 min (14k) | Chunked Triton VQ, `torch.bincount` D2H syncs (`9.13 ms/st`) |
-| **S2 `Mix9sVQ` (After · `graph-fused + Flash-VQ`)** | **RTX 5090** | **33.2 avg / 35.4 peak** | **136k–145k** | **4.2–4.4×** | **~7.0 min (14k)** | **SM80+ Top-8 `Flash-VQ` (`4.04 ms`, `0/85k` exact) + zero-sync `fast_bincount` + `apply_ste=False` + fused L2 EMA + `_CompiledDualTower`** |
+| **S2 `Mix9sVQ` (After · `gpu_katago_tensor + Flash-VQ`)** | **RTX 5090** | **41.3–41.5** | **169k–170k** | **5.2×** | **~5.6 min (14k)** | **`gpu_katago_tensor` (`98–99%` GPU, `475W`) + SM80+ Top-8 `Flash-VQ` (`4.04 ms`, `0/85k` exact) + zero-sync `fast_bincount`** |
 | **S2 `Mix9sVQ` (After · `graph-fused + Flash-VQ`)** | **RTX 5090 D v2** | **30.9–32.2** | **127k–132k** | **3.9–4.0×** | **~7.5 min (14k)** | **Same unified `torch 2.14.0+cu132` path** |
 
 Perfetto traces:
