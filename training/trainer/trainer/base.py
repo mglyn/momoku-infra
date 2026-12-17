@@ -60,6 +60,7 @@ from trainer.replica import (
 from utils.compile_utils import model_inductor_config, with_inductor_options
 from utils.cuda_utils import configure_cuda_memory_limit
 from utils.training_utils import (
+    WSDScheduler,
     build_lr_scheduler,
     build_optimizer,
     build_data_loader,
@@ -2869,7 +2870,7 @@ class BaseTrainer:
                         ),
                     )
                 )
-        if st.iteration % self.save_interval != 0:
+        if not force_state and st.iteration % self.save_interval != 0:
             self._temp_snapshot_iters.add(st.iteration)
 
         if (
@@ -5198,6 +5199,55 @@ class BaseTrainer:
             elapsed += (time.perf_counter() if now is None else now) - start
         return elapsed
 
+    def _wsd_schedulers(self) -> list[WSDScheduler]:
+        return [
+            s for s in getattr(self, "schedulers", {}).values()
+            if isinstance(s, WSDScheduler)
+        ]
+
+    def _current_wsd_stop_iteration(self) -> int | None:
+        stops = [
+            s.stop_iteration
+            for s in self._wsd_schedulers()
+            if s.stop_iteration is not None
+        ]
+        return min(stops) if stops else None
+
+    def _write_wsd_stop_manifest(
+        self,
+        final_iteration: int,
+        final_val_loss: dict | None,
+    ) -> None:
+        if not hasattr(self, "rundir") or not self.accelerator.is_main_process:
+            return
+        wsd = self._wsd_schedulers()
+        if not wsd:
+            return
+        primary = wsd[0]
+        payload = {
+            "version": 1,
+            "final_iteration": int(final_iteration),
+            "configured_iterations": int(self.iterations),
+            "decay_start_iter": primary.decay_start_iter,
+            "decay_iters": int(primary.decay_iters),
+            "trigger_reason": primary.trigger_reason,
+            "best_val_loss": (
+                None if not math.isfinite(primary.best_val_loss) else float(primary.best_val_loss)
+            ),
+            "best_val_iter": primary.best_val_iter,
+            "final_val_loss": (
+                {k: float(v) for k, v in final_val_loss.items()}
+                if isinstance(final_val_loss, dict)
+                else None
+            ),
+        }
+        out_path = os.path.join(self.rundir, "wsd_stopped.json")
+        tmp_path = out_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp_path, out_path)
+
     def run(self):
         """Run the full training loop from ``state.iteration`` to ``iterations``."""
         st = self.state
@@ -5221,11 +5271,19 @@ class BaseTrainer:
             self._pipeline_log_epoch = st.epoch
             gpu_loss_sum, gpu_aux_sum, gpu_metric_count = {}, {}, 0
             self._train_metric_schema = None
+            last_train_loss_dict = None
+            last_val_loss_dict = None
+            wsd_schedulers = self._wsd_schedulers()
+            wsd_stop_iter = self._current_wsd_stop_iteration()
+            wsd_stopped_cleanly = False
             for m in self.models.values():
                 m.train()
             self._checkpoint_safe = True
 
             while st.iteration < self.iterations:
+                if wsd_stop_iter is not None and st.iteration >= wsd_stop_iter:
+                    wsd_stopped_cleanly = True
+                    break
                 self._checkpoint_safe = False
                 self._optimizer_state_mutated = False
                 torch.compiler.cudagraph_mark_step_begin()
@@ -5267,6 +5325,7 @@ class BaseTrainer:
                         gpu_aux_sum,
                         gpu_metric_count,
                     )
+                    last_train_loss_dict = loss_dict
                     gpu_loss_sum, gpu_aux_sum, gpu_metric_count = {}, {}, 0
 
                 if st.iteration % self.log_interval == 0:
@@ -5286,16 +5345,44 @@ class BaseTrainer:
                     st.iteration % self.val_interval == 0
                     and self.val_loader is not None
                 )
+                wsd_final_step = (
+                    wsd_stop_iter is not None and st.iteration >= wsd_stop_iter
+                )
                 # Pipelined finite checks are drained one step late in steady
                 # state, but never across a validation pass or a checkpoint:
                 # neither may observe the product of a step whose finite
                 # result has not landed yet.
                 self._drain_pending_step_validity(
-                    include_current=save_due or val_due
+                    include_current=save_due or val_due or wsd_final_step
                 )
 
-                if val_due:
-                    self._validate()
+                if val_due or (wsd_final_step and self.val_loader is not None):
+                    last_val_loss_dict = self._validate()
+                    if wsd_schedulers and isinstance(last_val_loss_dict, dict):
+                        val_total = last_val_loss_dict.get("total_loss")
+                        val_v = last_val_loss_dict.get("value_loss")
+                        train_v = (
+                            last_train_loss_dict.get("value_loss")
+                            if isinstance(last_train_loss_dict, dict)
+                            else None
+                        )
+                        if val_total is not None:
+                            for sched in wsd_schedulers:
+                                triggered, stop_it, reason = sched.observe_validation(
+                                    st.iteration,
+                                    val_total,
+                                    train_v=train_v,
+                                    val_v=val_v,
+                                )
+                                if triggered and stop_it is not None:
+                                    accelerator.print(
+                                        f"[WSD AUTO-DECAY] Triggered at iter {st.iteration}/{self.iterations}"
+                                        f" (reason={reason}) -> cosine cooldown {sched.decay_iters} steps,"
+                                        f" clean stop at iter {stop_it}."
+                                    )
+                            wsd_stop_iter = self._current_wsd_stop_iteration()
+                            if wsd_stop_iter is not None and st.iteration >= wsd_stop_iter:
+                                wsd_final_step = True
 
                 if self.profiler is NULL_PROFILER:
                     self.profiler.step(st.iteration)
@@ -5311,6 +5398,13 @@ class BaseTrainer:
                 if save_due:
                     self._save_checkpoint()
 
+                if wsd_final_step:
+                    wsd_stopped_cleanly = True
+                    accelerator.print(
+                        f"[WSD AUTO-STOP] Completed cosine cooldown at iter {st.iteration}/{self.iterations}."
+                    )
+                    break
+
             if self._last_state_save_iteration != st.iteration:
                 # The final iteration's pipelined finite check must land
                 # before its state can be committed.
@@ -5319,6 +5413,12 @@ class BaseTrainer:
             # A save may still be committing on the background writer; the
             # run is not finished until its files are on disk.
             self._flush_async_checkpoint_collectively()
+            if wsd_stopped_cleanly or (wsd_schedulers and st.iteration >= self.iterations):
+                self._run_synchronized_operation(
+                    "wsd stop manifest",
+                    lambda: self._write_wsd_stop_manifest(st.iteration, last_val_loss_dict),
+                    main_process_only=True,
+                )
         except BaseException as exc:
             primary_exception = exc
             if (
@@ -6485,6 +6585,7 @@ class BaseTrainer:
         # progress prints run on each node's local main
         self._log_last_time += val_elapsed_time
         self._show_last_time += val_elapsed_time
+        return val_loss_dict
 
     # ── Hooks for subclasses ──────────────────────────────────────
 

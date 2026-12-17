@@ -260,6 +260,48 @@ def _validate_stage_config(
     if not isinstance(ema_decay, (int, float)) or not (0.0 < float(ema_decay) < 1.0):
         safety_errors.append(f"[{label}] ema_decay must be in (0, 1), got {ema_decay!r}.")
 
+    sched_type = cfg.get("lr_scheduler_type", "constant")
+    if sched_type == "wsd":
+        s_args = cfg.get("lr_scheduler_args") or {}
+        if not isinstance(s_args, Mapping):
+            safety_errors.append(f"[{label}] lr_scheduler_args must be a mapping for wsd.")
+        else:
+            warmup_iters = s_args.get("warmup_iters", 2000)
+            min_stable_iters = s_args.get("min_stable_iters", 48000)
+            decay_iters = s_args.get("decay_iters", 24000)
+            patience = s_args.get("patience", 2)
+            min_delta = s_args.get("min_delta", 0.0008)
+            auto_stop = bool(s_args.get("auto_stop", True))
+            if type(warmup_iters) is not int or warmup_iters < 0:
+                safety_errors.append(f"[{label}] wsd warmup_iters must be an int >= 0, got {warmup_iters!r}.")
+            if type(decay_iters) is not int or decay_iters <= 0 or (
+                type(iterations) is int and decay_iters >= iterations
+            ):
+                safety_errors.append(
+                    f"[{label}] wsd decay_iters ({decay_iters!r}) must be in [1, iterations - 1] "
+                    f"(iterations={iterations!r})."
+                )
+            if type(min_stable_iters) is not int or (
+                type(warmup_iters) is int and min_stable_iters < warmup_iters
+            ):
+                safety_errors.append(
+                    f"[{label}] wsd min_stable_iters ({min_stable_iters!r}) must be >= warmup_iters ({warmup_iters!r})."
+                )
+            if type(patience) is not int or patience < 1:
+                safety_errors.append(f"[{label}] wsd patience must be an int >= 1, got {patience!r}.")
+            if not isinstance(min_delta, (int, float)) or isinstance(min_delta, bool) or float(min_delta) < 0.0:
+                safety_errors.append(f"[{label}] wsd min_delta must be >= 0, got {min_delta!r}.")
+            if auto_stop:
+                val_interval = cfg.get("val_interval")
+                if not cfg.get("val_datas"):
+                    safety_errors.append(
+                        f"[{label}] wsd auto_stop=true requires non-empty val_datas."
+                    )
+                if type(val_interval) is not int or val_interval <= 0:
+                    safety_errors.append(
+                        f"[{label}] wsd auto_stop=true requires val_interval > 0, got {val_interval!r}."
+                    )
+
     # Dataset & pipeline checks (PITFALLS.md 2.2)
     dataset_type = cfg.get("dataset_type")
     num_worker = cfg.get("num_worker", 0)

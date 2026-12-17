@@ -621,5 +621,272 @@ class Stage2OptimizationAccuracyTests(unittest.TestCase):
                     torch.testing.assert_close(got[key], exp[key], atol=0, rtol=0)
 
 
+@unittest.skipIf(torch is None, "PyTorch is required for WSD auto-stopping tests")
+class WSDAutoStoppingTests(unittest.TestCase):
+    def test_wsd_warmup_stable_triggered_decay_and_resume_parity(self):
+        from utils.training_utils import WSDScheduler, build_lr_scheduler
+
+        p = nn.Parameter(torch.zeros(4))
+        opt = torch.optim.AdamW([p], lr=1.0)
+        sched = build_lr_scheduler(
+            opt,
+            "wsd",
+            iterations=20,
+            warmup_iters=2,
+            min_stable_iters=6,
+            decay_iters=4,
+            eta_min=0.0,
+            warmup_start_factor=0.1,
+            patience=2,
+            min_delta=0.001,
+        )
+        self.assertIsInstance(sched, WSDScheduler)
+        # Initial warmup step 0
+        self.assertAlmostEqual(opt.param_groups[0]["lr"], 0.1, places=6)
+
+        # Step 1 -> warmup midpoint 0.55; Step 2 -> stable 1.0
+        sched.step()
+        self.assertAlmostEqual(opt.param_groups[0]["lr"], 0.55, places=6)
+        sched.step()
+        self.assertAlmostEqual(opt.param_groups[0]["lr"], 1.0, places=6)
+
+        # Steps 3..6 remain in stable plateau
+        for _ in range(4):
+            sched.step()
+            self.assertAlmostEqual(opt.param_groups[0]["lr"], 1.0, places=6)
+
+        # Validation improves at iter 2, plateaus at iter 4 (< min_stable_iters), plateaus again at iter 6 -> trigger!
+        self.assertEqual(sched.observe_validation(2, 0.600), (False, None, ""))
+        self.assertEqual(sched.observe_validation(4, 0.600), (False, None, ""))
+        triggered, stop_it, reason = sched.observe_validation(6, 0.5995)
+        self.assertTrue(triggered)
+        self.assertEqual(stop_it, 10)
+        self.assertIn("val_plateau", reason)
+
+        # Mid-decay state_dict save & restore parity
+        sched.step()  # step 7 -> progress 0.25
+        lr7 = opt.param_groups[0]["lr"]
+        self.assertGreater(lr7, 0.8)
+        self.assertLess(lr7, 0.9)
+        saved_state = sched.state_dict()
+
+        p2 = nn.Parameter(torch.zeros(4))
+        opt2 = torch.optim.AdamW([p2], lr=1.0)
+        sched2 = build_lr_scheduler(
+            opt2,
+            "wsd",
+            iterations=20,
+            warmup_iters=2,
+            min_stable_iters=6,
+            decay_iters=4,
+            eta_min=0.0,
+            warmup_start_factor=0.1,
+            patience=2,
+            min_delta=0.001,
+        )
+        sched2.load_state_dict(saved_state)
+        self.assertEqual(sched2.decay_start_iter, 6)
+        self.assertEqual(sched2.stop_iteration, 10)
+
+        for _ in range(3):
+            sched.step()
+            sched2.step()
+            self.assertAlmostEqual(opt.param_groups[0]["lr"], opt2.param_groups[0]["lr"], places=8)
+        # At stop_iteration=10, LR reached eta_min=0.0
+        self.assertAlmostEqual(opt.param_groups[0]["lr"], 0.0, places=6)
+
+    def test_wsd_overfit_gap_trigger_and_ceiling_fallback(self):
+        from utils.training_utils import build_lr_scheduler
+
+        p = nn.Parameter(torch.zeros(2))
+        opt = torch.optim.AdamW([p], lr=0.002)
+        sched = build_lr_scheduler(
+            opt,
+            "wsd",
+            iterations=100,
+            warmup_iters=0,
+            min_stable_iters=20,
+            decay_iters=10,
+            patience=2,
+            min_delta=0.0001,
+            overfit_gap_v=0.0015,
+        )
+        # val_total keeps improving, but val_v - train_v exceeds overfit_gap_v twice
+        self.assertEqual(sched.observe_validation(10, 0.55, train_v=0.150, val_v=0.153), (False, None, ""))
+        triggered, stop_it, reason = sched.observe_validation(20, 0.54, train_v=0.145, val_v=0.148)
+        self.assertTrue(triggered)
+        self.assertEqual(stop_it, 30)
+        self.assertIn("overfit_gap_v", reason)
+
+        # Ceiling fallback when auto_stop=False or val keeps improving
+        opt2 = torch.optim.AdamW([p], lr=0.002)
+        sched2 = build_lr_scheduler(
+            opt2,
+            "wsd",
+            iterations=100,
+            warmup_iters=0,
+            min_stable_iters=20,
+            decay_iters=10,
+            auto_stop=False,
+        )
+        self.assertEqual(sched2.observe_validation(80, 0.50), (False, None, ""))
+        trig2, stop2, reason2 = sched2.observe_validation(90, 0.49)
+        self.assertTrue(trig2)
+        self.assertEqual(stop2, 100)
+        self.assertIn("max_iterations_ceiling", reason2)
+
+    def test_wsd_preflight_checks_and_invalid_args(self):
+        from training.models.mix9.preflight import _validate_stage_config
+
+        base_cfg = {
+            "model_type": "mix9s",
+            "batch_size": 4096,
+            "iterations": 192000,
+            "save_interval": 8000,
+            "val_interval": 8000,
+            "ema_decay": 0.999,
+            "dataset_type": "gpu_katago_tensor",
+            "num_worker": 0,
+            "train_datas": ["/tmp/fake_train"],
+            "val_datas": ["/tmp/fake_val"],
+            "dataset_args": {"apply_symmetry": True},
+            "val_dataset_args": {"apply_symmetry": False},
+            "data_pipelines": {},
+            "lr_scheduler_type": "wsd",
+            "lr_scheduler_args": {
+                "warmup_iters": 2000,
+                "min_stable_iters": 48000,
+                "decay_iters": 24000,
+                "patience": 2,
+                "min_delta": 0.0008,
+                "auto_stop": True,
+            },
+        }
+        safety, eff = [], []
+        _validate_stage_config(base_cfg, stage=1, safety_errors=safety, efficiency_errors=eff, check_shards_exist=False)
+        self.assertEqual(safety, [])
+        self.assertEqual(eff, [])
+
+        # Missing val_datas with auto_stop=True must fail safety check
+        bad_cfg = dict(base_cfg, val_datas=[])
+        safety_bad, eff_bad = [], []
+        _validate_stage_config(bad_cfg, stage=1, safety_errors=safety_bad, efficiency_errors=eff_bad, check_shards_exist=False)
+        self.assertTrue(any("val_datas" in e for e in safety_bad))
+
+        # decay_iters >= iterations must fail safety check
+        bad_decay = dict(base_cfg, lr_scheduler_args={**base_cfg["lr_scheduler_args"], "decay_iters": 192000})
+        safety_decay, eff_decay = [], []
+        _validate_stage_config(bad_decay, stage=1, safety_errors=safety_decay, efficiency_errors=eff_decay, check_shards_exist=False)
+        self.assertTrue(any("decay_iters" in e for e in safety_decay))
+
+    def test_wsd_end_to_end_train_and_manifest_handoff(self):
+        import json
+        import os
+        import subprocess
+        import tempfile
+        import numpy as np
+        import yaml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            data_dir.mkdir()
+            n_rows = 32
+            planes = np.zeros((n_rows, 3, 225), dtype=np.uint8)
+            planes[:, 0, :] = 1
+            planes[:, 1, 112] = 1
+            packed = np.packbits(planes, axis=2, bitorder="big")
+            g_in = np.zeros((n_rows, 19), dtype=np.float32)
+            g_in[:, 5] = 1.0
+            g_tgt = np.zeros((n_rows, 64), dtype=np.float32)
+            g_tgt[:, 16] = 0.5
+            g_tgt[:, 17] = 0.3
+            g_tgt[:, 18] = 0.2
+            p_tgt = np.zeros((n_rows, 2, 226), dtype=np.int16)
+            p_tgt[:, 0, 113] = 30000
+            np.savez_compressed(
+                data_dir / "s0.npz",
+                binaryInputNCHWPacked=packed,
+                globalInputNC=g_in,
+                globalTargetsNC=g_tgt,
+                policyTargetsNCMove=p_tgt,
+            )
+
+            rundir = Path(tmp) / "run_wsd"
+            cfg_path = Path(tmp) / "wsd_stage1.yaml"
+            cfg = {
+                "rundir": str(rundir),
+                "model_type": "mix9s",
+                "model_args": {
+                    "dim_middle": 16,
+                    "dim_feature": 16,
+                    "dim_policy": 8,
+                    "dim_value": 16,
+                    "dim_dwconv": 8,
+                    "input_type": "basicns",
+                },
+                "data_pipelines": {},
+                "dataset_type": "gpu_katago_tensor",
+                "train_datas": [str(data_dir)],
+                "dataset_args": {"rules": ["freestyle"], "rule": "freestyle", "boardsizes": 15, "apply_symmetry": True, "value_td_level": 4},
+                "val_datas": [str(data_dir)],
+                "val_dataset_type": "batched_katago_numpy",
+                "val_dataset_args": {"rules": ["freestyle"], "rule": "freestyle", "boardsizes": 15, "apply_symmetry": False, "value_td_level": 4},
+                "num_worker": 0,
+                "loss_type": "KL+KL",
+                "loss_args": {"policy_reg_lambda": 0.001, "value_policy_ratio": 4},
+                "batch_size": 8,
+                "optim_type": "adamw",
+                "learning_rate": 0.001,
+                "lr_scheduler_type": "wsd",
+                "lr_scheduler_args": {
+                    "warmup_iters": 1,
+                    "min_stable_iters": 4,
+                    "decay_iters": 4,
+                    "patience": 1,
+                    "min_delta": 1e9,
+                    "auto_stop": True,
+                },
+                "iterations": 16,
+                "log_interval": 2,
+                "show_interval": 2,
+                "val_interval": 2,
+                "save_interval": 4,
+                "temp_save_interval": 4,
+                "ema_decay": 0.99,
+                "random_seed": 42,
+            }
+            cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+
+            env = dict(os.environ)
+            env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{TRAINER_DIR}"
+            env["CUDA_VISIBLE_DEVICES"] = ""
+            proc = subprocess.run(
+                [sys.executable, str(TRAINER_DIR / "train.py"), "-c", str(cfg_path)],
+                cwd=str(TRAINER_DIR),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, f"train.py failed:\n{proc.stdout}\n{proc.stderr}")
+            self.assertIn("[WSD AUTO-DECAY]", proc.stdout)
+            self.assertIn("[WSD AUTO-STOP]", proc.stdout)
+
+            manifest_path = rundir / "wsd_stopped.json"
+            self.assertTrue(manifest_path.is_file(), "Missing wsd_stopped.json after WSD stop")
+            meta = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(meta["final_iteration"], 8)
+            self.assertEqual(meta["decay_start_iter"], 4)
+            self.assertEqual(meta["configured_iterations"], 16)
+            self.assertIn("val_plateau", meta["trigger_reason"])
+
+            ema_ckpt = rundir / "ckpts" / "ckpt_ema0.99_mix9s_basicns_16f8p16v8d_0000008.pt"
+            self.assertTrue(ema_ckpt.is_file(), f"Missing exact WSD final EMA checkpoint {ema_ckpt}")
+
+    def test_train_mix9svq_find_stage_ema_ckpt_honors_wsd_manifest(self):
+        script_text = (ROOT / "training" / "scripts" / "train_mix9svq.sh").read_text(encoding="utf-8")
+        self.assertIn("wsd_stopped.json", script_text)
+        self.assertIn("type(wsd_final) is not int", script_text)
+
+
 if __name__ == "__main__":
     unittest.main()
