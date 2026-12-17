@@ -1,7 +1,6 @@
 # NNUE Training Experiment Ledger
 
-See [Mix9 stage and label audit](MIX9_DIAGNOSTICS.md) for v9.1 EMA, VQ and
-engine comparisons, stratified b24 reanalysis and the soft reversal protocol.
+Historical v9.1 STC match results (retained v7; no LTC for v9.1):
 
 | Candidate vs base (STC) | Games | Elo +/- 95% | LLR | Pentanomial | Seconds | Decision |
 |---|---:|---:|---:|---|---:|---|
@@ -388,7 +387,7 @@ isolate the effect of batch size.
 
 ## v8 — Native 3-Layer Hard-D4 Symmetry + Asymmetric Value KD (`12.89M` rows, `momoku_mix9svq_v8.bin.lz4`)
 
-- **Goal**: Test native 3-layer hard-D4 symmetry (`patches/trainer-d4-hard-symmetry.patch`) combined with reduced Value KD (`val_kd_alpha = 0.10`, `mate_val_kd_alpha = 0.00` for `W/L > 0.985`, `pol_kd_alpha = 0.70`, `policy_temp = 1.0`, largest-remainder `policy_sum = 30000`).
+- **Goal**: Test native 3-layer hard-D4 symmetry (archived historical trainer variant) combined with reduced Value KD (`val_kd_alpha = 0.10`, `mate_val_kd_alpha = 0.00` for `W/L > 0.985`, `pol_kd_alpha = 0.70`, `policy_temp = 1.0`, largest-remainder `policy_sum = 30000`).
 - **Dataset (`blended_v8`, `12,894,124` train / `182,490` val = `13,076,614` rows across `267` shards, `38.3 s` / 32 cores)**:
   - 100% per-row alignment audit: `max_tp_occ = 0.00e+00`, `min_val_corr = 0.9369`, `min_top1@5 = 0.9180`, `590` symmetric boards stabilizer-averaged, `3,276,373` (`25.1%`) high-confidence rows protected (`mate_val_kd_alpha = 0.00`), `W/L/D = 0.353 / 0.324 / 0.323`, `avg_nz_pol = 100.2`.
 - **Training (4× RTX 4090 DDP `bf16`, `120 GiB` manual decoded cache, `113 min` total)**:
