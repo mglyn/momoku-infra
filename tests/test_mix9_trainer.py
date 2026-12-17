@@ -342,6 +342,7 @@ class Stage2OptimizationAccuracyTests(unittest.TestCase):
         ).eval()
         x = torch.randn(10, 8)
         x[0].zero_()
+        x[1].fill_(1e-7)  # 0 < ||x|| < 1e-6 -> continuous linear scaling
         exact_idx = torch.cdist(x, vq.codebook.detach()).argmin(dim=-1)
         with (
             torch.no_grad(),
@@ -349,8 +350,43 @@ class Stage2OptimizationAccuracyTests(unittest.TestCase):
         ):
             y_ste, _ = vq(x, apply_ste=True)
             y_noste, _ = vq(x, apply_ste=False)
-        torch.testing.assert_close(y_noste, y_ste, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(y_noste[0], y_ste[0], atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(y_noste[2:], y_ste[2:], atol=1e-5, rtol=1e-5)
         self.assertEqual(float(y_noste[0].abs().max().item()), 0.0)
+        expected_sub = vq.codebook.detach()[exact_idx[1]] * (x[1].norm() / 1e-6)
+        torch.testing.assert_close(y_noste[1], expected_sub, atol=1e-6, rtol=1e-6)
+
+    def test_flash_vq_find_nvcc_scans_cu13_and_warns_once_on_missing(self):
+        """_find_nvcc() must scan site-packages/nvidia/cu13/bin/nvcc and warn once on fallback."""
+        import os
+        import tempfile
+        import warnings
+        from pathlib import Path
+        from unittest.mock import patch
+        import training.models.mix9.flash_vq as fv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_nvcc = Path(tmp) / "nvidia" / "cu13" / "bin" / "nvcc"
+            fake_nvcc.parent.mkdir(parents=True, exist_ok=True)
+            fake_nvcc.write_text("#!/bin/sh\n", encoding="utf-8")
+            with (
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(fv.shutil, "which", return_value=None),
+                patch.object(fv.sysconfig, "get_path", return_value=tmp),
+            ):
+                self.assertEqual(fv._find_nvcc(), str(fake_nvcc))
+
+        prev_warned = fv._FALLBACK_WARNED
+        try:
+            fv._FALLBACK_WARNED = False
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                fv._warn_fallback_once("missing nvcc")
+                fv._warn_fallback_once("missing nvcc again")
+            self.assertEqual(len(caught), 1)
+            self.assertIn("cuda-toolkit[nvcc]", str(caught[0].message))
+        finally:
+            fv._FALLBACK_WARNED = prev_warned
 
 
 if __name__ == "__main__":

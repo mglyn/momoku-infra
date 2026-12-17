@@ -11,5 +11,7 @@ tensorboard>=2.16
 pybind11>=2.12
 setuptools>=78.1.1,<81.0.0
 wheel
-# pykeops is NOT required for unified torch==2.14.0+cu132 Triton VQ training.
+# pykeops is NOT required for unified torch==2.14.0+cu132 Triton/Flash-VQ training.
+# GPU venvs built via scripts/setup_env.sh also install cuda-toolkit[nvcc] matching
+# the pinned torch cu132 toolkit so SM80+ Flash-VQ compiles without system /usr/local/cuda.
 # Install pykeops==2.3 manually only if running legacy `--vq keops` ablations.

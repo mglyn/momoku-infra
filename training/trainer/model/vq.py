@@ -1067,8 +1067,8 @@ class VectorQuantize(nn.Module):
             # (and scales sub-1e-6 norms linearly), so preserve that exact zero-norm behavior
             # without building the discarded autograd graph.
             if self.rotation_trick and not self._exact_forward:
-                nonzero = x.detach().norm(dim=-1, keepdim=True) >= 1e-6
-                x_q = torch.where(nonzero, quantized.detach(), torch.zeros_like(quantized))
+                scale = (x.detach().norm(dim=-1, keepdim=True) / 1e-6).clamp_(max=1.0)
+                x_q = quantized.detach() * scale
             else:
                 x_q = quantized.detach()
         elif self.rotation_trick:
