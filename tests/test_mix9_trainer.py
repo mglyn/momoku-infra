@@ -607,6 +607,7 @@ class Stage2OptimizationAccuracyTests(unittest.TestCase):
             ds2.runtime_context = ctx
             st2 = ds2._build_partitioned_stream()
             self.assertEqual(st2.signature_state(), st1.signature_state())
+            self.assertEqual(st1.signature_state()["storage_tier"], ds1.storage_tier)
             st2.load_state_dict(saved)
 
             resumed = []

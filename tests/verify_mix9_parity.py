@@ -190,6 +190,30 @@ def check_triton_ops() -> dict:
                 np.testing.assert_allclose(out_ds["value_target"][r].cpu().numpy(), ref_row["value_target"], atol=0, rtol=0)
                 np.testing.assert_allclose(out_ds["stm_input"][r].cpu().numpy(), ref_row["stm_input"], atol=0, rtol=0)
 
+        # Also exercise Tier 2 (pinned_ram) 3-slot pinned ring back-to-back across >3 async steps
+        # without host sync between batches to verify zero host-write vs DMA-read races.
+        pin_ds = GpuKatagoTensorDataset(
+            file_list=[shard_ds], boardsizes={(15, 15)}, apply_symmetry=True, value_td_level=4,
+            rule="freestyle", batch_size=8, drop_last=False, vram_budget_gib=0.0,
+        )
+        assert pin_ds.storage_tier == "pinned_ram", f"Expected pinned_ram tier, got {pin_ds.storage_tier}"
+        assert pin_ds._pin_ring is not None and len(pin_ds._pin_ring) == 3
+        queued = []
+        for sym_id in range(8):
+            start = (sym_id * 4) % (n_ds - 8)
+            idx_cpu = torch.arange(start, start + 8, dtype=torch.int64)
+            syms_cpu = torch.full((8,), sym_id, dtype=torch.int32)
+            queued.append((start, sym_id, pin_ds.assemble_batch(idx_cpu, syms_cpu)))
+        torch.cuda.synchronize()
+        for start, sym_id, out_pin in queued:
+            sym_obj = Symmetry(sym_id)
+            for j in range(8):
+                ref_row = ref_ds[start + j]
+                np.testing.assert_array_equal(out_pin["board_input"][j].cpu().numpy(), sym_obj.apply_to_array(ref_row["board_input"]))
+                np.testing.assert_allclose(out_pin["policy_target"][j].cpu().numpy(), sym_obj.apply_to_array(ref_row["policy_target"]), atol=1e-6, rtol=1e-6)
+                np.testing.assert_allclose(out_pin["value_target"][j].cpu().numpy(), ref_row["value_target"], atol=0, rtol=0)
+                np.testing.assert_allclose(out_pin["stm_input"][j].cpu().numpy(), ref_row["stm_input"], atol=0, rtol=0)
+
     return {"triton_ops_pass": True, "max_bwd_err_fp32": max_bwd_fp32, "max_bwd_err_bf16": max_bwd_bf16}
 
 
