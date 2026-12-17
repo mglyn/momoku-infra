@@ -106,7 +106,7 @@ find_stage_ema_ckpt() {
   local cfg_path="$1"
   local allow_nonfinal="$2"
   "$VENV_PY" - "$cfg_path" "$allow_nonfinal" <<'PY'
-import contextlib, glob, os, re, sys, yaml
+import contextlib, glob, json, os, re, sys, yaml
 
 cfg_path = sys.argv[1]
 allow_nonfinal = sys.argv[2] == "1"
@@ -115,6 +115,17 @@ with open(cfg_path, "r", encoding="utf-8") as f:
 
 rundir = cfg["rundir"]
 expected_iters = int(cfg["iterations"])
+wsd_manifest = os.path.join(rundir, "wsd_stopped.json")
+if os.path.isfile(wsd_manifest):
+    with open(wsd_manifest, "r", encoding="utf-8") as mf:
+        meta = json.load(mf)
+    wsd_final = meta.get("final_iteration")
+    if type(wsd_final) is not int or wsd_final <= 0 or wsd_final > expected_iters:
+        raise SystemExit(
+            f"ERROR: Invalid wsd_stopped.json final_iteration={wsd_final!r} "
+            f"(configured iterations={expected_iters}) in {wsd_manifest}"
+        )
+    expected_iters = wsd_final
 ema_decay = cfg.get("ema_decay")
 if not ema_decay:
     raise SystemExit(f"ERROR: Config {cfg_path} does not set ema_decay")

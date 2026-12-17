@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain
-from math import isfinite
+from math import cos, isfinite, pi
 from numbers import Real
 
 import numpy as np
@@ -278,6 +278,179 @@ def build_optimizer(
     return OPTIMIZERS[optim_type](parameters, model, lr, weight_decay, **kwargs)
 
 
+class WSDScheduler(optim.lr_scheduler.LRScheduler):
+    """Warmup-Stable-Decay (WSD) LR scheduler with validation-triggered cosine cooldown.
+
+    Phases:
+      1. Warmup: linear ramp from ``base_lr * warmup_start_factor`` to ``base_lr``
+         over ``warmup_iters`` steps.
+      2. Stable: constant ``base_lr`` until either validation triggers cooldown
+         (``observe_validation``) or ``max_iterations - decay_iters`` is reached.
+      3. Decay: cosine annealing from ``base_lr`` down to ``eta_min`` over
+         ``decay_iters`` steps, ending cleanly at ``stop_iteration``.
+
+    All dynamic trigger state is stored in ``state_dict()`` so ``--resume`` works
+    identically before or during the decay tail.
+    """
+
+    def __init__(
+        self,
+        optimizer,
+        max_iterations: int,
+        *,
+        warmup_iters: int = 2000,
+        min_stable_iters: int = 48000,
+        decay_iters: int = 24000,
+        eta_min: float = 1e-5,
+        warmup_start_factor: float = 0.05,
+        auto_stop: bool = True,
+        patience: int = 2,
+        min_delta: float = 0.0008,
+        overfit_gap_v: float | None = None,
+        last_epoch: int = -1,
+    ):
+        if type(max_iterations) is not int or max_iterations <= 0:
+            raise ValueError(f"max_iterations must be a positive int, got {max_iterations!r}")
+        if type(warmup_iters) is not int or warmup_iters < 0:
+            raise ValueError(f"warmup_iters must be >= 0, got {warmup_iters!r}")
+        if type(decay_iters) is not int or decay_iters <= 0 or decay_iters >= max_iterations:
+            raise ValueError(
+                f"decay_iters must be in [1, max_iterations - 1], got {decay_iters!r} "
+                f"(max_iterations={max_iterations})"
+            )
+        if type(min_stable_iters) is not int or min_stable_iters < warmup_iters:
+            raise ValueError(
+                f"min_stable_iters ({min_stable_iters!r}) must be >= warmup_iters ({warmup_iters!r})"
+            )
+        if not (0.0 < float(warmup_start_factor) <= 1.0):
+            raise ValueError(f"warmup_start_factor must be in (0, 1], got {warmup_start_factor!r}")
+        if float(eta_min) < 0.0:
+            raise ValueError(f"eta_min must be >= 0, got {eta_min!r}")
+        if type(patience) is not int or patience < 1:
+            raise ValueError(f"patience must be >= 1, got {patience!r}")
+        if float(min_delta) < 0.0:
+            raise ValueError(f"min_delta must be >= 0, got {min_delta!r}")
+        if overfit_gap_v is not None and not isfinite(float(overfit_gap_v)):
+            raise ValueError(f"overfit_gap_v must be finite or None, got {overfit_gap_v!r}")
+
+        self.max_iterations = max_iterations
+        self.warmup_iters = warmup_iters
+        self.min_stable_iters = min_stable_iters
+        self.decay_iters = decay_iters
+        self.eta_min = float(eta_min)
+        self.warmup_start_factor = float(warmup_start_factor)
+        self.auto_stop = bool(auto_stop)
+        self.patience = patience
+        self.min_delta = float(min_delta)
+        self.overfit_gap_v = None if overfit_gap_v is None else float(overfit_gap_v)
+
+        self.decay_start_iter: int | None = None
+        self.stop_iteration: int | None = None
+        self.trigger_reason: str | None = None
+        self.best_val_loss: float = float("inf")
+        self.best_val_iter: int | None = None
+        self.bad_val_count: int = 0
+        self.bad_gap_count: int = 0
+        self.last_val_loss: float | None = None
+        self.last_gap_v: float | None = None
+
+        super().__init__(optimizer, last_epoch=last_epoch)
+
+    def get_lr(self):
+        step = max(0, int(self.last_epoch))
+        if self.warmup_iters > 0 and step < self.warmup_iters:
+            frac = step / float(self.warmup_iters)
+            factor = self.warmup_start_factor + (1.0 - self.warmup_start_factor) * frac
+            return [base_lr * factor for base_lr in self.base_lrs]
+
+        decay_start = self.decay_start_iter
+        if decay_start is None:
+            ceiling_start = self.max_iterations - self.decay_iters
+            if step >= ceiling_start:
+                decay_start = ceiling_start
+            else:
+                return list(self.base_lrs)
+
+        progress = min(1.0, max(0.0, (step - decay_start) / float(self.decay_iters)))
+        cos_factor = 0.5 * (1.0 + cos(pi * progress))
+        return [
+            self.eta_min + (base_lr - self.eta_min) * cos_factor
+            for base_lr in self.base_lrs
+        ]
+
+    def observe_validation(
+        self,
+        iteration: int,
+        val_total: float,
+        *,
+        train_v: float | None = None,
+        val_v: float | None = None,
+    ) -> tuple[bool, int | None, str]:
+        """Record a held-out validation measurement and decide whether to trigger decay.
+
+        Returns ``(triggered_now, stop_iteration, reason)``.
+        """
+        val_total = float(val_total)
+        if not isfinite(val_total):
+            return False, self.stop_iteration, ""
+        self.last_val_loss = val_total
+
+        if val_total < self.best_val_loss - self.min_delta:
+            self.best_val_loss = val_total
+            self.best_val_iter = int(iteration)
+            self.bad_val_count = 0
+        else:
+            self.bad_val_count += 1
+
+        if (
+            self.overfit_gap_v is not None
+            and train_v is not None
+            and val_v is not None
+            and isfinite(float(train_v))
+            and isfinite(float(val_v))
+        ):
+            gap_v = float(val_v) - float(train_v)
+            self.last_gap_v = gap_v
+            if gap_v > self.overfit_gap_v:
+                self.bad_gap_count += 1
+            else:
+                self.bad_gap_count = 0
+
+        if self.decay_start_iter is not None:
+            return False, self.stop_iteration, ""
+
+        ceiling_start = self.max_iterations - self.decay_iters
+        if iteration >= ceiling_start:
+            self.decay_start_iter = int(iteration)
+            self.stop_iteration = min(self.max_iterations, int(iteration) + self.decay_iters)
+            self.trigger_reason = f"max_iterations_ceiling({iteration}/{self.max_iterations})"
+            return True, self.stop_iteration, self.trigger_reason
+
+        if not self.auto_stop or iteration < self.min_stable_iters:
+            return False, None, ""
+
+        reason = None
+        if self.bad_val_count >= self.patience:
+            reason = (
+                f"val_plateau(best={self.best_val_loss:.4f}@{self.best_val_iter},"
+                f" cur={val_total:.4f}, bad={self.bad_val_count})"
+            )
+        elif self.overfit_gap_v is not None and self.bad_gap_count >= self.patience:
+            gap_str = f"{self.last_gap_v:+.4f}" if self.last_gap_v is not None else "n/a"
+            reason = (
+                f"overfit_gap_v(gap={gap_str}>{self.overfit_gap_v:.4f},"
+                f" bad={self.bad_gap_count})"
+            )
+
+        if reason is not None:
+            self.decay_start_iter = int(iteration)
+            self.stop_iteration = min(self.max_iterations, int(iteration) + self.decay_iters)
+            self.trigger_reason = reason
+            return True, self.stop_iteration, reason
+
+        return False, None, ""
+
+
 def build_lr_scheduler(optimizer, lr_schedule_type, iterations, last_it=-1, **kwargs):
     if lr_schedule_type == "constant":
         scheduler = optim.lr_scheduler.ConstantLR(optimizer, factor=1.0, total_iters=iterations, last_epoch=last_it)
@@ -288,6 +461,21 @@ def build_lr_scheduler(optimizer, lr_schedule_type, iterations, last_it=-1, **kw
     elif lr_schedule_type == "cosine":
         eta_min = kwargs.get("eta_min", 1e-5)
         scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=iterations, eta_min=eta_min, last_epoch=last_it)
+    elif lr_schedule_type == "wsd":
+        scheduler = WSDScheduler(
+            optimizer,
+            max_iterations=iterations,
+            warmup_iters=int(kwargs.get("warmup_iters", 2000)),
+            min_stable_iters=int(kwargs.get("min_stable_iters", 48000)),
+            decay_iters=int(kwargs.get("decay_iters", 24000)),
+            eta_min=float(kwargs.get("eta_min", 1e-5)),
+            warmup_start_factor=float(kwargs.get("warmup_start_factor", 0.05)),
+            auto_stop=bool(kwargs.get("auto_stop", True)),
+            patience=int(kwargs.get("patience", 2)),
+            min_delta=float(kwargs.get("min_delta", 0.0008)),
+            overfit_gap_v=kwargs.get("overfit_gap_v", None),
+            last_epoch=last_it,
+        )
     else:
         raise ValueError(f"Unsupported lr scheduler: {lr_schedule_type}")
 
