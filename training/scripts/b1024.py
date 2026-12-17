@@ -45,7 +45,7 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--pilot", action="store_true")
     parser.add_argument("--reversal-pool", action="store_true",
-                        help="Requires trainer-reversal-pool.patch in the trainer checkout")
+                        help="Enable optional reversal_pool flag in model_args")
     args = parser.parse_args()
     out = args.output.resolve()
     configs = [config(args.data.resolve(), out, stage, args.pilot, args.reversal_pool)

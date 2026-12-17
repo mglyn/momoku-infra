@@ -46,7 +46,7 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
   - Iterations 0–3 buffer features until `65,536` samples are accumulated; `vq.forward` returns `(x, None)` (no `vq_loss` / `vq_*` aux metrics).
   - At the end of iteration 3, `_accumulate_input_batch` triggers `_init_embed` and sets `inited = True`, **but iteration 3 still returns the pre-init schema**.
   - On iteration 4, `vq.forward` emits `vq_loss` and `vq_*` metrics for the first time, tripping `_synchronize_step_validity`.
-- **Solution** — The [Mix9 adapter](../training/models/mix9/README.md) installs `patches/trainer-vq-metrics.patch` for the transition after codebook initialization. The hard-D4 patch has a separate implementation for the archived v8 experiment. Do not stack the two patches.
+- **Solution** — Fixed natively in the in-repo `training/trainer/trainer/base.py` (one-time metric schema promotion when VQ transitions from pre-init to post-init). No external trainer patches are needed.
 
 ### 2.4 Stage 2 VQ Under-Training & `rotation_trick` + `kmeans_sample_multiplier`
 - **Symptom**: Running Stage 2 for only 6,000 steps with `rotation_trick: false` and `kmeans_sample_multiplier: 1` left `mapping 1/2` with 14%–24% unused codebook entries (`9,401` / `15,855` dead codes in v2).

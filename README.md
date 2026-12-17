@@ -75,8 +75,7 @@ runs are historical references. Current release decisions use real clocks.
   - `momoku_ab_datagen.py`: Multi-worker persistent-UCI Momoku Alpha-Beta selfplay generator with KataGomo SGF openings, top-K perturbation, and tightened early-draw cutoffs.
   - `relabel_ab_to_npz.py`: Multi-GPU KataGomo `analysis` relabeler with D4 dedup, held-out opening exclusion, calibrated AB+MCTS value fusion, and adaptive MCTS+raw-NN policy fusion.
 - `patches/`
-  - `katagomo-sm120-fastcuda.patch`: FlashKataGomo SM 12.0 `int8` + 170-SM `microB=85` wave-alignment + kernel optimizations (base: `hzyhhzy/KataGomo@4f4b7dad`).
-  - `trainer-d4-hard-symmetry.patch` and `trainer-reversal-pool.patch` are historical research variants (the production Mix9/Mix9sVQ trainer is now maintained directly in `training/trainer/` with zero patch application).
+  - `katagomo-sm120-fastcuda.patch`: FlashKataGomo SM 12.0 `int8` + 170-SM `microB=85` wave-alignment + kernel optimizations (base: `hzyhhzy/KataGomo@4f4b7dad`). All Mix9/Mix9sVQ trainer changes live directly in `training/trainer/` with zero trainer patches.
 - `katagomo/`
   - `setup_katagomo.sh`: Clone pinned `KataGomo`, apply patches, build `FASTCUDA` for `sm_120a` or `sm_80`.
   - `configs/`: Tuned Freestyle 15×15 selfplay configs for 5090D v2 and 2× A100 (both baseline and low-draw high-diversity v2).
