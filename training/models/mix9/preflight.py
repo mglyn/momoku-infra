@@ -25,6 +25,8 @@ from typing import Mapping, Sequence
 import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
+UNIFIED_TORCH_VERSION = "2.14.0"
+UNIFIED_CUDA_TAG = "cu132"
 SUPPORTED_GRAPH_BATCH_SIZES = (1024, 2048, 4096, 8192)
 PARITY_HASH_FILES = (
     ROOT / "training/models/mix9/line_table.py",
@@ -100,14 +102,16 @@ class GpuProfile:
 
 
 # Only RTX 5090 (32 GiB) and RTX 5090 D v2 (24 GiB) single-GPU training are maintained.
+# Both profiles run the unified vLLM-aligned stack (Python 3.12 + torch==2.14.0+cu132 + triton 3.8.0):
+# fused LineTable (graph=0, Inductor reduce-overhead owns CUDA graphs) + chunked Triton VQ (no KeOps).
 PROFILES: dict[str, GpuProfile] = {
     "5090": GpuProfile(
         name="5090",
         gpu_label="NVIDIA GeForce RTX 5090 (32 GiB)",
         min_vram_gib=28.0,
         max_vram_gib=36.0,
-        backend="graph-fused",
-        vq="keops",
+        backend="fused",
+        vq="triton",
         host_memory_budget="48GiB",
         decoded_cache_bytes="36GiB",
         data_cpu_budget=16,
@@ -405,18 +409,20 @@ def validate_training_plan(
 
     graph_lines = str(env.get("MOMOKU_GRAPH_LINES", "0"))
     torch_ver = _parse_torch_major_minor(str(gpu_info.get("torch_version", ""))) if gpu_info else None
-    is_nested_graph_unsafe = (profile == "5090dv2") or (torch_ver is not None and torch_ver >= (2, 10))
+    # Unified stack targets PyTorch 2.14.0+cu132 (>= 2.10), where nested make_graphed_callables +
+    # Inductor reduce-overhead (CUDAGraphTrees) causes CUDA_ERROR_ILLEGAL_ADDRESS.
+    is_nested_graph_unsafe = (torch_ver is None) or (torch_ver >= (2, 10))
     if isinstance(s1_bs, int):
         if is_nested_graph_unsafe and graph_lines == "1" and s1_mode == "reduce-overhead":
             safety_errors.append(
                 f"MOMOKU_GRAPH_LINES=1 combined with reduce-overhead causes CUDA_ERROR_ILLEGAL_ADDRESS "
-                f"on PyTorch >= 2.10 / profile 5090dv2 (nested make_graphed_callables + CUDAGraphTrees). "
-                f"Use MOMOKU_GRAPH_LINES=0 with fused DCHW + reduce-overhead."
+                f"on unified PyTorch {UNIFIED_TORCH_VERSION}+{UNIFIED_CUDA_TAG} (>= 2.10, nested "
+                f"make_graphed_callables + CUDAGraphTrees). Use MOMOKU_GRAPH_LINES=0 with fused DCHW + reduce-overhead."
             )
         elif not is_nested_graph_unsafe and s1_bs in SUPPORTED_GRAPH_BATCH_SIZES and graph_lines != "1":
             efficiency_errors.append(
-                f"MOMOKU_GRAPH_LINES={graph_lines!r} must be '1' at batch_size={s1_bs} on profile 5090 "
-                f"(LineTable CUDA Graph cuts cuLaunchKernel from 93 to 1/step and raises GPU active to 90.8% @ p50)."
+                f"MOMOKU_GRAPH_LINES={graph_lines!r} must be '1' at batch_size={s1_bs} on legacy PyTorch < 2.10 "
+                f"(LineTable CUDA Graph cuts cuLaunchKernel from 93 to 1/step)."
             )
         elif s1_bs not in SUPPORTED_GRAPH_BATCH_SIZES and graph_lines == "1":
             efficiency_errors.append(

@@ -36,7 +36,7 @@ class Mix9PackageTests(unittest.TestCase):
     def test_presets_only_5090_and_5090dv2_bs4096(self):
         self.assertEqual(set(PROFILES), {"5090", "5090dv2"})
         expected = [
-            ("5090", "graph-fused", False, "36GiB", 8),
+            ("5090", "fused", True, "36GiB", 8),
             ("5090dv2", "fused", True, "9GiB", 6),
         ]
         for profile, backend, triton, cache, workers in expected:
@@ -149,13 +149,13 @@ class Mix9PreflightGuardrailTests(unittest.TestCase):
             (
                 "5090",
                 {"cuda_available": True, "name": "NVIDIA GeForce RTX 5090", "vram_gib": 31.8,
-                 "compute_capability": (12, 0), "torch_version": "2.7.0+cu128"},
+                 "compute_capability": (12, 0), "torch_version": "2.14.0+cu132"},
                 {"MemTotal": 654.0, "MemFree": 400.0, "MemAvailable": 580.0},
             ),
             (
                 "5090dv2",
                 {"cuda_available": True, "name": "NVIDIA GeForce RTX 5090 D v2", "vram_gib": 23.9,
-                 "compute_capability": (12, 0), "torch_version": "2.14.0+cu130"},
+                 "compute_capability": (12, 0), "torch_version": "2.14.0+cu132"},
                 {"MemTotal": 47.0, "MemFree": 42.0, "MemAvailable": 44.0},
             ),
         ]:
@@ -172,7 +172,6 @@ class Mix9PreflightGuardrailTests(unittest.TestCase):
             ("s1_default", lambda s1, s2, env: env.update(STAGE1_DYNAMO_MODE="default"), "STAGE1_DYNAMO_MODE='default'"),
             ("s2_default", lambda s1, s2, env: env.update(STAGE2_DYNAMO_MODE="default"), "STAGE2_DYNAMO_MODE='default'"),
             ("unfused", lambda s1, s2, env: env.update(MOMOKU_FUSE_LINES="0"), "MOMOKU_FUSE_LINES='0'"),
-            ("ungraphed", lambda s1, s2, env: env.update(MOMOKU_GRAPH_LINES="0"), "MOMOKU_GRAPH_LINES='0'"),
             ("ddp_4gpu", lambda s1, s2, env: env.update(NUM_PROCESSES="4"), "NUM_PROCESSES='4'"),
             ("auto_pipeline", lambda s1, s2, env: s1.update(data_pipeline={}), "adaptation must be 'manual'"),
             ("tiny_cache", lambda s1, s2, env: s1["data_pipeline"]["advanced"].update(decoded_cache_bytes="4GiB"), "< 8 GiB"),
@@ -213,11 +212,12 @@ class Mix9PreflightGuardrailTests(unittest.TestCase):
         with self.assertRaisesRegex(PreflightError, "Triton VQ"):
             validate_training_plan(s1_t, s2_t, env_t, profile="5090", gpu_info=gpu_5090_old, allow_inefficient=True)
 
-        # Nested LineTable graph + reduce-overhead on 5090dv2 / torch>=2.10 is FATAL
-        _, s1_n, s2_n, env_n = _valid_pair("5090dv2")
-        env_n["MOMOKU_GRAPH_LINES"] = "1"
-        with self.assertRaisesRegex(PreflightError, "CUDA_ERROR_ILLEGAL_ADDRESS"):
-            validate_training_plan(s1_n, s2_n, env_n, profile="5090dv2", allow_inefficient=True)
+        # Nested LineTable graph + reduce-overhead on unified torch>=2.10 (both 5090 and 5090dv2) is FATAL
+        for prof_name in ("5090", "5090dv2"):
+            _, s1_n, s2_n, env_n = _valid_pair(prof_name)
+            env_n["MOMOKU_GRAPH_LINES"] = "1"
+            with self.assertRaisesRegex(PreflightError, "CUDA_ERROR_ILLEGAL_ADDRESS"):
+                validate_training_plan(s1_n, s2_n, env_n, profile=prof_name, allow_inefficient=True)
 
         # Low Linux MemFree (page-cache trap) is FATAL with drop_caches hint
         _, s1_d, s2_d, env_d = _valid_pair("5090dv2")

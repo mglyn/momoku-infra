@@ -281,6 +281,45 @@ class Stage2OptimizationAccuracyTests(unittest.TestCase):
         ], dim=1)
         torch.testing.assert_close(c_eval, d_eval, atol=1e-6, rtol=1e-6)
 
+    def test_triton_vq_search_does_not_require_pykeops(self):
+        """VectorQuantize._search_codebook must never invoke pykeops when accelerated search succeeds."""
+        from unittest.mock import patch
+        import model.vq as vq_mod
+
+        vq = vq_mod.VectorQuantize(
+            dim_feature=8,
+            codebook_size=16,
+            use_cosine_sim=False,
+            kmeans_init=False,
+            ema_update=True,
+            accelerated_search=True,
+            entropy_reg_weight=0.0,
+        )
+        x = torch.randn(5, 8)
+        cb = vq.codebook.detach()
+        expected = torch.tensor([1, 2, 3, 4, 0], dtype=torch.long)
+        with (
+            patch.object(vq_mod, "accelerated_l2_argmin", return_value=expected),
+            patch.object(vq_mod, "_lazy_tensor", side_effect=AssertionError("pykeops must not be called")),
+        ):
+            indices, dists, fallback = vq._search_codebook(x, cb, training=True)
+        self.assertFalse(fallback)
+        self.assertIsNone(dists)
+        torch.testing.assert_close(indices, expected)
+
+    def test_kmeans_works_without_pykeops(self):
+        """kmeans() must initialize centroids using Triton or tiled torch.cdist without pykeops."""
+        from unittest.mock import patch
+        import model.vq as vq_mod
+
+        torch.manual_seed(0)
+        x = torch.randn(64, 8)
+        with patch.object(vq_mod, "_lazy_tensor", side_effect=AssertionError("pykeops must not be called")):
+            means, bins = vq_mod.kmeans(x, num_clusters=8, num_iters=3, use_cosine_sim=False)
+        self.assertEqual(tuple(means.shape), (8, 8))
+        self.assertEqual(int(bins.sum().item()), 64)
+        self.assertTrue(torch.isfinite(means).all())
+
 
 if __name__ == "__main__":
     unittest.main()

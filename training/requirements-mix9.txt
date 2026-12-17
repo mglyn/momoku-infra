@@ -1,0 +1,15 @@
+# Unified Mix9 / Mix9sVQ training & data-tooling dependencies.
+# Aligned with vLLM main (torch==2.14.0+cu132, triton==3.8.0, Python 3.12).
+# Install PyTorch first from https://download.pytorch.org/whl/cu132 (see scripts/setup_env.sh).
+numpy>=1.26
+pyyaml>=6.0
+tqdm>=4.66
+lz4>=4.3
+configargparse>=1.7
+accelerate>=1.6,<1.13
+tensorboard>=2.16
+pybind11>=2.12
+setuptools>=78.1.1,<81.0.0
+wheel
+# pykeops is NOT required for unified torch==2.14.0+cu132 Triton VQ training.
+# Install pykeops==2.3 manually only if running legacy `--vq keops` ablations.

@@ -39,21 +39,16 @@ DYNAMO_BACKEND="${DYNAMO_BACKEND:-inductor}"
 STAGE1_DYNAMO_MODE="${STAGE1_DYNAMO_MODE:-reduce-overhead}"
 STAGE2_DYNAMO_MODE="${STAGE2_DYNAMO_MODE:-reduce-overhead}"
 MOMOKU_FUSE_LINES="${MOMOKU_FUSE_LINES:-1}"
-MOMOKU_GRAPH_LINES="${MOMOKU_GRAPH_LINES:-1}"
+MOMOKU_GRAPH_LINES="${MOMOKU_GRAPH_LINES:-0}"
 MOMOKU_ALLOW_INEFFICIENT="${MOMOKU_ALLOW_INEFFICIENT:-0}"
 MOMOKU_SKIP_HARDWARE_CHECK="${MOMOKU_SKIP_HARDWARE_CHECK:-0}"
 MOMOKU_REQUIRE_PARITY="${MOMOKU_REQUIRE_PARITY:-0}"
 RESUME_STAGE2="${RESUME_STAGE2:-0}"
 ALLOW_NONFINAL_EMA="${ALLOW_NONFINAL_EMA:-0}"
-CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 
 export NUM_PROCESSES DYNAMO_BACKEND STAGE1_DYNAMO_MODE STAGE2_DYNAMO_MODE
 export STAGE1_ONLY MOMOKU_FUSE_LINES MOMOKU_GRAPH_LINES MOMOKU_ALLOW_INEFFICIENT
 export MOMOKU_SKIP_HARDWARE_CHECK
-export CUDA_HOME
-export CUDA_PATH="$CUDA_HOME"
-export LIBRARY_PATH="$CUDA_HOME/lib64:${LIBRARY_PATH:-}"
-export LD_LIBRARY_PATH="$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
 export PYTHONPATH="${INFRA_ROOT}:${TRAINER_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 
 cd "$TRAINER_DIR"
@@ -72,6 +67,25 @@ elif [[ -x "$(dirname "$VENV_PY")/accelerate" ]]; then
   VENV_ACC="$(dirname "$VENV_PY")/accelerate"
 else
   VENV_ACC="$(command -v accelerate)"
+fi
+
+# Prefer venv's bundled nvidia/cu13 runtime (torch==2.14.0+cu132) over any older host /usr/local/cuda.
+VENV_CU13="$("$VENV_PY" -c 'import os, sysconfig; p=os.path.join(sysconfig.get_path("purelib"), "nvidia", "cu13"); print(p if os.path.isdir(p) else "")' 2>/dev/null || true)"
+if [[ -n "$VENV_CU13" ]]; then
+  export CUDA_HOME="${CUDA_HOME:-$VENV_CU13}"
+  export CUDA_PATH="$CUDA_HOME"
+  EXTRA_LIB="$VENV_CU13/lib"
+  if [[ -d /usr/lib/wsl/lib ]]; then
+    EXTRA_LIB="/usr/lib/wsl/lib:$EXTRA_LIB"
+  fi
+  export LIBRARY_PATH="$EXTRA_LIB:${LIBRARY_PATH:-}"
+  export LD_LIBRARY_PATH="$EXTRA_LIB:${LD_LIBRARY_PATH:-}"
+else
+  CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+  export CUDA_HOME
+  export CUDA_PATH="$CUDA_HOME"
+  export LIBRARY_PATH="$CUDA_HOME/lib64:${LIBRARY_PATH:-}"
+  export LD_LIBRARY_PATH="$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
 fi
 
 # Mandatory fail-fast 5090 / 5090 D v2 efficiency, GPU, and MemFree preflight
