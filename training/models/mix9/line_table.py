@@ -12,25 +12,24 @@ import torch.nn.functional as F
 import line_encoding_cpp as codec
 
 
-# Fixed padded active-line bucket ladders per batch size for CUDA Graph replay.
-# Pick the smallest bucket >= active.numel() so diagonal mapping2 (~40k-68k)
-# does not pay horizontal/vertical mapping1 (~60k-95k) padding FLOPs.
-GRAPH_BUCKET_LADDERS = {
-    1024: (65536,),
-    2048: (65536, 98304),
-    4096: (65536, 98304, 131072),
-    8192: (98304, 131072, 196608),
+# Single fixed padded active-line bucket per batch size for CUDA Graph replay.
+# IMPORTANT: Do NOT use a multi-bucket ladder per tower when paired with TorchInductor
+# reduce-overhead (CUDAGraphTrees): switching buckets across steps changes the static
+# output tensor address returned by make_graphed_callables, causing CUDAGraphTrees to
+# branch/re-check and dropping 5090 throughput from ~35-48 it/s down to ~25-29 it/s.
+GRAPH_BUCKETS = {
+    1024: 65536,
+    2048: 98304,
+    4096: 131072,
+    8192: 196608,
 }
 
 
 def _select_bucket(batch_size: int, active_count: int) -> int | None:
-    ladder = GRAPH_BUCKET_LADDERS.get(batch_size)
-    if ladder is None:
+    cap = GRAPH_BUCKETS.get(batch_size)
+    if cap is None or active_count > cap:
         return None
-    for cap in ladder:
-        if active_count <= cap:
-            return cap
-    return None
+    return cap
 
 
 def encode_lines(rows, length):
@@ -110,7 +109,7 @@ class LineTable:
         # combine them. Preserve inverse multiplicity for every site's gradient.
         active, inverse = torch.unique(codes.reshape(-1), return_inverse=True)
         shape = tuple(codes.shape)
-        supported_shape = shape[1:] == (2, 15, 15) and shape[0] in GRAPH_BUCKET_LADDERS
+        supported_shape = shape[1:] == (2, 15, 15) and shape[0] in GRAPH_BUCKETS
         # Keep dynamic unique outside the graph. Bucket size is fixed per (tower, BS);
         # extra padded rows have no inverse references and therefore zero gradient.
         # Never truncate a batch or capture an unbounded number of graphs.

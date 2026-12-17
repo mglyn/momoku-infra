@@ -62,7 +62,8 @@ Measure four exact numbers from `CUPTI_ACTIVITY_KIND_KERNEL` and `CUPTI_ACTIVITY
 * `@torch.compiler.disable` on a custom lookup/table tower prevents TorchInductor `reduce-overhead` from graphing that tower.
 * If the custom tower's own `make_graphed_callables` guard only matches one hardcoded shape (e.g., `BS=1024`), changing batch size silently disables graph capture and leaves **~78% of step bubbles** inside the tower (`464` eager kernels/step).
 * **Fix**:
-  1. Use per-batch **bucket ladders** (e.g., `BS=4096 → (65536, 98304, 131072)`) so smaller diagonal towers (`~40k–68k`) don't pay the larger horizontal/vertical tower's padding FLOPs.
+  1. Use a **single fixed bucket per batch size** (e.g., `BS=4096 → 131,072`) — **NEVER** a multi-bucket ladder (`65k/98k/131k`) when paired with `reduce-overhead` (`CUDAGraphTrees`), because switching buckets between batches changes the static output tensor address and forces `CUDAGraphTrees` to branch/re-check (`35–48 it/s → 25–29 it/s`).
+  2. Never combine `make_graphed_callables` (`MOMOKU_GRAPH_LINES=1`) with `reduce-overhead` (`CUDAGraphTrees`) on **PyTorch ≥ 2.10** (`5090dv2` `torch 2.14`): nested graph pools trigger `CUDA_ERROR_ILLEGAL_ADDRESS`. On `torch >= 2.10`, use `fused_dchw + MOMOKU_GRAPH_LINES=0 + reduce-overhead` (enforced as `[FATAL]` by `preflight.py`).
   2. Never truncate an oversized batch — fall back cleanly to eager `evaluate()` and increment `graph_misses` so monitoring catches bucket overflow.
   3. Combine with `--dynamo_backend inductor --dynamo_mode reduce-overhead` for the heads & loss.
   4. Result on RTX 5090 `Mix9s`: `cuLaunchKernel` `384 → 1.0/step` (**384× ↓**), **88.6%** of kernels graphed, median step **`20.58 ms` (`90.8%` GPU Active, `199k samples/s`)**, total **6.0–7.9×** speedup over `BS=1024 default`.
