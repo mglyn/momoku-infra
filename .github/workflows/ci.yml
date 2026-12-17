@@ -19,7 +19,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python -m pip install pyyaml numpy lz4 pybind11 configargparse tqdm accelerate pykeops
+          python -m pip install pyyaml numpy lz4 pybind11 configargparse tqdm accelerate
       - name: Build native C++ line_encoding_cpp extension
         run: |
           cd training/trainer

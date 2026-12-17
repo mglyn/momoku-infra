@@ -28,14 +28,14 @@ reaches **90.8% median-step GPU Active** (**`152k–199k samples/s`** in S1,
 |---|---|---:|---:|---:|---:|---|
 | S1 `Mix9s` (Before `BS=1024 default`) | RTX 5090 | 24.68 | 25,277 | 1.00× | 2.16 h (192k) | Unfused baseline (82.3% GPU bubble) |
 | **S1 `Mix9s` (`BS=4096 fused + graph + ro`)** | **RTX 5090** | **37.2–48.6 (p50)** | **152k–199k** | **6.0–7.9×** | **~17–22 min (48k)** | `LineTable` CUDA Graph + `gather_mean4_chw` + `reduce-overhead` (90.8% GPU Active) |
-| **S1 `Mix9s` (`BS=4096 fused + ro`)** | **RTX 5090 D v2** | **~28.6** | **~117k** | **4.6×** | **~27 min (48k)** | `fused=1, graph=0, reduce-overhead` (`torch 2.14`) |
+| **S1 `Mix9s` (`BS=4096 fused + ro`, unified `cu132`)** | **RTX 5090 D v2** | **31.1–34.6** | **127k–142k** | **5.0–5.6×** | **~23–26 min (48k)** | Unified `torch 2.14.0+cu132`, `fused=1, graph=0, reduce-overhead` |
 | S2 `Mix9sVQ` (Before `KeOps` exact FP32) | RTX 5090 D v2 | 7.99 | 32,711 | 1.00× | 29.2 min (14k) | `GpuConv1DOnDevice` = `57.77 ms/st` (54.5% GPU), DtoD `1,541 MB/st` |
 | S2 `Mix9sVQ` (Before `5090dv2` default) | RTX 5090 D v2 | 9.24 | 37,834 | 1.16× | 25.3 min (14k) | `mapping1` >65,536 silently fell back to KeOps (`37.36 ms`), DtoD `1,574 MB/st` |
-| **S2 `Mix9sVQ` (After · Native Optimized)** | **RTX 5090 D v2** | **23.94** | **98,072** | **3.00× (2.59× vs def)** | **~9.7 min (14k)** | **Chunked Triton VQ (`9.85 ms`, 0 KeOps) + Unique-Line VQ/Rotate + `gather_mean4_chw` (DtoD `178 MB/st`, Sync `0.59 ms/st`, Peak VRAM `7.17 → 2.65 GiB`)** |
+| **S2 `Mix9sVQ` (After · Native Unified `cu132`)** | **RTX 5090 / 5090 D v2** | **20.6–23.9** | **84k–98k** | **2.6–3.0×** | **~9.7–11.3 min (14k)** | **Chunked Triton VQ + Triton K-means init (`0` KeOps, no `pykeops` dep) + Unique-Line VQ/Rotate + `gather_mean4_chw` (DtoD `178 MB/st`, Sync `0.59 ms/st`, Peak VRAM `7.17 → 2.64 GiB`)** |
 
 Perfetto traces:
 - Stage 1 3-way trace: https://mglyn.github.io/public-showcase/s/67557e319a3e/
-- Stage 2 3-way trace: https://mglyn.github.io/public-showcase/s/b7e4a9c21f08/ (mirror: https://129.211.211.114/nnue/s2-trace/)
+- Stage 2 3-way trace: https://mglyn.github.io/public-showcase/s/b7e4a9c21f08/
 
 ## End-to-End GPU Numerical Parity Gate (`verify-parity`)
 
@@ -83,22 +83,17 @@ and immediately abort with a non-zero exit code on any misconfiguration:
   overlap, holdout leakage, profile/VRAM mismatch, low `MemFree`, bad VQ args)
   can **never** be bypassed.
 
-## Prepare the native in-repo trainer
+## Prepare the unified `torch==2.14.0+cu132` environment
 
 The full Mix9/Mix9sVQ trainer is maintained directly in `training/trainer/` (no external
-clone or `git apply` patches required). Install Python dependencies and build the C++
-`line_encoding_cpp` extension once:
+clone, `git apply` patches, or `pykeops` required). Run the unified installer once
+(aligned with `vLLM main`: `Python 3.12 + torch==2.14.0+cu132 + triton 3.8.0`):
 
 ```bash
-# Start in the momoku-infra root.
-python -m venv --system-site-packages training/trainer/.venv
-PY="training/trainer/.venv/bin/python"
-"$PY" -m pip install pybind11 numpy accelerate configargparse pyyaml tqdm tensorboard lz4 pykeops
-"$PY" -m training.models.mix9 prepare --build-ext
-CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD:$PWD/training/trainer" "$PY" tests/verify_line_table.py
+# Start in the momoku-infra root (see AGENTS.md for full Env -> KataGomo -> Train guide).
+bash scripts/pipeline.sh env
+bash scripts/pipeline.sh doctor
 ```
-
-On WSL2, include `/usr/lib/wsl/lib` in `LD_LIBRARY_PATH` and `LIBRARY_PATH`.
 
 ## Train and export
 
@@ -110,20 +105,19 @@ Data roots may use either the v7 layout (`mcts_v5`, `mcts_inc`, `ab_w1`, `ab_w2`
 export DATA=/path/to/dataset
 export RUN="$HOME/momoku-runs"
 
-# Dedicated RTX 5090 (32 GiB, PyTorch 2.7 / CUDA 12.8)
-"$PY" -m training.models.mix9 train --data "$DATA" \
-    --output "$RUN/5090-full" --profile 5090 --mode full --require-parity
+# Dedicated RTX 5090 (32 GiB, unified Python 3.12 + torch==2.14.0+cu132)
+bash scripts/pipeline.sh parity 5090
+bash scripts/pipeline.sh train 5090 "$DATA" "$RUN/5090-full" full
 
-# Shared RTX 5090 D v2 (24 GiB, canhazgpu, PyTorch 2.14 / CUDA 13.0)
-gpu run -g 1 -n mix9-full -- "$PY" -m training.models.mix9 train \
-    --data "$DATA" --output "$RUN/dv2-full" \
-    --profile 5090dv2 --mode full --require-parity
+# Shared RTX 5090 D v2 (24 GiB, canhazgpu, unified Python 3.12 + torch==2.14.0+cu132)
+gpu run -g 1 -n mix9-parity -- bash scripts/pipeline.sh parity 5090dv2
+gpu run -g 1 -n mix9-full   -- bash scripts/pipeline.sh train 5090dv2 "$DATA" "$RUN/dv2-full" full
 ```
 
 | Profile | GPU & VRAM | LineTable | Inductor Mode | VQ Backend | Host Cache (`decoded_cache_bytes`) |
 |---|---|---|---|---|---|
-| `5090` | RTX 5090 (32 GiB) | `graph-fused` (`dchw + graph`) | `reduce-overhead` | `keops` | `36GiB` (`48GiB` budget, 8 workers) |
-| `5090dv2` | RTX 5090 D v2 (24 GiB) | `fused` (`dchw`, `graph=0`) | `reduce-overhead` | `triton` | `9GiB` (`20GiB` budget, 6 workers) |
+| `5090` | RTX 5090 (32 GiB) | `fused` (`dchw`, `graph=0`) | `reduce-overhead` | `triton` (chunked, 0 KeOps) | `36GiB` (`48GiB` budget, 8 workers) |
+| `5090dv2` | RTX 5090 D v2 (24 GiB) | `fused` (`dchw`, `graph=0`) | `reduce-overhead` | `triton` (chunked, 0 KeOps) | `9GiB` (`20GiB` budget, 6 workers) |
 
 | Mode (`BS=4096`) | S1 steps | S2 steps | Sample exposure | Purpose |
 |---|---:|---:|---:|---|

@@ -4,11 +4,30 @@ Reproducible data-generation, NNUE training, data-cleaning, and evaluation infra
 
 This repository maintains the **full native Mix9/Mix9sVQ trainer (`training/trainer/`)**, optimized Triton/CUDA-Graph operators, configs, data-cleaning/eval tools, and engineering records—never datasets, checkpoints, or private machine credentials.
 
+## Quickstart (Agent & Contributor Guide)
+
+See **[`AGENTS.md`](AGENTS.md)** for the single-page end-to-end guide (**Env Setup → KataGomo Datagen → Mix9s/Mix9sVQ Training & Export**), or run the unified CLI [`scripts/pipeline.sh`](scripts/pipeline.sh):
+
+```bash
+# 1. Unified environment (Python 3.12 + torch==2.14.0+cu132 + triton 3.8.0, zero pykeops)
+bash scripts/pipeline.sh env
+bash scripts/pipeline.sh doctor
+
+# 2. KataGomo SM120 build, selfplay datagen, and cleaning/audit
+bash scripts/pipeline.sh katagomo-build sm_120a
+bash scripts/pipeline.sh selfplay
+bash scripts/pipeline.sh clean <raw_npz_dir> <clean_out_dir> --source-stage raw_mcts
+
+# 3. GPU parity gate & two-stage Mix9s -> Mix9sVQ training -> model.bin.lz4
+bash scripts/pipeline.sh parity <5090|5090dv2>
+bash scripts/pipeline.sh train <5090|5090dv2> <data_dir> <output_dir> full
+```
+
 ## Optimized model training
 
 Start with [Mix9s and Mix9sVQ on RTX 5090 / 5090 D v2](training/models/mix9/README.md).
-The package includes the line-table forward pass, Triton backward reduction,
-CUDA Graph replay, two-stage training, EMA validation and binary export.
+The package includes the unified `torch==2.14.0+cu132` stack, line-table forward pass, Triton backward reduction,
+chunked Triton VQ (zero PyKeOps), two-stage training, EMA validation and binary export.
 See the [benchmarks](docs/LINE_FUSION.md) and [model development guide](training/models/README.md).
 
 ## Pipeline Overview
@@ -43,6 +62,10 @@ runs are historical references. Current release decisions use real clocks.
 
 ## Directory Layout
 
+- `AGENTS.md`: Agent-oriented end-to-end guide (unified `torch==2.14.0+cu132` setup → KataGomo datagen → Mix9 training & export).
+- `scripts/`:
+  - `setup_env.sh`: Isolated `Python 3.12 + torch==2.14.0+cu132 + triton 3.8.0` installer (aligned with `vLLM main`, zero `pykeops` required) + C++ extension builder.
+  - `pipeline.sh`: Single-entry CLI dispatching `env`, `doctor`, `katagomo-build`, `selfplay`, `clean`, `parity`, and `train`.
 - `docs/`
   - [`GPU_OPT_PLAYBOOK.md`](docs/GPU_OPT_PLAYBOOK.md): Reusable RTX 5090 / 5090 D v2 `nsys` profiling, CUDA Graph, Triton fusion, and numerical parity playbook for Mix9/Mix10/future architectures.
   - [`PITFALLS.md`](docs/PITFALLS.md): Verified hardware, CUDA, PyKeOps, VQ trainer, cross-paradigm data-label, and ops pitfalls.

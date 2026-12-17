@@ -1,11 +1,24 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from accelerate.state import PartialState
 from accelerate.utils import gather, gather_object, reduce
-from pykeops.torch import LazyTensor
 from torch import Tensor
+
+if TYPE_CHECKING:
+    from pykeops.torch import LazyTensor
+
+
+def _lazy_tensor():
+    """Import pykeops.torch.LazyTensor lazily so Triton-only runs never require pykeops."""
+    from pykeops.torch import LazyTensor
+
+    return LazyTensor
 
 from .layers.linear import Linear
 from .ops import (
@@ -112,6 +125,7 @@ def l2_norm(x: Tensor) -> Tensor:
 
 def squared_l2_dist(x: Tensor, y: Tensor) -> LazyTensor:
     """Compute pairwise squared L2 distances without materializing the matrix."""
+    LazyTensor = _lazy_tensor()
     x_i = LazyTensor(x[:, None, :])  # (N, 1, dim_feature)
     y_j = LazyTensor(y[None, :, :])  # (1, M, dim_feature)
     return ((x_i - y_j) ** 2).sum(-1)  # (N, M)
@@ -143,6 +157,7 @@ def cosine_dist(x: Tensor, y: Tensor) -> LazyTensor:
     Returns:
         dists: A tensor of shape (N, M).
     """
+    LazyTensor = _lazy_tensor()
     x_i = LazyTensor(x[:, None, :])  # (N, 1, dim_feature)
     y_j = LazyTensor(y[None, :, :])  # (1, M, dim_feature)
     dists = 1 - (x_i * y_j).sum(-1)  # (N, M)
@@ -158,6 +173,7 @@ def uniform_init(*shape) -> Tensor:
 
 def uniform_lazy_tensor_2d(dim0, dim1, device) -> LazyTensor:
     """Initialize a 2D lazy tensor with uniform random values."""
+    LazyTensor = _lazy_tensor()
     rand_x = LazyTensor(torch.rand((dim0, 1, 1), device=device))
     rand_y = LazyTensor(torch.rand((1, dim1, 1), device=device))
 
@@ -200,6 +216,7 @@ def compute_perplexity(cluster_size: Tensor) -> Tensor:
 
 
 def entropy_probability_sum(logits: LazyTensor, temperature=1.0) -> Tensor:
+    LazyTensor = _lazy_tensor()
     logits = logits * (1.0 / temperature)  # (N, codebook_size)
     logits_max_and_exp = logits.reduction("Max_SumShiftExp", dim=1)  # (N, 2)
     logits_max = logits_max_and_exp[:, 0].contiguous()
@@ -275,12 +292,25 @@ def kmeans(
 
     # perform K-means iterations
     for _ in range(num_iters):
-        if use_cosine_sim:
-            dist = cosine_dist(inputs, means)  # (num_samples_per_rank, num_clusters)
-        else:
-            dist = l2_dist(inputs, means)  # (num_samples_per_rank, num_clusters)
-
-        buckets = dist.argmin(dim=1).squeeze(1)  # (num_samples_per_rank,)
+        buckets = (
+            accelerated_cosine_argmin(inputs, means)
+            if use_cosine_sim
+            else accelerated_l2_argmin(inputs, means)
+        )
+        if buckets is None:
+            # Pure-PyTorch tiled exact fallback (works on CPU & GPU without pykeops).
+            chunk = 2048
+            buckets = torch.empty(num_samples_per_rank, device=device, dtype=torch.long)
+            means_f = means.float()
+            for start in range(0, num_samples_per_rank, chunk):
+                end = min(start + chunk, num_samples_per_rank)
+                x_chunk = inputs[start:end].float()
+                if use_cosine_sim:
+                    buckets[start:end] = (x_chunk @ means_f.t()).argmax(dim=-1)
+                else:
+                    buckets[start:end] = torch.cdist(
+                        x_chunk, means_f, p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
+                    ).argmin(dim=-1)
         bins = torch.bincount(buckets, minlength=num_clusters)  # (num_clusters,)
         bins = reduce(bins, reduction="sum")  # (num_clusters,)
 
@@ -923,17 +953,9 @@ class VectorQuantize(nn.Module):
     def _search_codebook(self, x: Tensor, codebook: Tensor, *, training: bool):
         """Select codes without changing initialization, EMA, or evaluation state."""
         stochastic_search = training and self.stochastic_sampling and self.sampling_temp > 0
-        if self.use_cosine_sim:
-            dists = cosine_dist(x, codebook)  # (N, codebook_size)
-            search_dists = dists
-        else:
-            squared_dists = squared_l2_dist(x, codebook)
-            dists = squared_dists.sqrt()  # Preserve the public distance semantics.
-            search_dists = dists if stochastic_search else squared_dists
-
         fallback = False
-        # find closest codebook embeddings
         embed_indices = None
+        dists = None
         accelerated_search_requested = (
             not stochastic_search and self.accelerated_search
         )
@@ -942,6 +964,17 @@ class VectorQuantize(nn.Module):
                 embed_indices = accelerated_cosine_argmin(x, codebook)
             else:
                 embed_indices = accelerated_l2_argmin(x, codebook)
+
+        need_keops_dists = (embed_indices is None) or (self.entropy_reg_weight > 0)
+        if need_keops_dists:
+            if self.use_cosine_sim:
+                dists = cosine_dist(x, codebook)  # (N, codebook_size)
+                search_dists = dists
+            else:
+                squared_dists = squared_l2_dist(x, codebook)
+                dists = squared_dists.sqrt()  # Preserve the public distance semantics.
+                search_dists = dists if stochastic_search else squared_dists
+
         if embed_indices is None:
             if accelerated_search_requested:
                 fallback = True
