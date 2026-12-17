@@ -22,21 +22,37 @@ reaches **90.8% median-step GPU Active** (**`152k–199k samples/s`** in S1,
 `48k + 14k` run on 1× RTX 5090). See
 [docs/LINE_FUSION.md](../../../docs/LINE_FUSION.md).
 
+## End-to-End Throughput (Verified @ `BS=4096`, Full `48k + 14k` v7 Exposure)
+
+| Stage & Config | Host | `it/s` | `samples/s` | Speedup | Full Wall Time | Key Optimizations |
+|---|---|---:|---:|---:|---:|---|
+| S1 `Mix9s` (Before `BS=1024 default`) | RTX 5090 | 24.68 | 25,277 | 1.00× | 2.16 h (192k) | Unfused baseline (82.3% GPU bubble) |
+| **S1 `Mix9s` (`BS=4096 fused + graph + ro`)** | **RTX 5090** | **37.2–48.6 (p50)** | **152k–199k** | **6.0–7.9×** | **~17–22 min (48k)** | `LineTable` CUDA Graph + `gather_mean4_chw` + `reduce-overhead` (90.8% GPU Active) |
+| **S1 `Mix9s` (`BS=4096 fused + ro`)** | **RTX 5090 D v2** | **~28.6** | **~117k** | **4.6×** | **~27 min (48k)** | `fused=1, graph=0, reduce-overhead` (`torch 2.14`) |
+| S2 `Mix9sVQ` (Before `KeOps` exact FP32) | RTX 5090 D v2 | 7.99 | 32,711 | 1.00× | 29.2 min (14k) | `GpuConv1DOnDevice` = `57.77 ms/st` (54.5% GPU), DtoD `1,541 MB/st` |
+| S2 `Mix9sVQ` (Before `5090dv2` default) | RTX 5090 D v2 | 9.24 | 37,834 | 1.16× | 25.3 min (14k) | `mapping1` >65,536 silently fell back to KeOps (`37.36 ms`), DtoD `1,574 MB/st` |
+| **S2 `Mix9sVQ` (After · Native Optimized)** | **RTX 5090 D v2** | **23.94** | **98,072** | **3.00× (2.59× vs def)** | **~9.7 min (14k)** | **Chunked Triton VQ (`9.85 ms`, 0 KeOps) + Unique-Line VQ/Rotate + `gather_mean4_chw` (DtoD `178 MB/st`, Sync `0.59 ms/st`, Peak VRAM `7.17 → 2.65 GiB`)** |
+
+Perfetto traces:
+- Stage 1 3-way trace: https://mglyn.github.io/public-showcase/s/67557e319a3e/
+- Stage 2 3-way trace: https://mglyn.github.io/public-showcase/s/b7e4a9c21f08/ (mirror: https://129.211.211.114/nnue/s2-trace/)
+
 ## End-to-End GPU Numerical Parity Gate (`verify-parity`)
 
-Before training after any change to `line_table.py`, `fused_lines.py`, or
-`patches/trainer-line-table.patch`, run the 30-second GPU parity gate:
+Before training after any change to `line_table.py`, `fused_lines.py`, or the native
+trainer (`training/trainer/model/{mixnet.py,mixnet_vq.py,ops/vector_quantization.py}`),
+run the GPU parity gate:
 
 ```bash
-"$PY" -m training.models.mix9 verify-parity --trainer "$TRAINER" --profile 5090 --data "$DATA"
+"$PY" -m training.models.mix9 verify-parity --profile 5090dv2
 ```
 
-It validates Triton ops (`atol=0` forward) and runs 5 consecutive `BS=4096`
-optimizer+EMA steps for both Stage 1 (`Mix9sNet` vs unmodified dense 2D
-`Mapping`) and Stage 2 (`Mix9sVQ` vs eager KeOps), then writes a code-fingerprinted
-stamp to `$TRAINER/.mix9_parity_ok.json`. Pass `--require-parity` (or
-`MOMOKU_REQUIRE_PARITY=1`) to `train` to hard-block runs whenever the stamp is
-missing or stale.
+It validates Triton ops (`gather_rows`, `gather_rows_dchw`, `gather_mean4_chw`, `atol=0` forward),
+chunked Triton VQ (`85,000 × 64` vs exact FP32 KeOps: `0 / 85,000` mismatches), and runs 5 consecutive
+`BS=4096` optimizer+EMA steps for both Stage 1 (`Mix9sNet` vs unmodified dense 2D `Mapping`) and
+Stage 2 (`Mix9sVQ` vs unmodified dense-expand/unique/rotate + exact FP32 KeOps), then writes a
+code-fingerprinted stamp to `training/trainer/.mix9_parity_ok.json`. Pass `--require-parity` (or
+`MOMOKU_REQUIRE_PARITY=1`) to `train` to hard-block runs whenever the stamp is missing or stale.
 
 ## Fail-Fast Efficiency & Hardware Guardrails (`preflight.py`)
 
@@ -67,19 +83,19 @@ and immediately abort with a non-zero exit code on any misconfiguration:
   overlap, holdout leakage, profile/VRAM mismatch, low `MemFree`, bad VQ args)
   can **never** be bypassed.
 
-## Prepare a clean trainer
+## Prepare the native in-repo trainer
+
+The full Mix9/Mix9sVQ trainer is maintained directly in `training/trainer/` (no external
+clone or `git apply` patches required). Install Python dependencies and build the C++
+`line_encoding_cpp` extension once:
 
 ```bash
-# Start in the momoku-infra root. Use a new path outside this repository.
-export TRAINER="$HOME/momoku-trainer-mix9"
-git clone https://github.com/dotb1ue/pytorch-nnue-trainer.git "$TRAINER"
-git -C "$TRAINER" checkout --detach 3aaf991663bd415fae10618588acf6eead7e35de
-python -m venv --system-site-packages "$TRAINER/.venv"
-PY="$TRAINER/.venv/bin/python"
+# Start in the momoku-infra root.
+python -m venv --system-site-packages training/trainer/.venv
+PY="training/trainer/.venv/bin/python"
 "$PY" -m pip install pybind11 numpy accelerate configargparse pyyaml tqdm tensorboard lz4 pykeops
-"$PY" -m training.models.mix9 prepare --trainer "$TRAINER"
-(cd "$TRAINER" && "$PY" setup.py build_ext --inplace)
-CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD:$TRAINER" "$PY" tests/verify_line_table.py
+"$PY" -m training.models.mix9 prepare --build-ext
+CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD:$PWD/training/trainer" "$PY" tests/verify_line_table.py
 ```
 
 On WSL2, include `/usr/lib/wsl/lib` in `LD_LIBRARY_PATH` and `LIBRARY_PATH`.
@@ -88,20 +104,20 @@ On WSL2, include `/usr/lib/wsl/lib` in `LD_LIBRARY_PATH` and `LIBRARY_PATH`.
 
 Data roots may use either the v7 layout (`mcts_v5`, `mcts_inc`, `ab_w1`, `ab_w2`
 + `vdata_mcts`, `vdata_ab`), a simple `train/` + `val/` layout, or explicit
-`--train-dirs` / `--val-dirs`.
+`--train-dirs` / `--val-dirs`. `--trainer` defaults to `training/trainer/`.
 
 ```bash
 export DATA=/path/to/dataset
 export RUN="$HOME/momoku-runs"
 
 # Dedicated RTX 5090 (32 GiB, PyTorch 2.7 / CUDA 12.8)
-"$PY" -m training.models.mix9 train --trainer "$TRAINER" --data "$DATA" \
-    --output "$RUN/5090-full" --profile 5090 --mode full
+"$PY" -m training.models.mix9 train --data "$DATA" \
+    --output "$RUN/5090-full" --profile 5090 --mode full --require-parity
 
 # Shared RTX 5090 D v2 (24 GiB, canhazgpu, PyTorch 2.14 / CUDA 13.0)
 gpu run -g 1 -n mix9-full -- "$PY" -m training.models.mix9 train \
-    --trainer "$TRAINER" --data "$DATA" --output "$RUN/dv2-full" \
-    --profile 5090dv2 --mode full
+    --data "$DATA" --output "$RUN/dv2-full" \
+    --profile 5090dv2 --mode full --require-parity
 ```
 
 | Profile | GPU & VRAM | LineTable | Inductor Mode | VQ Backend | Host Cache (`decoded_cache_bytes`) |

@@ -35,29 +35,18 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from training.models.mix9.fused_lines import gather_rows, gather_rows_dchw
+from training.models.mix9.fused_lines import gather_mean4_chw, gather_rows, gather_rows_dchw
 from training.models.mix9.line_table import LineTable
+from training.models.mix9.preflight import PARITY_HASH_FILES, code_fingerprint
 
 
-PARITY_HASH_FILES = (
-    ROOT / "training/models/mix9/line_table.py",
-    ROOT / "training/models/mix9/fused_lines.py",
-    ROOT / "patches/trainer-line-table.patch",
-)
-
-
-def code_fingerprint() -> str:
-    h = hashlib.sha256()
-    for p in PARITY_HASH_FILES:
-        h.update(p.name.encode("utf-8"))
-        h.update(b"\0")
-        h.update(p.read_bytes())
-        h.update(b"\0")
-    return h.hexdigest()
+DEFAULT_TRAINER = ROOT / "training" / "trainer"
 
 
 def check_triton_ops() -> dict:
-    """Verify gather_rows and gather_rows_dchw exactness on CUDA."""
+    """Verify gather_rows, gather_rows_dchw, and gather_mean4_chw exactness on CUDA."""
+    torch.manual_seed(2026)
+    torch.cuda.manual_seed_all(2026)
     max_bwd_fp32 = 0.0
     max_bwd_bf16 = 0.0
     for channels in (64, 128):
@@ -104,7 +93,55 @@ def check_triton_ops() -> dict:
                 else:
                     max_bwd_bf16 = max(max_bwd_bf16, diff2)
                     torch.testing.assert_close(g2_got, g2_ref, atol=2e-2, rtol=2e-2)
+
+                # 3. gather_mean4_chw (Stage 1 & Stage 2 fused 4-direction mean)
+                u1 = torch.randn(257, channels, device="cuda", dtype=dtype, requires_grad=True)
+                u2 = torch.randn(193, channels, device="cuda", dtype=dtype, requires_grad=True)
+                i1 = torch.randint(258, (b * 2 * h * w,), device="cuda", dtype=ix)
+                i2 = torch.randint(194, (b * 2 * h * w,), device="cuda", dtype=ix)
+                i1[:64] = 0
+                i1[-10:] = 257
+                i2[:64] = 0
+                i2[-10:] = 193
+                ym = gather_mean4_chw(u1, i1, u2, i2, b, h, w)
+                assert ym.is_contiguous() and ym.shape == (b, channels, h, w)
+                r1 = F.pad(u1.float(), (0, 0, 0, 1))[i1].to(dtype).view(b, 2, h, w, channels).permute(0, 1, 4, 2, 3)
+                r2 = F.pad(u2.float(), (0, 0, 0, 1))[i2].to(dtype).view(b, 2, h, w, channels).permute(0, 1, 4, 2, 3)
+                refm = torch.cat([r1, r2], dim=1).mean(dim=1)
+                torch.testing.assert_close(ym, refm, atol=0, rtol=0)
+                gradm = torch.randn(b, channels, h, w, device="cuda", dtype=dtype)
+                gm_ref1, gm_ref2 = torch.autograd.grad(refm, (u1, u2), gradm)
+                gm_got1, gm_got2 = torch.autograd.grad(ym, (u1, u2), gradm)
+                diffm = max(
+                    (gm_ref1.float() - gm_got1.float()).abs().max().item(),
+                    (gm_ref2.float() - gm_got2.float()).abs().max().item(),
+                )
+                if dtype == torch.float32:
+                    max_bwd_fp32 = max(max_bwd_fp32, diffm)
+                    torch.testing.assert_close(gm_got1, gm_ref1, atol=1e-5, rtol=1e-5)
+                    torch.testing.assert_close(gm_got2, gm_ref2, atol=1e-5, rtol=1e-5)
+                else:
+                    max_bwd_bf16 = max(max_bwd_bf16, diffm)
+                    torch.testing.assert_close(gm_got1, gm_ref1, atol=2e-2, rtol=2e-2)
+                    torch.testing.assert_close(gm_got2, gm_ref2, atol=2e-2, rtol=2e-2)
     return {"triton_ops_pass": True, "max_bwd_err_fp32": max_bwd_fp32, "max_bwd_err_bf16": max_bwd_bf16}
+
+
+def check_chunked_triton_vq(num_queries: int = 85000, dim: int = 64, codebook_size: int = 65536) -> dict:
+    """Verify chunked Triton VQ (>65,536 queries) matches exact FP32 KeOps argmin with 0 mismatches."""
+    from model.ops.vector_quantization import accelerated_l2_argmin
+    from model.vq import gumbel_sample, squared_l2_dist
+
+    torch.manual_seed(20261217)
+    torch.cuda.manual_seed_all(20261217)
+    x = torch.randn(num_queries, dim, device="cuda", dtype=torch.float32)
+    cb = torch.randn(codebook_size, dim, device="cuda", dtype=torch.float32)
+    idx_triton = accelerated_l2_argmin(x, cb)
+    assert idx_triton is not None, "Chunked Triton VQ returned None for >65,536 queries"
+    idx_keops = gumbel_sample(logits=-squared_l2_dist(x, cb), stochastic=False, temperature=1.0, training=False)
+    mismatches = int((idx_triton != idx_keops).sum().item())
+    assert mismatches == 0, f"Chunked Triton VQ mismatch vs KeOps: {mismatches}/{num_queries}"
+    return {"chunked_vq_pass": True, "num_queries": num_queries, "mismatches": mismatches}
 
 
 def _load_real_batches(data_dir: Path | None, batch_size: int, steps: int, seed: int) -> list[dict[str, torch.Tensor]]:
@@ -287,6 +324,7 @@ def run_stage_parity(
     from utils.training_utils import build_optimizer, clip_grad_norm
 
     torch.manual_seed(1234 + stage)
+    torch.cuda.manual_seed_all(1234 + stage)
     if stage == 1:
         mtype = "mix9s"
         margs = dict(dim_middle=128, dim_feature=64, dim_policy=32, dim_value=64, dim_dwconv=32, input_type="basicns")
@@ -308,6 +346,9 @@ def run_stage_parity(
     # - Stage 2: eager unfused/ungraphed LineTable + KeOps at full BS=4096 so single-step VQ
     #   codebook EMA updates align 1-to-1 with candidate (LineTable math is proven 1e-12 exact vs dense).
     ref_margs = dict(margs)
+    if stage == 2:
+        # Always compare against exact FP32 KeOps + unmodified dense-expand/unique/rotate path.
+        ref_margs["accelerated_search"] = False
     ref_model = build_model(mtype, **ref_margs).cuda().train()
     init_state = copy.deepcopy(ref_model.state_dict())
     init_weights = _flat_params(ref_model).cpu()
@@ -506,7 +547,7 @@ def run_stage_parity(
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--trainer", type=Path, required=True)
+    p.add_argument("--trainer", type=Path, default=DEFAULT_TRAINER)
     p.add_argument("--data", type=Path, help="Directory with real .npz shards (optional; falls back to synthetic)")
     p.add_argument("--batch-size", type=int, default=4096)
     p.add_argument("--steps", type=int, default=5)
@@ -535,6 +576,11 @@ def main(argv=None) -> int:
 
     ops_res = check_triton_ops()
     print(f"[PARITY GATE] Triton ops PASS: {ops_res}", flush=True)
+
+    chunked_vq_res = None
+    if args.vq == "triton" and 2 in args.stages:
+        chunked_vq_res = check_chunked_triton_vq()
+        print(f"[PARITY GATE] Chunked Triton VQ (>65k) PASS: {chunked_vq_res}", flush=True)
 
     batches = _load_real_batches(args.data.resolve() if args.data else None, args.batch_size, args.steps, seed=20261217)
     stage_results = {}
@@ -580,6 +626,7 @@ def main(argv=None) -> int:
         "vq": args.vq,
         "elapsed_s": round(time.time() - t0, 2),
         "triton_ops": ops_res,
+        "chunked_triton_vq": chunked_vq_res,
         "stages": stage_results,
     }
     if all_pass and args.stamp:

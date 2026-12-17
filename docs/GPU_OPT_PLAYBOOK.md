@@ -87,7 +87,7 @@ Measure four exact numbers from `CUPTI_ACTIVITY_KIND_KERNEL` and `CUPTI_ACTIVITY
    * Rejects non-5090/5090Dv2 GPUs, profile/VRAM mismatch, `BS < 4096`, non-`reduce-overhead`, `MOMOKU_FUSE_LINES != 1`, `MOMOKU_GRAPH_LINES != 1`, `NUM_PROCESSES != 1`, `num_worker != 0`, auto pipeline, holdout leakage, SM120+`torch<2.8` Triton VQ, and insufficient Linux `MemFree`.
 2. **End-to-End 5-Step GPU Numerical Parity Gate (`tests/verify_mix9_parity.py`)**:
    * Compares the full optimized path (`fused_dchw + CUDA Graph + Inductor reduce-overhead`) against the **unmodified dense eager reference** across **5 consecutive real optimizer+EMA steps** (explicitly catching CUDA Graph stale-weight / stale-grad bugs that 1-step checks miss!).
-   * Verified on RTX 5090 @ `BS=4096`:
+   * Verified on RTX 5090 / 5090 D v2 @ `BS=4096`:
      * S1 `Mix9sNet`: `loss_rel = 5.35e-5`, 5-step `weight_rel = 2.05e-5`, `ema_rel = 5.13e-8`, `peak_vram = 3.28 GiB`, `12/12` graph hits.
-     * S2 `Mix9sVQ`: `loss_rel = 1.93e-4`, 5-step `weight_rel = 1.98e-6`, `ema_rel = 1.06e-8`, `peak_vram = 7.63 GiB`, `12/12` graph hits.
-   * Writes a SHA-256 code-fingerprinted stamp (`.mix9_parity_ok.json`). Any future edit to `line_table.py`, `fused_lines.py`, or `trainer-line-table.patch` invalidates the stamp until `verify-parity` passes again.
+     * S2 `Mix9sVQ` (native unique-line VQ + chunked Triton + `gather_mean4_chw` vs unmodified exact FP32 KeOps upstream, 5090 D v2): `loss_rel = 4.74e-4`, `grad_rel = 3.98e-3`, `val_cos = 0.99940`, `pol_cos = 0.99973`, `weight_rel = 1.44e-6`, `ema_rel = 9.10e-9`, `peak_vram = 2.65 GiB` (down from `7.17 GiB`), chunked Triton VQ `0 / 85,000` mismatches, steady speed **`23.94 it/s` (`98,072 samples/s`, 3.00× vs KeOps / 2.59× vs default)**.
+   * Writes a SHA-256 code-fingerprinted stamp (`training/trainer/.mix9_parity_ok.json`). Any future edit to `line_table.py`, `fused_lines.py`, or native `training/trainer/model/{mixnet.py,mixnet_vq.py,ops/vector_quantization.py}` invalidates the stamp until `verify-parity` passes again.

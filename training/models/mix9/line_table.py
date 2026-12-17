@@ -84,6 +84,18 @@ class _StaticMapping(torch.nn.Module):
         return self.table.evaluate(self.mapping, active, inverse, self.shape)
 
 
+class _StaticUniqueMapping(torch.nn.Module):
+    """Graphed unique-line evaluator returning [bucket, C] features before slicing to active count."""
+
+    def __init__(self, mapping, table):
+        super().__init__()
+        self.mapping = mapping
+        self.table = table
+
+    def forward(self, active):
+        return self.table.evaluate_unique(self.mapping, active)
+
+
 class LineTable:
     def __init__(self, device, dtype=torch.float32, *, fused=None, graph=None):
         self.leaves = torch.tensor([[0, 0], [1, 0], [0, 1]], dtype=dtype, device=device)
@@ -95,16 +107,43 @@ class LineTable:
         self.graph_hits = 0
         self.graph_misses = 0
         if self.fused:
-            from .fused_lines import gather_rows, gather_rows_dchw
+            from .fused_lines import gather_mean4_chw, gather_rows, gather_rows_dchw
             self.gather = gather_rows
             self.gather_dchw = gather_rows_dchw
+            self.gather_mean4_chw = gather_mean4_chw
             self.first = F.pad(self.leaves, (0, 0, 0, 1))[self.edges[3].long()]
 
-    def __call__(self, mapping, codes):
+    def _validate_mapping(self, mapping):
         if (mapping.norm is not None or getattr(mapping, "reversal_pool", False)
                 or not mapping.d_conv.fix_direction_order or len(mapping.convs) != 5
                 or not isinstance(mapping.activation, torch.nn.SiLU)):
             raise ValueError("Only standard Mix9s mappings are supported")
+
+    def unique_features(self, mapping, codes):
+        """Return (features [U, C], active [U], inverse [N]) without expanding to dense DCHW."""
+        self._validate_mapping(mapping)
+        active, inverse = torch.unique(codes.reshape(-1), sorted=True, return_inverse=True)
+        shape = tuple(codes.shape)
+        supported_shape = shape[1:] == (2, 15, 15) and shape[0] in GRAPH_BUCKETS
+        if (self.graph and mapping.training and torch.is_grad_enabled() and codes.is_cuda
+                and torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") == torch.bfloat16
+                and supported_shape):
+            bucket = _select_bucket(shape[0], active.numel())
+            if bucket is not None:
+                n_active = active.numel()
+                packed = F.pad(active, (0, bucket - n_active))
+                key = ("unique", mapping, shape[0], bucket)
+                if key not in self.graphs:
+                    with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                        self.graphs[key] = torch.cuda.make_graphed_callables(
+                            _StaticUniqueMapping(mapping, self), (packed,), num_warmup_iters=3)
+                self.graph_hits += 1
+                return self.graphs[key](packed)[:n_active], active, inverse
+            self.graph_misses += 1
+        return self.evaluate_unique(mapping, active), active, inverse
+
+    def __call__(self, mapping, codes):
+        self._validate_mapping(mapping)
         # The two networks see different sets of directional line codes. Never
         # combine them. Preserve inverse multiplicity for every site's gradient.
         active, inverse = torch.unique(codes.reshape(-1), return_inverse=True)
@@ -129,7 +168,7 @@ class LineTable:
             self.graph_misses += 1
         return self.evaluate(mapping, active, inverse, shape)
 
-    def evaluate(self, mapping, active, inverse, shape):
+    def evaluate_unique(self, mapping, active):
         prev = self.leaves
         for n in (3, 5, 7, 9, 11):
             links = self.edges[n]
@@ -151,7 +190,10 @@ class LineTable:
                 prev = windows[:, 1] + F.silu(pointwise(block.conv1x1, x))
         tail = mapping.convs[4]
         x = F.silu(pointwise(tail.conv1, prev))
-        features = pointwise(mapping.final_conv, prev + F.silu(pointwise(tail.conv2, x)))
+        return pointwise(mapping.final_conv, prev + F.silu(pointwise(tail.conv2, x)))
+
+    def evaluate(self, mapping, active, inverse, shape):
+        features = self.evaluate_unique(mapping, active)
         # Promote the gradient reduction to FP32. Frequently repeated empty
         # shapes can have thousands of contributions per batch.
         if self.fused:

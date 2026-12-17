@@ -2,7 +2,7 @@
 
 Reproducible data-generation, NNUE training, data-cleaning, and evaluation infrastructure for [Momoku](https://github.com/mglyn/momoku) (15×15 Freestyle Gomoku).
 
-This repository intentionally contains **only our patches, configs, cleaning/eval tools, and engineering records**—never vendored upstream source trees, datasets, checkpoints, or private machine credentials.
+This repository maintains the **full native Mix9/Mix9sVQ trainer (`training/trainer/`)**, optimized Triton/CUDA-Graph operators, configs, data-cleaning/eval tools, and engineering records—never datasets, checkpoints, or private machine credentials.
 
 ## Optimized model training
 
@@ -53,14 +53,14 @@ runs are historical references. Current release decisions use real clocks.
   - `relabel_ab_to_npz.py`: Multi-GPU KataGomo `analysis` relabeler with D4 dedup, held-out opening exclusion, calibrated AB+MCTS value fusion, and adaptive MCTS+raw-NN policy fusion.
 - `patches/`
   - `katagomo-sm120-fastcuda.patch`: FlashKataGomo SM 12.0 `int8` + 170-SM `microB=85` wave-alignment + kernel optimizations (base: `hzyhhzy/KataGomo@4f4b7dad`).
-  - `trainer-line-table.patch` and `trainer-vq-metrics.patch` connect the Mix9 training package to the pinned trainer.
-  - `trainer-d4-hard-symmetry.patch` and `trainer-reversal-pool.patch` are independent research variants.
+  - `trainer-d4-hard-symmetry.patch` and `trainer-reversal-pool.patch` are historical research variants (the production Mix9/Mix9sVQ trainer is now maintained directly in `training/trainer/` with zero patch application).
 - `katagomo/`
   - `setup_katagomo.sh`: Clone pinned `KataGomo`, apply patches, build `FASTCUDA` for `sm_120a` or `sm_80`.
   - `configs/`: Tuned Freestyle 15×15 selfplay configs for 5090D v2 and 2× A100 (both baseline and low-draw high-diversity v2).
   - `scripts/`: `run_selfplay.sh`, `run_selfplay_canhazgpu.sh`, `audit_npz.py`, `clean_npz.py`, `calibrate_gptq_nvfp4.py`.
 - `training/`
-  - `models/`: Per-model entry points and optimized forward/backward operators.
+  - `trainer/`: Native maintained Mix9/Mix9sVQ trainer (forked from `dotb1ue/pytorch-nnue-trainer@3aaf991`, with LineTable unique-line VQ/rotate, chunked Triton VQ `>65k`, `gather_mean4_chw`, and VQ `kmeans_init` metric schema promotion integrated directly).
+  - `models/`: Per-model entry points (`python -m training.models.mix9`) and optimized forward/backward Triton/CUDA-Graph operators.
   - `configs/`: `mix9s_f15_stage1.yaml`, `mix9svq_f15_stage2.yaml` (using `value_td_level: 4` MCTS soft value).
   - `scripts/`: `train_mix9svq.sh` (Stage 1 → Stage 2 → `.bin.lz4` export).
 - `eval/`

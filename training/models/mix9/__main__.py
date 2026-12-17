@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -16,37 +17,58 @@ from training.models.mix9.preflight import (
     BACKENDS,
     PROFILES,
     PreflightError,
+    code_fingerprint,
     validate_training_plan,
 )
 
 
 ROOT = Path(__file__).resolve().parents[3]
-TRAINER_REV = "3aaf991663bd415fae10618588acf6eead7e35de"
-PATCHES = [ROOT / "patches" / f"trainer-{p}.patch" for p in ("vq-metrics", "line-table")]
+DEFAULT_TRAINER = ROOT / "training" / "trainer"
+REQUIRED_TRAINER_FILES = (
+    "train.py",
+    "export.py",
+    "model/mixnet.py",
+    "model/mixnet_vq.py",
+    "model/ops/vector_quantization.py",
+)
 V7_TRAIN_SUBDIRS = ("mcts_v5", "mcts_inc", "ab_w1", "ab_w2")
 V7_VAL_SUBDIRS = ("vdata_mcts", "vdata_ab")
 
 
-def verify_trainer(trainer: Path, install: bool = False) -> None:
-    def git(*args, check=True):
-        return subprocess.run(
-            ["git", "-C", str(trainer), *args],
-            text=True,
-            capture_output=True,
-            check=check,
+def verify_trainer(trainer: Path) -> None:
+    """Verify the native in-repo Mix9 trainer tree is present and intact."""
+    missing = [rel for rel in REQUIRED_TRAINER_FILES if not (trainer / rel).is_file()]
+    if missing:
+        raise ValueError(
+            f"Incomplete Mix9 trainer directory {trainer}: missing {', '.join(missing)}"
         )
 
-    if git("rev-parse", "HEAD").stdout.strip() != TRAINER_REV:
-        raise ValueError(f"Expected a dedicated trainer checkout at {TRAINER_REV}")
-    opts = ("apply", "--ignore-whitespace")
-    if git(*opts, "--reverse", "--check", *PATCHES, check=False).returncode == 0:
-        return
-    if not install:
-        raise ValueError("Missing Mix9 patches. Run the prepare command first.")
-    if git("status", "--porcelain", "--untracked-files=no").stdout.strip():
-        raise ValueError("Use a clean, separate trainer checkout for the Mix9 adapter")
-    git(*opts, "--check", *PATCHES)
-    git(*opts, *PATCHES)
+
+def resolve_trainer_tools(trainer: Path) -> tuple[Path, Path]:
+    """Resolve (python, accelerate) for running the native Mix9 trainer."""
+    venv_py = trainer / ".venv/bin/python"
+    env_py = os.environ.get("MOMOKU_TRAINER_PYTHON")
+    if venv_py.is_file():
+        py = venv_py
+    elif env_py and Path(env_py).is_file():
+        py = Path(env_py)
+    else:
+        py = Path(sys.executable)
+
+    venv_acc = trainer / ".venv/bin/accelerate"
+    sibling_acc = py.parent / "accelerate"
+    which_acc = shutil.which("accelerate")
+    if venv_acc.is_file():
+        acc = venv_acc
+    elif sibling_acc.is_file():
+        acc = sibling_acc
+    elif which_acc:
+        acc = Path(which_acc)
+    else:
+        raise ValueError(
+            f"Could not find 'accelerate' alongside {py} or in {trainer / '.venv/bin'}"
+        )
+    return py, acc
 
 
 def resolve_data_dirs(
@@ -174,7 +196,8 @@ def recipe(
         "vq": vq,
         "dynamo_mode": dynamo_mode,
         "seed": seed,
-        "trainer_rev": TRAINER_REV,
+        "trainer": "native",
+        "code_sha256": code_fingerprint(),
         "data": str(data),
     }
     configs = [
@@ -236,14 +259,15 @@ def build_launch_env(
 
 def launch(args) -> None:
     trainer = args.trainer.resolve(strict=True)
-    verify_trainer(trainer, args.action == "prepare")
+    verify_trainer(trainer)
     if args.action == "prepare":
-        print(f"Mix9 adapter ready in {trainer}")
+        if getattr(args, "build_ext", False):
+            py, _ = resolve_trainer_tools(trainer)
+            subprocess.run([str(py), "setup.py", "build_ext", "--inplace"], cwd=trainer, check=True)
+        print(f"Native Mix9 trainer ready in {trainer} (code_sha256={code_fingerprint()[:12]})")
         return
+    py, acc = resolve_trainer_tools(trainer)
     if args.action == "verify-parity":
-        py = trainer / ".venv/bin/python"
-        if not py.is_file():
-            raise ValueError("Install the trainer dependencies in TRAINER_DIR/.venv")
         prof = PROFILES[args.profile]
         vq = args.vq or prof.vq
         stamp = args.stamp.resolve() if args.stamp else (trainer / ".mix9_parity_ok.json")
@@ -264,8 +288,6 @@ def launch(args) -> None:
         )
         subprocess.run(cmd, env=env, check=True)
         return
-    if not (trainer / ".venv/bin/accelerate").is_file():
-        raise ValueError("Install the trainer dependencies in TRAINER_DIR/.venv")
     out = args.output.resolve()
     batch_size = getattr(args, "batch_size", 4096)
     dynamo_mode = getattr(args, "dynamo_mode", "reduce-overhead")
@@ -299,6 +321,8 @@ def launch(args) -> None:
         resume=args.resume,
         allow_inefficient=allow_inefficient,
     )
+    env["MOMOKU_TRAINER_PYTHON"] = str(py)
+    env["MOMOKU_TRAINER_ACCELERATE"] = str(acc)
 
     require_parity = bool(getattr(args, "require_parity", False)) or (
         os.environ.get("MOMOKU_REQUIRE_PARITY") == "1"
@@ -345,7 +369,8 @@ def launch(args) -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     commands = p.add_subparsers(dest="action", required=True)
-    prepare = commands.add_parser("prepare", help="Apply patches to a pinned, isolated checkout")
+    prepare = commands.add_parser("prepare", help="Verify the native in-repo Mix9 trainer (and optionally build C++ extensions)")
+    prepare.add_argument("--build-ext", action="store_true", help="Compile line_encoding_cpp in-place")
     parity = commands.add_parser(
         "verify-parity",
         help="Run end-to-end GPU numerical parity gate (S1+S2 vs eager reference) and write stamp",
@@ -355,7 +380,7 @@ def main() -> None:
         help="Validate 5090/5090Dv2 efficiency, train S1, load final S1 EMA, train S2 and export",
     )
     for cmd in (prepare, parity, train):
-        cmd.add_argument("--trainer", type=Path, required=True)
+        cmd.add_argument("--trainer", type=Path, default=DEFAULT_TRAINER)
     parity.add_argument("--profile", choices=sorted(PROFILES), required=True)
     parity.add_argument("--data", type=Path, help="Optional real .npz shard directory")
     parity.add_argument("--batch-size", type=int, default=4096)

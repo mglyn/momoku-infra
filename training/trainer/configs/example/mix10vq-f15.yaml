@@ -1,0 +1,59 @@
+# Replace the portable data and checkpoint paths before launching training.
+rundir: run_dirs/mix10vq/192m96f32d64v-16384c1g-f15
+model_type: mix10vq
+model_args:
+  dim_middle: 192
+  dim_feature: 96
+  dim_dwconv: 32
+  dim_value: 64
+  input_type: basicns
+  codebook_size: 16384
+  num_codebooks: 1
+  use_cosine_sim: false
+  kmeans_init: true
+  ema_update: true
+  rotation_trick: false
+load_from: checkpoints/mix10-f15-final.pt
+data_pipelines:
+  line_encoding:
+    line_length: 11
+    raw_code: false
+
+dataset_type: batched_processed_katago_numpy
+train_datas:
+- data/f15/train
+dataset_args:
+  rules: [freestyle]
+  boardsizes: 15
+  apply_symmetry: true
+  shuffle_window_size: 262144
+val_datas:
+- data/f15/val
+val_dataset_type: batched_processed_katago_numpy
+val_dataset_args:
+  rules: [freestyle]
+  boardsizes: 15
+  apply_symmetry: false
+data_pipeline: {}
+cuda_prefetch_batches: 1
+
+loss_type: KL+KL
+loss_args:
+  policy_reg_lambda: 0.001
+  value_policy_ratio: 4
+  vq_lambda: 1.0
+batch_size: 8192
+optim_type: adamw
+learning_rate: 0.001
+weight_decay: 1.0e-7
+clip_grad_norm: 1.0
+lr_scheduler_type: step
+lr_scheduler_args:
+  step_size: 50000
+  step_gamma: 0.9
+iterations: 2000000
+log_interval: 500
+val_interval: 50000
+save_interval: 200000
+temp_save_interval: 5000
+ema_decay: 0.9999

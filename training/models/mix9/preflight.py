@@ -29,7 +29,9 @@ SUPPORTED_GRAPH_BATCH_SIZES = (1024, 2048, 4096, 8192)
 PARITY_HASH_FILES = (
     ROOT / "training/models/mix9/line_table.py",
     ROOT / "training/models/mix9/fused_lines.py",
-    ROOT / "patches/trainer-line-table.patch",
+    ROOT / "training/trainer/model/mixnet.py",
+    ROOT / "training/trainer/model/mixnet_vq.py",
+    ROOT / "training/trainer/model/ops/vector_quantization.py",
 )
 
 
@@ -54,7 +56,7 @@ def validate_parity_stamp(
     if not stamp_path.is_file():
         return [
             f"Missing GPU parity gate stamp at {stamp_path}. "
-            f"Run: python -m training.models.mix9 verify-parity --trainer <TRAINER_DIR> --profile <5090|5090dv2>"
+            f"Run: python -m training.models.mix9 verify-parity --profile <5090|5090dv2>"
         ]
     try:
         data = json.loads(stamp_path.read_text(encoding="utf-8"))
@@ -66,7 +68,7 @@ def validate_parity_stamp(
     if data.get("code_sha256") != expected_sha:
         errors.append(
             f"Stale GPU parity stamp {stamp_path}: code_sha256={data.get('code_sha256')!r} != "
-            f"current {expected_sha!r}. Re-run verify-parity after editing LineTable/Triton kernels."
+            f"current {expected_sha!r}. Re-run verify-parity after editing Mix9 trainer or LineTable kernels."
         )
     if expected_batch_size is not None and data.get("batch_size") != expected_batch_size:
         errors.append(

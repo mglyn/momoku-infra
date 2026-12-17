@@ -28,7 +28,19 @@ end-to-end throughput gain on RTX 5090:
 | S1 `BS=4096` `fused_dchw` + `ro` | 4096 | `graph=0, fused_dchw=1` | `reduce-overhead` | 34.83 | 142,676 | 5.64× | 23.0 min (48k) |
 | **S1 `BS=4096` `fused_dchw` + `graph` + `ro` (Final)** | **4096** | **`graph=1, fused_dchw=1`** | **`reduce-overhead`** | **37.2–48.6 (p50)** | **152,000–198,981** | **6.0–7.9×** | **~17–22 min (48k)** |
 | S2 VQ (KeOps) default | 4096 | `graph=0, fused=0` | `default` | 8.13 | 33,288 | — | 28.7 min (14k) |
-| **S2 VQ (KeOps) `fused_dchw` + `graph` + `ro` (Final)** | **4096** | **`graph=1, fused_dchw=1`** | **`reduce-overhead`** | **9.53–9.81** | **39,041–40,182** | **1.20×** | **~24 min (14k)** |
+| S2 VQ (KeOps) `fused_dchw` + `graph` + `ro` | 4096 | `graph=1, fused_dchw=1` | `reduce-overhead` | 9.53–9.81 | 39,041–40,182 | 1.20× | ~24 min (14k) |
+| S2 VQ (RTX 5090 D v2, Before KeOps) | 4096 | `graph=0, fused=1` | `reduce-overhead` | 7.99 | 32,711 | 1.00× | 29.2 min (14k) |
+| S2 VQ (RTX 5090 D v2, Before Default m1-KeOps) | 4096 | `graph=0, fused=1` | `reduce-overhead` | 9.24 | 37,834 | 1.16× | 25.3 min (14k) |
+| **S2 VQ (RTX 5090 D v2, Native Optimized)** | **4096** | **`graph=0, mean4 + unique-VQ + chunked Triton`** | **`reduce-overhead`** | **23.94** | **98,072** | **3.00× (2.59× vs def)** | **~9.7 min (14k)** |
+
+### Stage 2 CUPTI Root-Cause Breakdown (RTX 5090 D v2, `BS=4096`, `2026-12-17`)
+
+CUPTI tracing on `Mix9sVQ` (`whj`, PyTorch `2.14.0+cu130`, real S1 48k EMA, `subsets/half`) uncovered three bottlenecks that were integrated directly into `training/trainer/`:
+1. **Silent `max_queries=65536` KeOps fallback (`-30 ms/step`)**: `mapping1` unique 11-cell lines (~70k–105k at `BS=4096`) exceeded `max_queries=65536` in `vector_quantization.py` and fell back to `GpuConv1DOnDevice` (`37.36 ms/st`, 41.4% of GPU time), while `mapping2` (≤65k) took only `4.13 ms` on Triton. Evenly chunking queries >65,536 keeps both mappings 100% on Triton (`9.85 ms` total, `0 / 85,000` argmin mismatches vs exact FP32 KeOps).
+2. **Duplicate expand → `torch.unique` → `3.69M` `rotate_to` round-trip (`-23 ms/step`)**: Running `clamp → VQ → rotate_to → clamp → fake_quant` directly on `LineTable.unique_features` (~70k rows, 26× less work) cut host sync from `13.30 → 0.59 ms/st` (`-95.6%`) and eliminated 2 duplicate `torch.unique` calls.
+3. **Fused 4-direction `gather_mean4_chw` (`-1.40 GB/step` DtoD, `-63%` peak VRAM)**: Eliminated `aten::cat` (`2×471.9 MB`) + `SplitBackward0` (`2×235.9 MB`) + permute copies: DtoD fell `1,574 → 178 MB/st` (`8.85× ↓`), GPU Busy fell `90.14 → 25.75 ms/st` (`3.50× ↓`), and `verify-parity` peak VRAM fell `7.17 → 2.65 GiB`.
+
+Interactive Stage 2 3-way Perfetto trace: https://mglyn.github.io/public-showcase/s/b7e4a9c21f08/ (mirror: https://129.211.211.114/nnue/s2-trace/).
 
 With `gather_rows_dchw` (direct coalesced `[B, 2, C, H, W]` output, removing `944 MB/step` of strided permute+cat traffic) plus `BS=4096` `LineTable` CUDA Graph bucket replay (`65k/98k/131k`), `cuLaunchKernel` drops **384×** (`384 → 1.0/step`, leaving only `MultiTensorAdamW`), **811 / 915 kernels (88.6%)** execute inside CUDA Graphs, and median-step GPU Active reaches **90.8%** (`18.69 ms / 20.58 ms`, `0` gaps ≥ 0.8 ms).
 
