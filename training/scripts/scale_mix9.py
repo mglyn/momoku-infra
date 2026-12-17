@@ -50,7 +50,7 @@ def main():
         STAGE2_DYNAMO_MODE="reduce-overhead",
         DYNAMO_BACKEND="inductor",
         PYTHONUNBUFFERED="1",
-        MOMOKU_GRAPH_LINES="0",
+        MOMOKU_GRAPH_LINES="1",
         MOMOKU_FUSE_LINES="1",
     )
     for arm in args.arms:

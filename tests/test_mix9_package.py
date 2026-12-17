@@ -12,8 +12,10 @@ from training.models.mix9.__main__ import build_launch_env, launch, recipe
 from training.models.mix9.preflight import (
     PROFILES,
     PreflightError,
+    code_fingerprint,
     main as preflight_main,
     parse_size_gib,
+    validate_parity_stamp,
     validate_training_plan,
 )
 
@@ -34,8 +36,8 @@ class Mix9PackageTests(unittest.TestCase):
     def test_presets_only_5090_and_5090dv2_bs4096(self):
         self.assertEqual(set(PROFILES), {"5090", "5090dv2"})
         expected = [
-            ("5090", "fused", False, "36GiB", 8),
-            ("5090dv2", "fused", True, "9GiB", 6),
+            ("5090", "graph-fused", False, "36GiB", 8),
+            ("5090dv2", "graph-fused", True, "9GiB", 6),
         ]
         for profile, backend, triton, cache, workers in expected:
             settings, (s1, s2) = recipe(profile, "full", None, None, Path("data"), Path("output"))
@@ -120,7 +122,7 @@ class Mix9PackageTests(unittest.TestCase):
             run.side_effect = lambda *a, **kw: weight.write_bytes(b"model")
             launch(args)
             env = run.call_args.kwargs["env"]
-            self.assertEqual((env["MOMOKU_FUSE_LINES"], env["MOMOKU_GRAPH_LINES"]), ("1", "0"))
+            self.assertEqual((env["MOMOKU_FUSE_LINES"], env["MOMOKU_GRAPH_LINES"]), ("1", "1"))
             self.assertEqual((env["STAGE1_DYNAMO_MODE"], env["STAGE2_DYNAMO_MODE"]), ("reduce-overhead", "reduce-overhead"))
             self.assertEqual(env["MOMOKU_GPU_PROFILE"], "5090dv2")
             self.assertEqual(env["RESUME_STAGE2"], "0")
@@ -171,7 +173,7 @@ class Mix9PreflightGuardrailTests(unittest.TestCase):
             ("s1_default", lambda s1, s2, env: env.update(STAGE1_DYNAMO_MODE="default"), "STAGE1_DYNAMO_MODE='default'"),
             ("s2_default", lambda s1, s2, env: env.update(STAGE2_DYNAMO_MODE="default"), "STAGE2_DYNAMO_MODE='default'"),
             ("unfused", lambda s1, s2, env: env.update(MOMOKU_FUSE_LINES="0"), "MOMOKU_FUSE_LINES='0'"),
-            ("noop_graph", lambda s1, s2, env: env.update(MOMOKU_GRAPH_LINES="1"), "silent no-op"),
+            ("ungraphed", lambda s1, s2, env: env.update(MOMOKU_GRAPH_LINES="0"), "MOMOKU_GRAPH_LINES='0'"),
             ("ddp_4gpu", lambda s1, s2, env: env.update(NUM_PROCESSES="4"), "NUM_PROCESSES='4'"),
             ("auto_pipeline", lambda s1, s2, env: s1.update(data_pipeline={}), "adaptation must be 'manual'"),
             ("tiny_cache", lambda s1, s2, env: s1["data_pipeline"]["advanced"].update(decoded_cache_bytes="4GiB"), "< 8 GiB"),
@@ -257,6 +259,26 @@ class Mix9PreflightGuardrailTests(unittest.TestCase):
                 rc = preflight_main(["--stage1", str(c1), "--stage2", str(c2),
                                      "--profile", "5090", "--check-shards", "--skip-hardware"])
                 self.assertEqual(rc, 2)
+
+    def test_parity_stamp_gate_valid_missing_stale_and_failed(self):
+        _, s1, s2, env = _valid_pair("5090")
+        with tempfile.TemporaryDirectory() as tmp:
+            stamp = Path(tmp) / ".mix9_parity_ok.json"
+            # Missing stamp -> FATAL (even with allow_inefficient)
+            with self.assertRaisesRegex(PreflightError, "Missing GPU parity gate stamp"):
+                validate_training_plan(s1, s2, env, profile="5090", parity_stamp=stamp, allow_inefficient=True)
+            # Stale hash -> FATAL
+            stamp.write_text(json.dumps({"pass": True, "code_sha256": "deadbeef", "batch_size": 4096}), encoding="utf-8")
+            with self.assertRaisesRegex(PreflightError, "Stale GPU parity stamp"):
+                validate_training_plan(s1, s2, env, profile="5090", parity_stamp=stamp, allow_inefficient=True)
+            # Failed stamp -> FATAL
+            stamp.write_text(json.dumps({"pass": False, "code_sha256": code_fingerprint(), "batch_size": 4096}), encoding="utf-8")
+            with self.assertRaisesRegex(PreflightError, "did not pass"):
+                validate_training_plan(s1, s2, env, profile="5090", parity_stamp=stamp, allow_inefficient=True)
+            # Valid matching stamp -> PASS
+            stamp.write_text(json.dumps({"pass": True, "code_sha256": code_fingerprint(), "batch_size": 4096}), encoding="utf-8")
+            self.assertEqual(validate_parity_stamp(stamp, expected_batch_size=4096), [])
+            self.assertEqual(validate_training_plan(s1, s2, env, profile="5090", parity_stamp=stamp), [])
 
 
 if __name__ == "__main__":

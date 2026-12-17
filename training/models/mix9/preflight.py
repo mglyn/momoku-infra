@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -21,6 +23,56 @@ import sys
 from typing import Mapping, Sequence
 
 import yaml
+
+ROOT = Path(__file__).resolve().parents[3]
+SUPPORTED_GRAPH_BATCH_SIZES = (1024, 2048, 4096, 8192)
+PARITY_HASH_FILES = (
+    ROOT / "training/models/mix9/line_table.py",
+    ROOT / "training/models/mix9/fused_lines.py",
+    ROOT / "patches/trainer-line-table.patch",
+)
+
+
+def code_fingerprint() -> str:
+    """SHA-256 over the Mix9 optimized operator + trainer patch files."""
+    h = hashlib.sha256()
+    for p in PARITY_HASH_FILES:
+        h.update(p.name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(p.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def validate_parity_stamp(
+    stamp_path: Path,
+    expected_batch_size: int | None = None,
+    expected_code_sha256: str | None = None,
+) -> list[str]:
+    """Return fatal errors if a GPU parity stamp is missing, failed, or stale."""
+    errors: list[str] = []
+    if not stamp_path.is_file():
+        return [
+            f"Missing GPU parity gate stamp at {stamp_path}. "
+            f"Run: python -m training.models.mix9 verify-parity --trainer <TRAINER_DIR> --profile <5090|5090dv2>"
+        ]
+    try:
+        data = json.loads(stamp_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f"Corrupt GPU parity stamp {stamp_path}: {exc}"]
+    if data.get("pass") is not True:
+        errors.append(f"GPU parity stamp {stamp_path} did not pass (pass={data.get('pass')!r}).")
+    expected_sha = expected_code_sha256 or code_fingerprint()
+    if data.get("code_sha256") != expected_sha:
+        errors.append(
+            f"Stale GPU parity stamp {stamp_path}: code_sha256={data.get('code_sha256')!r} != "
+            f"current {expected_sha!r}. Re-run verify-parity after editing LineTable/Triton kernels."
+        )
+    if expected_batch_size is not None and data.get("batch_size") != expected_batch_size:
+        errors.append(
+            f"GPU parity stamp batch_size={data.get('batch_size')!r} != configured {expected_batch_size}."
+        )
+    return errors
 
 
 class PreflightError(ValueError):
@@ -52,7 +104,7 @@ PROFILES: dict[str, GpuProfile] = {
         gpu_label="NVIDIA GeForce RTX 5090 (32 GiB)",
         min_vram_gib=28.0,
         max_vram_gib=36.0,
-        backend="fused",
+        backend="graph-fused",
         vq="keops",
         host_memory_budget="48GiB",
         decoded_cache_bytes="36GiB",
@@ -64,7 +116,7 @@ PROFILES: dict[str, GpuProfile] = {
         gpu_label="NVIDIA GeForce RTX 5090 D v2 (24 GiB)",
         min_vram_gib=20.0,
         max_vram_gib=28.0,
-        backend="fused",
+        backend="graph-fused",
         vq="triton",
         host_memory_budget="20GiB",
         decoded_cache_bytes="9GiB",
@@ -283,6 +335,7 @@ def validate_training_plan(
     check_shards_exist: bool = False,
     gpu_info: Mapping | None = None,
     meminfo_gib: Mapping[str, float] | None = None,
+    parity_stamp: Path | None = None,
     allow_inefficient: bool = False,
 ) -> list[str]:
     """Validate configs, launch env, GPU hardware, and Linux MemFree.
@@ -349,10 +402,24 @@ def validate_training_plan(
                 )
 
     graph_lines = str(env.get("MOMOKU_GRAPH_LINES", "0"))
-    if graph_lines == "1" and isinstance(s1_bs, int) and s1_bs != 1024:
-        efficiency_errors.append(
-            f"MOMOKU_GRAPH_LINES=1 is a silent no-op at batch_size={s1_bs} "
-            f"(LineTable graph capture is hardcoded to BS=1024). Set MOMOKU_GRAPH_LINES=0."
+    if isinstance(s1_bs, int):
+        if s1_bs in SUPPORTED_GRAPH_BATCH_SIZES and graph_lines != "1":
+            efficiency_errors.append(
+                f"MOMOKU_GRAPH_LINES={graph_lines!r} must be '1' at batch_size={s1_bs} "
+                f"(LineTable CUDA Graph cuts cuLaunchKernel from 93 to 1/step and raises GPU active to 90.8% @ p50)."
+            )
+        elif s1_bs not in SUPPORTED_GRAPH_BATCH_SIZES and graph_lines == "1":
+            efficiency_errors.append(
+                f"MOMOKU_GRAPH_LINES=1 has no bucket ladder for batch_size={s1_bs} "
+                f"(supported: {list(SUPPORTED_GRAPH_BATCH_SIZES)})."
+            )
+
+    if parity_stamp is not None:
+        safety_errors.extend(
+            validate_parity_stamp(
+                parity_stamp,
+                expected_batch_size=s1_bs if isinstance(s1_bs, int) else None,
+            )
         )
 
     # Hardware validation (when live CUDA info is supplied)
@@ -446,6 +513,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--stage1-only", action="store_true")
     p.add_argument("--check-shards", action="store_true")
     p.add_argument("--skip-hardware", action="store_true")
+    p.add_argument("--parity-stamp", type=Path, help="Require a matching passed GPU parity gate stamp JSON")
     p.add_argument("--allow-inefficient", action="store_true")
     args = p.parse_args(argv)
 
@@ -454,6 +522,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     allow_inefficient = args.allow_inefficient or env.get("MOMOKU_ALLOW_INEFFICIENT") == "1"
     profile = args.profile or env.get("MOMOKU_GPU_PROFILE") or None
     skip_hw = args.skip_hardware or env.get("MOMOKU_SKIP_HARDWARE_CHECK") == "1"
+    parity_stamp = args.parity_stamp or (Path(env["MOMOKU_PARITY_STAMP"]) if env.get("MOMOKU_PARITY_STAMP") else None)
 
     s1 = yaml.safe_load(args.stage1.read_text(encoding="utf-8"))
     s2 = yaml.safe_load(args.stage2.read_text(encoding="utf-8")) if (args.stage2 and not stage1_only) else None
@@ -470,6 +539,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             check_shards_exist=args.check_shards,
             gpu_info=gpu_info,
             meminfo_gib=meminfo,
+            parity_stamp=parity_stamp,
             allow_inefficient=allow_inefficient,
         )
     except PreflightError as exc:

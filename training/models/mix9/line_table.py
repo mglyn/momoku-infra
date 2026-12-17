@@ -1,4 +1,4 @@
-"""Experimental table-based directional tower, limited to the standard Mix9s mapping.
+"""Table-based directional tower for Mix9s/Mix9sVQ (15x15 basicns mapping).
 
 Only integer edges persist across steps. Features are computed from the current
 weights on every call, so optimizer updates cannot leave stale feature vectors.
@@ -10,6 +10,27 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import line_encoding_cpp as codec
+
+
+# Fixed padded active-line bucket ladders per batch size for CUDA Graph replay.
+# Pick the smallest bucket >= active.numel() so diagonal mapping2 (~40k-68k)
+# does not pay horizontal/vertical mapping1 (~60k-95k) padding FLOPs.
+GRAPH_BUCKET_LADDERS = {
+    1024: (65536,),
+    2048: (65536, 98304),
+    4096: (65536, 98304, 131072),
+    8192: (98304, 131072, 196608),
+}
+
+
+def _select_bucket(batch_size: int, active_count: int) -> int | None:
+    ladder = GRAPH_BUCKET_LADDERS.get(batch_size)
+    if ladder is None:
+        return None
+    for cap in ladder:
+        if active_count <= cap:
+            return cap
+    return None
 
 
 def encode_lines(rows, length):
@@ -54,13 +75,14 @@ def directional(layer, windows):
 class _StaticMapping(torch.nn.Module):
     """Own no additional trainable parameters. Replay with fresh indices each step."""
 
-    def __init__(self, mapping, table):
+    def __init__(self, mapping, table, shape):
         super().__init__()
         self.mapping = mapping
         self.table = table
+        self.shape = shape
 
     def forward(self, active, inverse):
-        return self.table.evaluate(self.mapping, active, inverse)
+        return self.table.evaluate(self.mapping, active, inverse, self.shape)
 
 
 class LineTable:
@@ -71,9 +93,12 @@ class LineTable:
         self.fused = os.environ.get("MOMOKU_FUSE_LINES") == "1" if fused is None else fused
         self.graph = os.environ.get("MOMOKU_GRAPH_LINES") == "1" if graph is None else graph
         self.graphs = {}
+        self.graph_hits = 0
+        self.graph_misses = 0
         if self.fused:
-            from .fused_lines import gather_rows
+            from .fused_lines import gather_rows, gather_rows_dchw
             self.gather = gather_rows
+            self.gather_dchw = gather_rows_dchw
             self.first = F.pad(self.leaves, (0, 0, 0, 1))[self.edges[3].long()]
 
     def __call__(self, mapping, codes):
@@ -84,23 +109,28 @@ class LineTable:
         # The two networks see different sets of directional line codes. Never
         # combine them. Preserve inverse multiplicity for every site's gradient.
         active, inverse = torch.unique(codes.reshape(-1), return_inverse=True)
-        # Keep dynamic unique outside the graph. Bucket size is fixed per tower;
-        # the extra rows have no inverse references and therefore no gradient.
+        shape = tuple(codes.shape)
+        supported_shape = shape[1:] == (2, 15, 15) and shape[0] in GRAPH_BUCKET_LADDERS
+        # Keep dynamic unique outside the graph. Bucket size is fixed per (tower, BS);
+        # extra padded rows have no inverse references and therefore zero gradient.
         # Never truncate a batch or capture an unbounded number of graphs.
         if (self.graph and mapping.training and torch.is_grad_enabled() and codes.is_cuda
                 and torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") == torch.bfloat16
-                and codes.shape == (1024, 2, 15, 15) and active.numel() <= 65536):
-            packed = F.pad(active, (0, 65536 - active.numel()))
-            if mapping not in self.graphs:
-                with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
-                    self.graphs[mapping] = torch.cuda.make_graphed_callables(
-                        _StaticMapping(mapping, self), (packed, inverse), num_warmup_iters=3)
-            y = self.graphs[mapping](packed, inverse)
-        else:
-            y = self.evaluate(mapping, active, inverse)
-        return y.view(*codes.shape, -1).permute(0, 1, 4, 2, 3)
+                and supported_shape):
+            bucket = _select_bucket(shape[0], active.numel())
+            if bucket is not None:
+                packed = F.pad(active, (0, bucket - active.numel()))
+                key = (mapping, shape, bucket)
+                if key not in self.graphs:
+                    with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                        self.graphs[key] = torch.cuda.make_graphed_callables(
+                            _StaticMapping(mapping, self, shape), (packed, inverse), num_warmup_iters=3)
+                self.graph_hits += 1
+                return self.graphs[key](packed, inverse)
+            self.graph_misses += 1
+        return self.evaluate(mapping, active, inverse, shape)
 
-    def evaluate(self, mapping, active, inverse):
+    def evaluate(self, mapping, active, inverse, shape):
         prev = self.leaves
         for n in (3, 5, 7, 9, 11):
             links = self.edges[n]
@@ -126,8 +156,8 @@ class LineTable:
         # Promote the gradient reduction to FP32. Frequently repeated empty
         # shapes can have thousands of contributions per batch.
         if self.fused:
-            y = self.gather(features, inverse)
-        else:
-            full = features.float() if features.dtype in (torch.float16, torch.bfloat16) else features
-            y = full.index_select(0, inverse).to(features.dtype)
-        return y
+            b, d, h, w = shape
+            return self.gather_dchw(features, inverse, b, d, h, w)
+        full = features.float() if features.dtype in (torch.float16, torch.bfloat16) else features
+        y = full.index_select(0, inverse).to(features.dtype)
+        return y.view(*shape, -1).permute(0, 1, 4, 2, 3)

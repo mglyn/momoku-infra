@@ -24,11 +24,20 @@ end-to-end throughput gain on RTX 5090:
 | S1 `BS=4096` table | 4096 | `graph=0, fused=0` | `default` | 13.79 | 56,480 | 2.23× | 58.0 min (48k) |
 | S1 `BS=4096` fused | 4096 | `graph=0, fused=1` | `default` | 14.91 | 61,074 | 2.42× | 53.7 min (48k) |
 | S1 `BS=4096` table + `ro` | 4096 | `graph=0, fused=0` | `reduce-overhead` | 17.92 | 73,410 | 2.90× | 44.6 min (48k) |
-| **S1 `BS=4096` fused + `ro`** | **4096** | **`graph=0, fused=1`** | **`reduce-overhead`** | **19.30** | **79,073** | **3.13×** | **41.4 min (48k)** |
+| **S1 `BS=4096` fused + `ro` (Mid)** | 4096 | `graph=0, fused=1` | `reduce-overhead` | 19.30 | 79,073 | 3.13× | 41.4 min (48k) |
+| S1 `BS=4096` `fused_dchw` + `ro` | 4096 | `graph=0, fused_dchw=1` | `reduce-overhead` | 34.83 | 142,676 | 5.64× | 23.0 min (48k) |
+| **S1 `BS=4096` `fused_dchw` + `graph` + `ro` (Final)** | **4096** | **`graph=1, fused_dchw=1`** | **`reduce-overhead`** | **37.2–48.6 (p50)** | **152,000–198,981** | **6.0–7.9×** | **~17–22 min (48k)** |
 | S2 VQ (KeOps) default | 4096 | `graph=0, fused=0` | `default` | 8.13 | 33,288 | — | 28.7 min (14k) |
-| **S2 VQ (KeOps) fused + `ro`** | **4096** | **`graph=0, fused=1`** | **`reduce-overhead`** | **8.89** | **36,403** | **1.09×** | **26.2 min (14k)** |
+| **S2 VQ (KeOps) `fused_dchw` + `graph` + `ro` (Final)** | **4096** | **`graph=1, fused_dchw=1`** | **`reduce-overhead`** | **9.53–9.81** | **39,041–40,182** | **1.20×** | **~24 min (14k)** |
 
-This configuration is now enforced by [`training/models/mix9/preflight.py`](../training/models/mix9/preflight.py).
+With `gather_rows_dchw` (direct coalesced `[B, 2, C, H, W]` output, removing `944 MB/step` of strided permute+cat traffic) plus `BS=4096` `LineTable` CUDA Graph bucket replay (`65k/98k/131k`), `cuLaunchKernel` drops **384×** (`384 → 1.0/step`, leaving only `MultiTensorAdamW`), **811 / 915 kernels (88.6%)** execute inside CUDA Graphs, and median-step GPU Active reaches **90.8%** (`18.69 ms / 20.58 ms`, `0` gaps ≥ 0.8 ms).
+
+End-to-end GPU numerical parity (`tests/verify_mix9_parity.py`, 5 consecutive steps @ `BS=4096` vs unmodified dense 2D `Mapping` / eager VQ on RTX 5090):
+- Triton ops (`gather_rows` + `gather_rows_dchw`): forward bit-exact (`0.0`), backward FP32 ≤ `9.5e-6`, BF16 `0.0`.
+- Stage 1 `Mix9sNet`: `loss_rel = 5.35e-5`, `pol_cos = 0.999812`, 5-step `weight_rel_l2 = 2.05e-5`, `ema_rel_l2 = 5.13e-8`, `peak_vram = 3.28 GiB`, `graph_hits = 12/12`.
+- Stage 2 `Mix9sVQ`: `loss_rel = 1.93e-4`, `pol_cos = 0.999698`, 5-step `weight_rel_l2 = 1.98e-6`, `ema_rel_l2 = 1.06e-8`, `peak_vram = 7.63 GiB`, `graph_hits = 12/12`.
+
+This configuration is now enforced by [`training/models/mix9/preflight.py`](../training/models/mix9/preflight.py) and gated by `python -m training.models.mix9 verify-parity`.
 
 ## Results on 2026-12-16 (Historical `BS=1024` LineTable Micro-Study)
 

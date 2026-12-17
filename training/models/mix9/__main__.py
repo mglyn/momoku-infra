@@ -244,6 +244,29 @@ def launch(args) -> None:
     if args.action == "prepare":
         print(f"Mix9 adapter ready in {trainer}")
         return
+    if args.action == "verify-parity":
+        py = trainer / ".venv/bin/python"
+        if not py.is_file():
+            raise ValueError("Install the trainer dependencies in TRAINER_DIR/.venv")
+        prof = PROFILES[args.profile]
+        vq = args.vq or prof.vq
+        stamp = args.stamp.resolve() if args.stamp else (trainer / ".mix9_parity_ok.json")
+        cmd = [
+            str(py), str(ROOT / "tests/verify_mix9_parity.py"),
+            "--trainer", str(trainer),
+            "--batch-size", str(args.batch_size),
+            "--steps", str(args.steps),
+            "--vq", vq,
+            "--stamp", str(stamp),
+        ]
+        if args.data is not None:
+            cmd.extend(["--data", str(args.data.resolve())])
+        env = os.environ.copy()
+        env["PYTHONPATH"] = os.pathsep.join(
+            [str(ROOT), str(trainer)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+        )
+        subprocess.run(cmd, env=env, check=True)
+        return
     if not (trainer / ".venv/bin/accelerate").is_file():
         raise ValueError("Install the trainer dependencies in TRAINER_DIR/.venv")
     out = args.output.resolve()
@@ -280,6 +303,13 @@ def launch(args) -> None:
         allow_inefficient=allow_inefficient,
     )
 
+    require_parity = bool(getattr(args, "require_parity", False)) or (
+        os.environ.get("MOMOKU_REQUIRE_PARITY") == "1"
+    )
+    parity_stamp = (trainer / ".mix9_parity_ok.json") if require_parity else None
+    if parity_stamp is not None:
+        env["MOMOKU_PARITY_STAMP"] = str(parity_stamp)
+
     # Static + shard preflight BEFORE touching disk or launching subprocesses.
     warnings = validate_training_plan(
         configs[0],
@@ -288,6 +318,7 @@ def launch(args) -> None:
         profile=args.profile,
         stage1_only=False,
         check_shards_exist=True,
+        parity_stamp=parity_stamp,
         allow_inefficient=allow_inefficient,
     )
     for w in warnings:
@@ -318,12 +349,22 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     commands = p.add_subparsers(dest="action", required=True)
     prepare = commands.add_parser("prepare", help="Apply patches to a pinned, isolated checkout")
+    parity = commands.add_parser(
+        "verify-parity",
+        help="Run end-to-end GPU numerical parity gate (S1+S2 vs eager reference) and write stamp",
+    )
     train = commands.add_parser(
         "train",
         help="Validate 5090/5090Dv2 efficiency, train S1, load final S1 EMA, train S2 and export",
     )
-    for cmd in (prepare, train):
+    for cmd in (prepare, parity, train):
         cmd.add_argument("--trainer", type=Path, required=True)
+    parity.add_argument("--profile", choices=sorted(PROFILES), required=True)
+    parity.add_argument("--data", type=Path, help="Optional real .npz shard directory")
+    parity.add_argument("--batch-size", type=int, default=4096)
+    parity.add_argument("--steps", type=int, default=5)
+    parity.add_argument("--vq", choices=("keops", "triton"))
+    parity.add_argument("--stamp", type=Path, help="Output parity stamp path (default: TRAINER/.mix9_parity_ok.json)")
     train.add_argument("--data", type=Path, required=True)
     train.add_argument("--output", type=Path, required=True)
     train.add_argument("--profile", choices=sorted(PROFILES), required=True)
@@ -336,6 +377,7 @@ def main() -> None:
     train.add_argument("--train-dirs", nargs="+", help="Override train shard subdirs under --data")
     train.add_argument("--val-dirs", nargs="+", help="Override val shard subdirs under --data")
     train.add_argument("--resume", action="store_true")
+    train.add_argument("--require-parity", action="store_true", help="Fail unless TRAINER/.mix9_parity_ok.json matches current code")
     train.add_argument(
         "--allow-inefficient",
         action="store_true",

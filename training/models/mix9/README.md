@@ -8,17 +8,35 @@ Legacy multi-GPU DDP and non-5090 GPU training recipes are no longer maintained.
 For quick experiments on the exported v7 incumbent, see the
 [fixed-feature training and head isolation checks](../../../docs/MIX9_FIXED.md).
 
-## Why `BS=4096 + fused + reduce-overhead` Is Enforced
+## Why `BS=4096 + graph-fused + reduce-overhead` Is Enforced
 
 Nsight Systems (`nsys`) profiling on RTX 5090 showed that the older
 `BS=1024 + graph + dynamo=default` setup left all Value/Policy heads, FakeQuant,
 loss, and optimizer launches outside CUDA Graphs (`384 cuLaunchKernel/step`,
 **82.3% GPU bubble**, only `25,277 samples/s`). Switching to
-`BS=4096 + MOMOKU_FUSE_LINES=1 + --dynamo_mode reduce-overhead` wraps the heads
-into Inductor CUDA Graphs and amortizes fixed per-step overhead by 4×, reaching
-**`79,073 samples/s` in S1 (`3.13×`)** and **`36,403 samples/s` in S2** (~68 min
-total for a full `v7`-exposure `48k + 14k` run on 1× RTX 5090). See
+`BS=4096 + MOMOKU_FUSE_LINES=1 (gather_rows_dchw) + MOMOKU_GRAPH_LINES=1 + --dynamo_mode reduce-overhead`
+eliminates `944 MB/step` of strided permute/cat copies, cuts `cuLaunchKernel` by
+**384×** (`384 → 1.0/step`), runs **88.6%** of kernels inside CUDA Graphs, and
+reaches **90.8% median-step GPU Active** (**`152k–199k samples/s`** in S1,
+**`39k–40k samples/s`** in S2 — ~41–46 min total for a full `v7`-exposure
+`48k + 14k` run on 1× RTX 5090). See
 [docs/LINE_FUSION.md](../../../docs/LINE_FUSION.md).
+
+## End-to-End GPU Numerical Parity Gate (`verify-parity`)
+
+Before training after any change to `line_table.py`, `fused_lines.py`, or
+`patches/trainer-line-table.patch`, run the 30-second GPU parity gate:
+
+```bash
+"$PY" -m training.models.mix9 verify-parity --trainer "$TRAINER" --profile 5090 --data "$DATA"
+```
+
+It validates Triton ops (`atol=0` forward) and runs 5 consecutive `BS=4096`
+optimizer+EMA steps for both Stage 1 (`Mix9sNet` vs unmodified dense 2D
+`Mapping`) and Stage 2 (`Mix9sVQ` vs eager KeOps), then writes a code-fingerprinted
+stamp to `$TRAINER/.mix9_parity_ok.json`. Pass `--require-parity` (or
+`MOMOKU_REQUIRE_PARITY=1`) to `train` to hard-block runs whenever the stamp is
+missing or stale.
 
 ## Fail-Fast Efficiency & Hardware Guardrails (`preflight.py`)
 
@@ -88,8 +106,8 @@ gpu run -g 1 -n mix9-full -- "$PY" -m training.models.mix9 train \
 
 | Profile | GPU & VRAM | LineTable | Inductor Mode | VQ Backend | Host Cache (`decoded_cache_bytes`) |
 |---|---|---|---|---|---|
-| `5090` | RTX 5090 (32 GiB) | `fused` (`graph=0`) | `reduce-overhead` | `keops` | `36GiB` (`48GiB` budget, 8 workers) |
-| `5090dv2` | RTX 5090 D v2 (24 GiB) | `fused` (`graph=0`) | `reduce-overhead` | `triton` | `9GiB` (`20GiB` budget, 6 workers) |
+| `5090` | RTX 5090 (32 GiB) | `graph-fused` (`dchw + graph`) | `reduce-overhead` | `keops` | `36GiB` (`48GiB` budget, 8 workers) |
+| `5090dv2` | RTX 5090 D v2 (24 GiB) | `graph-fused` (`dchw + graph`) | `reduce-overhead` | `triton` | `9GiB` (`20GiB` budget, 6 workers) |
 
 | Mode (`BS=4096`) | S1 steps | S2 steps | Sample exposure | Purpose |
 |---|---:|---:|---:|---|
