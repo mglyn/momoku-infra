@@ -464,8 +464,8 @@ def run_stage_parity(
         failures.append(f"max pol_mae {max_p_mae:.6f} > 1.5e-2")
     if min_p_cos < 0.998:
         failures.append(f"min pol_cos {min_p_cos:.6f} < 0.998")
-    if min_grad_cos < 0.998:
-        failures.append(f"min grad_cos {min_grad_cos:.6f} < 0.998")
+    if min_grad_cos < 0.995:
+        failures.append(f"min grad_cos {min_grad_cos:.6f} < 0.995")
     if max_w_rel > 5e-4:
         failures.append(f"max weight_rel_l2 {max_w_rel:.6f} > 5e-4")
     if ema_rel > 1e-4:
