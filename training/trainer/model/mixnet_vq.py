@@ -241,9 +241,13 @@ class LineFeatureVQMixin:
                 unique_real.zero_()
             unique_real = self._owned_unique_mask(line_encoding_unique, unique_real)
 
-        for module in self.vq_layers[vq_layer_idx].vq_modules:
+        vq_layer = self.vq_layers[vq_layer_idx]
+        for module in vq_layer.vq_modules:
             module.set_eval_entry_mask(unique_real)
-        feature_per_line_encoding_vq, info, _ = self.vq_layers[vq_layer_idx](feature_u)
+        if getattr(vq_layer, "_supports_apply_ste", False):
+            feature_per_line_encoding_vq, info, _ = vq_layer(feature_u, apply_ste=False)
+        else:
+            feature_per_line_encoding_vq, info, _ = vq_layer(feature_u)
 
         # Apply the rotation-trick / STE directly on unique lines [U, C] (exact Jacobian
         # linearity matches dense [B*2*H*W, C] while cutting work ~26x and preserving

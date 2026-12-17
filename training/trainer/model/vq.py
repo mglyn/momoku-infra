@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -26,7 +27,7 @@ from .ops import (
     accelerated_l2_argmin,
     accelerated_perplexity_stats,
 )
-from .ops.vector_quantization import _update_ema_codebook_
+from .ops.vector_quantization import _update_ema_codebook_, fast_bincount
 
 
 _DEAD_CODE_BOUND_EPS = 1e-6
@@ -870,9 +871,8 @@ class VectorQuantize(nn.Module):
                 embed_sum = reduce(embed_sum, reduction="sum")  # (codebook_size, dim_feature)
                 ema_inplace(self.embed_avg, embed_sum, self.ema_decay)
 
-            # The fused normalization improves complete cosine-VQ steps. Keep
-            # L2 on the native path, which is faster in the complete Mix graph.
-            if not self.use_cosine_sim or not _update_ema_codebook_(
+            # Fused Triton EMA codebook normalization eliminates 6 eager kernels/tower.
+            if not _update_ema_codebook_(
                 self.embed,
                 self.embed_avg,
                 self.cluster_size,
@@ -956,10 +956,19 @@ class VectorQuantize(nn.Module):
         fallback = False
         embed_indices = None
         dists = None
+        flash_requested = (
+            not stochastic_search
+            and not self.use_cosine_sim
+            and os.environ.get("MOMOKU_FLASH_VQ") == "1"
+        )
         accelerated_search_requested = (
             not stochastic_search and self.accelerated_search
         )
-        if accelerated_search_requested:
+        if flash_requested:
+            from training.models.mix9.flash_vq import flash_vq_l2_argmin
+
+            embed_indices = flash_vq_l2_argmin(x, codebook)
+        if embed_indices is None and accelerated_search_requested:
             if self.use_cosine_sim:
                 embed_indices = accelerated_cosine_argmin(x, codebook)
             else:
@@ -998,7 +1007,7 @@ class VectorQuantize(nn.Module):
         return indices
 
     @torch.compiler.disable
-    def forward(self, x: Tensor, input_normalized: bool = False):
+    def forward(self, x: Tensor, input_normalized: bool = False, *, apply_ste: bool = True):
         """
         Get the quantized version x_q of the continuous input x.
         Args:
@@ -1051,7 +1060,18 @@ class VectorQuantize(nn.Module):
         quantized = F.embedding(embed_indices, codebook)  # (N, dim_feature)
 
         # preserve gradients
-        if self.rotation_trick:
+        if not apply_ste:
+            # Caller (LineFeatureVQMixin) detaches the target and applies its
+            # compiled rotation-trick / STE directly on unique features.
+            # When rotation_trick is active without _exact_forward, rotate_to(0, q) == 0
+            # (and scales sub-1e-6 norms linearly), so preserve that exact zero-norm behavior
+            # without building the discarded autograd graph.
+            if self.rotation_trick and not self._exact_forward:
+                nonzero = x.detach().norm(dim=-1, keepdim=True) >= 1e-6
+                x_q = torch.where(nonzero, quantized.detach(), torch.zeros_like(quantized))
+            else:
+                x_q = quantized.detach()
+        elif self.rotation_trick:
             x_q = rotate_to(x, quantized)
             if self._exact_forward:
                 x_q = quantized.detach() + (x_q - x_q.detach())
@@ -1073,9 +1093,7 @@ class VectorQuantize(nn.Module):
         stats_indices = (
             embed_indices[eval_mask] if eval_mask is not None else embed_indices
         )
-        cluster_size = torch.bincount(
-            stats_indices.view(-1), minlength=self.codebook_size
-        )
+        cluster_size = fast_bincount(stats_indices, minlength=self.codebook_size)
         if self.training:
             cluster_size = reduce(cluster_size, reduction="sum")
         elif self._collect_eval_stats:
@@ -1238,7 +1256,9 @@ class ProductVectorQuantize(nn.Module):
         x_q = torch.cat(x_q_groups, dim=-1)
         return x_q
 
-    def forward(self, x: Tensor):
+    _supports_apply_ste = True
+
+    def forward(self, x: Tensor, *, apply_ste: bool = True):
         assert x.ndim == 2, f"Wrong input ndim {x.ndim} != 2"
         assert x.shape[1] == self.dim_feature, f"Wrong input dim {x.shape[-1]} != {self.dim_feature}"
         x_groups = x.view(-1, self.num_codebooks, self.dim_feature_per_group)
@@ -1247,7 +1267,7 @@ class ProductVectorQuantize(nn.Module):
         x_q_groups = []
         info_groups = []
         for i, vq in enumerate(self.vq_modules):
-            x_q, info = vq(x_groups[i].contiguous())
+            x_q, info = vq(x_groups[i].contiguous(), apply_ste=apply_ste)
             x_q_groups.append(x_q)
             info_groups.append(info)
 

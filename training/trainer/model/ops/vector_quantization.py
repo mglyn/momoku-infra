@@ -44,6 +44,20 @@ _HOPPER_L2_96_CONFIG = _SearchConfig(32, 256, 64, 4, 4)
 if triton is not None:
 
     @triton.jit
+    def _bincount_kernel(
+        idx_ptr,
+        out_ptr,
+        n_elements,
+        num_bins: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = offsets < n_elements
+        idx = tl.load(idx_ptr + offsets, mask=mask, other=-1)
+        valid = mask & (idx >= 0) & (idx < num_bins)
+        tl.atomic_add(out_ptr + idx, 1, mask=valid, sem="relaxed")
+
+    @triton.jit
     def _ema_codebook_kernel(
         embed_ptr,
         embed_avg_ptr,
@@ -661,6 +675,31 @@ def accelerated_perplexity_stats(
         num_warps=1,
     )
     return output[0], output[1]
+
+
+@torch.no_grad()
+def fast_bincount(indices: torch.Tensor, minlength: int) -> torch.Tensor:
+    """Zero-D2H-sync bincount for indices known to lie in [0, minlength).
+
+    Avoids PyTorch's CUDA ``torch.bincount`` min/max D2H host syncs (~9 ms/step
+    host stall in Mix9sVQ Stage 2).
+    """
+    flat = indices.reshape(-1)
+    if triton is not None and flat.is_cuda and flat.dtype in (torch.int32, torch.int64):
+        out = torch.zeros((minlength,), dtype=torch.int64, device=flat.device)
+        n = flat.numel()
+        if n > 0:
+            block = 256
+            _bincount_kernel[(triton.cdiv(n, block),)](
+                flat.contiguous(),
+                out,
+                n,
+                num_bins=minlength,
+                BLOCK=block,
+                num_warps=4,
+            )
+        return out
+    return torch.bincount(flat, minlength=minlength)
 
 
 @torch.no_grad()

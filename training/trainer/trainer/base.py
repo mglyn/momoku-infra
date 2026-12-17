@@ -4153,9 +4153,15 @@ class BaseTrainer:
                 )
 
     def _all_trained_parameters(self):
-        """Yield all parameters from all trained models."""
-        from itertools import chain
-        return chain(*(m.parameters() for m in self.models.values()))
+        """Return all parameters from all trained models (cached by model identity)."""
+        key = tuple(id(m) for m in self.models.values())
+        if getattr(self, "_cached_trained_params_key", None) != key:
+            from itertools import chain
+            self._cached_trained_params = tuple(
+                chain(*(m.parameters() for m in self.models.values()))
+            )
+            self._cached_trained_params_key = key
+        return self._cached_trained_params
 
     def _replicated_parameter_group(self):
         """Return the process group whose optimizer parameters are replicated."""
@@ -4979,9 +4985,10 @@ class BaseTrainer:
                 with self.profiler.region("opt"):
                     try:
                         if accelerator.sync_gradients:
-                            clear_ddp_preinit_gradients(
-                                self._all_trained_parameters()
-                            )
+                            if accelerator.num_processes > 1:
+                                clear_ddp_preinit_gradients(
+                                    self._all_trained_parameters()
+                                )
                             final_grad_norm = self._clip_gradients()
                             if accelerator.scaler is None and defer_finite:
                                 # Single-rank unscaled path: queue the combined

@@ -18,10 +18,8 @@ model_args:
   ema_decay: 0.995
   rotation_trick: true
 load_from: run_dirs/momoku_mix9s_b4096/ckpts/ckpt_ema0.999_mix9s_basicns_64f32p64v32d_0048000.pt
-data_pipelines:
-  line_encoding:
-    line_length: 11
-    raw_code: false
+# 11-cell line encoding runs bit-exact on GPU via Triton (_encode_boards_11_15x15).
+data_pipelines: {}
 
 dataset_type: batched_katago_numpy
 train_datas:
@@ -52,7 +50,7 @@ data_pipeline:
     decode_chunk_batches: 4
     ready_queue_batches: 32
     pin_memory: true
-cuda_prefetch_batches: 2
+cuda_prefetch_batches: 4
 performance_level: 2
 num_worker: 0
 

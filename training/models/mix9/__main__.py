@@ -117,10 +117,11 @@ def build_stage_config(
     trains, vals = resolve_data_dirs(data, train_dirs, val_dirs)
     cfg["train_datas"] = trains
     cfg["val_datas"] = vals
+    cfg["data_pipelines"] = {}
     cfg["dataset_args"]["shuffle_window_size"] = 524288
     cfg["dataset_args"]["apply_symmetry"] = True
     cfg["val_dataset_args"]["apply_symmetry"] = False
-    cfg["cuda_prefetch_batches"] = 2
+    cfg["cuda_prefetch_batches"] = 4
     cfg["num_worker"] = 0
     cfg["data_pipeline"] = {
         "host_memory_budget": prof.host_memory_budget,
@@ -214,7 +215,9 @@ def recipe(
         )
         for stage in (1, 2)
     ]
-    configs[1]["model_args"]["accelerated_search"] = vq == "triton"
+    # Keep accelerated_search=True for both flash and triton so flash automatically
+    # falls back to chunked Triton VQ (never PyKeOps) if nvcc is absent.
+    configs[1]["model_args"]["accelerated_search"] = vq in ("flash", "triton")
     return settings, configs
 
 
@@ -252,6 +255,7 @@ def build_launch_env(
         PYTHONUNBUFFERED="1",
         MOMOKU_GRAPH_LINES=str(int(backend.startswith("graph"))),
         MOMOKU_FUSE_LINES=str(int(backend.endswith("fused"))),
+        MOMOKU_FLASH_VQ=str(int(settings["vq"] == "flash")),
         MOMOKU_ALLOW_INEFFICIENT=str(int(allow_inefficient)),
     )
     return env
@@ -385,7 +389,7 @@ def main() -> None:
     parity.add_argument("--data", type=Path, help="Optional real .npz shard directory")
     parity.add_argument("--batch-size", type=int, default=4096)
     parity.add_argument("--steps", type=int, default=5)
-    parity.add_argument("--vq", choices=("keops", "triton"))
+    parity.add_argument("--vq", choices=("flash", "keops", "triton"))
     parity.add_argument("--stamp", type=Path, help="Output parity stamp path (default: TRAINER/.mix9_parity_ok.json)")
     train.add_argument("--data", type=Path, required=True)
     train.add_argument("--output", type=Path, required=True)
@@ -393,7 +397,7 @@ def main() -> None:
     train.add_argument("--mode", choices=("pilot", "full"), default="full")
     train.add_argument("--batch-size", type=int, default=4096)
     train.add_argument("--backend", choices=BACKENDS)
-    train.add_argument("--vq", choices=("keops", "triton"))
+    train.add_argument("--vq", choices=("flash", "keops", "triton"))
     train.add_argument("--dynamo-mode", default="reduce-overhead")
     train.add_argument("--seed", type=int, default=42)
     train.add_argument("--train-dirs", nargs="+", help="Override train shard subdirs under --data")

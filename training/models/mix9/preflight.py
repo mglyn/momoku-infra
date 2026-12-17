@@ -31,8 +31,10 @@ SUPPORTED_GRAPH_BATCH_SIZES = (1024, 2048, 4096, 8192)
 PARITY_HASH_FILES = (
     ROOT / "training/models/mix9/line_table.py",
     ROOT / "training/models/mix9/fused_lines.py",
+    ROOT / "training/models/mix9/flash_vq.py",
     ROOT / "training/trainer/model/mixnet.py",
     ROOT / "training/trainer/model/mixnet_vq.py",
+    ROOT / "training/trainer/model/vq.py",
     ROOT / "training/trainer/model/ops/vector_quantization.py",
 )
 
@@ -103,15 +105,16 @@ class GpuProfile:
 
 # Only RTX 5090 (32 GiB) and RTX 5090 D v2 (24 GiB) single-GPU training are maintained.
 # Both profiles run the unified vLLM-aligned stack (Python 3.12 + torch==2.14.0+cu132 + triton 3.8.0):
-# fused LineTable (graph=0, Inductor reduce-overhead owns CUDA graphs) + chunked Triton VQ (no KeOps).
+# Inductor-graphed dual-tower LineTable (graph-fused) + GPU line_encoding + SM80+ PTX Flash-VQ
+# (with automatic chunked Triton VQ fallback when nvcc is absent; zero PyKeOps required).
 PROFILES: dict[str, GpuProfile] = {
     "5090": GpuProfile(
         name="5090",
         gpu_label="NVIDIA GeForce RTX 5090 (32 GiB)",
         min_vram_gib=28.0,
         max_vram_gib=36.0,
-        backend="fused",
-        vq="triton",
+        backend="graph-fused",
+        vq="flash",
         host_memory_budget="48GiB",
         decoded_cache_bytes="36GiB",
         data_cpu_budget=16,
@@ -122,8 +125,8 @@ PROFILES: dict[str, GpuProfile] = {
         gpu_label="NVIDIA GeForce RTX 5090 D v2 (24 GiB)",
         min_vram_gib=20.0,
         max_vram_gib=28.0,
-        backend="fused",
-        vq="triton",
+        backend="graph-fused",
+        vq="flash",
         host_memory_budget="20GiB",
         decoded_cache_bytes="9GiB",
         data_cpu_budget=10,
@@ -283,6 +286,14 @@ def _validate_stage_config(
             f"[{label}] cuda_prefetch_batches={prefetch!r} must be >= 1 to hide H2D transfer."
         )
 
+    cpu_pipelines = cfg.get("data_pipelines")
+    if isinstance(cpu_pipelines, Mapping) and "line_encoding" in cpu_pipelines:
+        efficiency_errors.append(
+            f"[{label}] data_pipelines.line_encoding is enabled on CPU. Move 11-cell line encoding "
+            f"to GPU (set data_pipelines: {{}}) to eliminate ~19 ms/batch CPU + GIL contention and "
+            f"3.6x H2D traffic (5.66 MB vs 20.41 MB/batch)."
+        )
+
     cache_gib = 0.0
     dp = cfg.get("data_pipeline")
     if not isinstance(dp, Mapping) or dp.get("adaptation") != "manual":
@@ -385,6 +396,13 @@ def validate_training_plan(
             efficiency_errors.append(
                 f"STAGE2_DYNAMO_MODE={s2_mode!r} must be 'reduce-overhead'."
             )
+        flash_vq = str(env.get("MOMOKU_FLASH_VQ", "0"))
+        s2_accel = bool(((stage2_cfg or {}).get("model_args") or {}).get("accelerated_search", False))
+        if flash_vq != "1" and not s2_accel:
+            efficiency_errors.append(
+                f"MOMOKU_FLASH_VQ={flash_vq!r} with accelerated_search=false falls back to pyKeOps. "
+                f"Use --vq flash (default) or --vq triton."
+            )
 
     fuse_lines = str(env.get("MOMOKU_FUSE_LINES", "0"))
     if fuse_lines != "1":
@@ -409,20 +427,22 @@ def validate_training_plan(
 
     graph_lines = str(env.get("MOMOKU_GRAPH_LINES", "0"))
     torch_ver = _parse_torch_major_minor(str(gpu_info.get("torch_version", ""))) if gpu_info else None
-    # Unified stack targets PyTorch 2.14.0+cu132 (>= 2.10), where nested make_graphed_callables +
-    # Inductor reduce-overhead (CUDAGraphTrees) causes CUDA_ERROR_ILLEGAL_ADDRESS.
-    is_nested_graph_unsafe = (torch_ver is None) or (torch_ver >= (2, 10))
+    # With MOMOKU_FUSE_LINES=1, LineTable.dual_unique_features compiles both towers via
+    # TorchInductor CUDAGraphTrees (safe on PyTorch >= 2.10). Only unfused legacy
+    # make_graphed_callables (MOMOKU_FUSE_LINES=0 + MOMOKU_GRAPH_LINES=1) conflicts with
+    # CUDAGraphTrees on PyTorch >= 2.10.
+    is_legacy_nested_unsafe = ((torch_ver is None) or (torch_ver >= (2, 10))) and (fuse_lines != "1")
     if isinstance(s1_bs, int):
-        if is_nested_graph_unsafe and graph_lines == "1" and s1_mode == "reduce-overhead":
+        if is_legacy_nested_unsafe and graph_lines == "1" and s1_mode == "reduce-overhead":
             safety_errors.append(
-                f"MOMOKU_GRAPH_LINES=1 combined with reduce-overhead causes CUDA_ERROR_ILLEGAL_ADDRESS "
-                f"on unified PyTorch {UNIFIED_TORCH_VERSION}+{UNIFIED_CUDA_TAG} (>= 2.10, nested "
-                f"make_graphed_callables + CUDAGraphTrees). Use MOMOKU_GRAPH_LINES=0 with fused DCHW + reduce-overhead."
+                f"MOMOKU_GRAPH_LINES=1 with MOMOKU_FUSE_LINES=0 combined with reduce-overhead causes "
+                f"CUDA_ERROR_ILLEGAL_ADDRESS on PyTorch >= 2.10 (legacy make_graphed_callables + CUDAGraphTrees). "
+                f"Enable MOMOKU_FUSE_LINES=1 (graph-fused) or set MOMOKU_GRAPH_LINES=0."
             )
-        elif not is_nested_graph_unsafe and s1_bs in SUPPORTED_GRAPH_BATCH_SIZES and graph_lines != "1":
+        elif s1_bs in SUPPORTED_GRAPH_BATCH_SIZES and graph_lines != "1":
             efficiency_errors.append(
-                f"MOMOKU_GRAPH_LINES={graph_lines!r} must be '1' at batch_size={s1_bs} on legacy PyTorch < 2.10 "
-                f"(LineTable CUDA Graph cuts cuLaunchKernel from 93 to 1/step)."
+                f"MOMOKU_GRAPH_LINES={graph_lines!r} must be '1' at batch_size={s1_bs} "
+                f"(Inductor dual-tower CUDAGraphTrees cuts ~500 eager kernels/step to 1)."
             )
         elif s1_bs not in SUPPORTED_GRAPH_BATCH_SIZES and graph_lines == "1":
             efficiency_errors.append(
@@ -572,7 +592,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(
         f"[PREFLIGHT OK] profile={profile or 'auto'} BS={s1['batch_size']} "
         f"dynamo={env.get('DYNAMO_BACKEND','inductor')}/{env.get('STAGE1_DYNAMO_MODE')} "
-        f"fused={env.get('MOMOKU_FUSE_LINES')} graph={env.get('MOMOKU_GRAPH_LINES','0')} | {hw_desc}",
+        f"fused={env.get('MOMOKU_FUSE_LINES')} graph={env.get('MOMOKU_GRAPH_LINES','0')} "
+        f"flash_vq={env.get('MOMOKU_FLASH_VQ','0')} | {hw_desc}",
         flush=True,
     )
     return 0

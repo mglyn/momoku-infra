@@ -14,7 +14,7 @@ Both `5090` and `5090dv2` run the **exact same isolated stack** (aligned with `v
 | **PyTorch** | `torch==2.14.0+cu132` | From `https://download.pytorch.org/whl/cu132` (includes `cuda-toolkit==13.2.1`) |
 | **Triton** | `3.8.0` | Bundled with `torch==2.14.0+cu132`; powers fused LineTable & chunked Triton VQ |
 | **NVIDIA Driver** | `>= 595` (max CUDA `>= 13.2`) | Both `5090` (`595.71.05`, max 13.2) and `5090dv2` (`615.65.06`, max 13.4) verified |
-| **PyKeOps** | **Not required** | Both profiles use chunked Triton VQ (`accelerated_search=True`, 0 KeOps calls) |
+| **PyKeOps** | **Not required** | Both profiles use SM80+ CUDA PTX `Flash-VQ` (with chunked Triton VQ fallback; 0 KeOps calls) |
 
 ---
 
@@ -109,12 +109,14 @@ bash scripts/pipeline.sh clean /path/to/raw_selfplay_out/vdata /path/to/clean_mc
 
 ### Step 3 — Mix9 / Mix9sVQ 训练与导出 (Parity Gate → S1 → S2 → `.bin.lz4`)
 
-Both profiles run the **exact same unified compute path** (`BS=4096`, `fused=1`, `graph=0`, `dynamo=inductor/reduce-overhead`, `vq=triton`); only VRAM and host cache limits differ:
+Both profiles run the **exact same unified compute path** (`BS=4096`, `fused=1`, `graph=1` via TorchInductor `CUDAGraphTrees` `_CompiledDualTower`, GPU Triton 11-cell `line_encoding` (`data_pipelines: {}`), `dynamo=inductor/reduce-overhead`, `vq=flash` with automatic chunked-Triton fallback); only VRAM and host cache limits differ:
 
-| Profile | GPU & VRAM | LineTable / VQ | Host Cache (`decoded_cache_bytes`) | Verified `torch 2.14.0+cu132` Pilot (`BS=4096`) |
+| Profile | GPU & VRAM | LineTable / VQ | Host Cache (`decoded_cache_bytes`) | Verified `torch 2.14.0+cu132` Warm Throughput (`BS=4096`) |
 |---|---|---|---|---|
-| `5090` | RTX 5090 (32 GiB) | `fused` (`graph=0`) + chunked `triton` VQ | `36GiB` (`48GiB` budget, 8 workers) | S1 `20.4–21.4 it/s` (cold cache) · S2 `20.6 it/s` (`84k/s`) |
-| `5090dv2` | RTX 5090 D v2 (24 GiB) | `fused` (`graph=0`) + chunked `triton` VQ | `9GiB` (`20GiB` budget, 6 workers) | S1 `31.1–34.6 it/s` (`127k–142k/s`) · S2 `23.1–23.9 it/s` (`95k–98k/s`) |
+| `5090` | RTX 5090 (32 GiB) | `graph-fused` (`Inductor CUDAGraphTrees`) + `flash` VQ (`4.04 ms`) | `36GiB` (`48GiB` budget, 8 workers) | S1 **`48.4 avg / 56.8 peak it/s`** (`198k–232k/s`) · S2 **`33.2 avg / 35.4 peak it/s`** (`136k–145k/s`) |
+| `5090dv2` | RTX 5090 D v2 (24 GiB) | `graph-fused` (`Inductor CUDAGraphTrees`) + `flash` VQ | `9GiB` (`20GiB` budget, 6 workers) | S1 **`53.0–56.5 it/s`** (`217k–232k/s`) · S2 **`30.9–32.2 it/s`** (`127k–132k/s`) |
+
+Full `v7`-exposure two-stage run (`48k` S1 + `14k` S2 + EMA validation + export): **`~24–25 min`** end-to-end on either 1× RTX 5090 or 1× RTX 5090 D v2.
 
 #### 3a. Run Zero-KeOps GPU Parity Gate (Once After Code Changes)
 
@@ -180,7 +182,7 @@ training/trainer/.venv/bin/python -m eval.nnue_bench \
 
 1. **PR-Only into `main`**: Direct pushes to `mglyn/momoku-infra` `main` are blocked by GitHub Rulesets. Always develop on a feature branch/worktree and open a PR; `Python Unit & Parity Tests (CPU)` CI must pass before merge.
 2. **Never use `--system-site-packages`**: Host/conda images often carry stale `torch 2.7` / `cu128` that breaks SM120 Triton VQ. Always create an isolated venv via `scripts/setup_env.sh`.
-3. **Never enable `MOMOKU_GRAPH_LINES=1` with `reduce-overhead`**: On unified `torch==2.14.0+cu132` (`>= 2.10`), nested `make_graphed_callables` inside Inductor `CUDAGraphTrees` triggers `CUDA_ERROR_ILLEGAL_ADDRESS`. Both profiles enforce `MOMOKU_GRAPH_LINES=0` (`backend="fused"`).
+3. **Never combine legacy unfused `MOMOKU_FUSE_LINES=0` with `MOMOKU_GRAPH_LINES=1` under `reduce-overhead`**: On unified `torch==2.14.0+cu132` (`>= 2.10`), legacy `make_graphed_callables` inside Inductor `CUDAGraphTrees` triggers `CUDA_ERROR_ILLEGAL_ADDRESS`. Both profiles use `MOMOKU_FUSE_LINES=1` + `MOMOKU_GRAPH_LINES=1` (`backend="graph-fused"`), which compiles both towers through `@torch.library.custom_op` + native Inductor `CUDAGraphTrees` (`_CompiledDualTower`) with zero nested graph conflicts (`preflight.py` hard-blocks the unsafe unfused combination).
 4. **Never leak held-out books**: Exclude `stc_tune_256.json` and `ltc_validate_256.json` from all opening pools and training/validation datasets (`preflight.py` hard-blocks references to them).
 5. **Respect `canhazgpu` on shared GPU hosts**: Run `gpu status` before launching and always wrap GPU jobs with `gpu run -g 1 -n <name> -- ...`.
 6. **Never commit datasets, checkpoints, `.bin.lz4`, or private credentials**: Keep all generated data/artifacts outside the repo tree.

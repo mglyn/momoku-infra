@@ -46,8 +46,10 @@ class NativeMix9TrainerLayoutTests(unittest.TestCase):
             {
                 "training/models/mix9/line_table.py",
                 "training/models/mix9/fused_lines.py",
+                "training/models/mix9/flash_vq.py",
                 "training/trainer/model/mixnet.py",
                 "training/trainer/model/mixnet_vq.py",
+                "training/trainer/model/vq.py",
                 "training/trainer/model/ops/vector_quantization.py",
             },
         )
@@ -321,6 +323,34 @@ class Stage2OptimizationAccuracyTests(unittest.TestCase):
         self.assertEqual(tuple(means.shape), (8, 8))
         self.assertEqual(int(bins.sum().item()), 64)
         self.assertTrue(torch.isfinite(means).all())
+
+    def test_apply_ste_false_preserves_zero_norm_target_parity(self):
+        """VectorQuantize(apply_ste=False) must match apply_ste=True forward values including x==0."""
+        from unittest.mock import patch
+        import model.vq as vq_mod
+
+        torch.manual_seed(7)
+        vq = vq_mod.VectorQuantize(
+            dim_feature=8,
+            codebook_size=16,
+            use_cosine_sim=False,
+            kmeans_init=False,
+            ema_update=False,
+            rotation_trick=True,
+            accelerated_search=False,
+            entropy_reg_weight=0.0,
+        ).eval()
+        x = torch.randn(10, 8)
+        x[0].zero_()
+        exact_idx = torch.cdist(x, vq.codebook.detach()).argmin(dim=-1)
+        with (
+            torch.no_grad(),
+            patch.object(vq, "_search_codebook", return_value=(exact_idx, None, False)),
+        ):
+            y_ste, _ = vq(x, apply_ste=True)
+            y_noste, _ = vq(x, apply_ste=False)
+        torch.testing.assert_close(y_noste, y_ste, atol=1e-5, rtol=1e-5)
+        self.assertEqual(float(y_noste[0].abs().max().item()), 0.0)
 
 
 if __name__ == "__main__":
