@@ -284,8 +284,9 @@ class WSDScheduler(optim.lr_scheduler.LRScheduler):
     Phases:
       1. Warmup: linear ramp from ``base_lr * warmup_start_factor`` to ``base_lr``
          over ``warmup_iters`` steps.
-      2. Stable: constant ``base_lr`` until either validation triggers cooldown
-         (``observe_validation``) or ``max_iterations - decay_iters`` is reached.
+      2. Stable: constant ``base_lr`` until either smoothed held-out validation loss
+         plateaus after ``min_stable_iters`` (``observe_validation``) or
+         ``max_iterations - decay_iters`` is reached.
       3. Decay: cosine annealing from ``base_lr`` down to ``eta_min`` over
          ``decay_iters`` steps, ending cleanly at ``stop_iteration``.
 
@@ -304,9 +305,9 @@ class WSDScheduler(optim.lr_scheduler.LRScheduler):
         eta_min: float = 1e-5,
         warmup_start_factor: float = 0.05,
         auto_stop: bool = True,
-        patience: int = 2,
+        patience: int = 3,
         min_delta: float = 0.0008,
-        overfit_gap_v: float | None = None,
+        val_ema_alpha: float = 0.5,
         last_epoch: int = -1,
     ):
         if type(max_iterations) is not int or max_iterations <= 0:
@@ -330,8 +331,8 @@ class WSDScheduler(optim.lr_scheduler.LRScheduler):
             raise ValueError(f"patience must be >= 1, got {patience!r}")
         if float(min_delta) < 0.0:
             raise ValueError(f"min_delta must be >= 0, got {min_delta!r}")
-        if overfit_gap_v is not None and not isfinite(float(overfit_gap_v)):
-            raise ValueError(f"overfit_gap_v must be finite or None, got {overfit_gap_v!r}")
+        if not (0.0 < float(val_ema_alpha) <= 1.0):
+            raise ValueError(f"val_ema_alpha must be in (0, 1], got {val_ema_alpha!r}")
 
         self.max_iterations = max_iterations
         self.warmup_iters = warmup_iters
@@ -342,17 +343,16 @@ class WSDScheduler(optim.lr_scheduler.LRScheduler):
         self.auto_stop = bool(auto_stop)
         self.patience = patience
         self.min_delta = float(min_delta)
-        self.overfit_gap_v = None if overfit_gap_v is None else float(overfit_gap_v)
+        self.val_ema_alpha = float(val_ema_alpha)
 
         self.decay_start_iter: int | None = None
         self.stop_iteration: int | None = None
         self.trigger_reason: str | None = None
+        self.smoothed_val_loss: float | None = None
         self.best_val_loss: float = float("inf")
         self.best_val_iter: int | None = None
         self.bad_val_count: int = 0
-        self.bad_gap_count: int = 0
         self.last_val_loss: float | None = None
-        self.last_gap_v: float | None = None
 
         super().__init__(optimizer, last_epoch=last_epoch)
 
@@ -382,9 +382,6 @@ class WSDScheduler(optim.lr_scheduler.LRScheduler):
         self,
         iteration: int,
         val_total: float,
-        *,
-        train_v: float | None = None,
-        val_v: float | None = None,
     ) -> tuple[bool, int | None, str]:
         """Record a held-out validation measurement and decide whether to trigger decay.
 
@@ -395,54 +392,47 @@ class WSDScheduler(optim.lr_scheduler.LRScheduler):
             return False, self.stop_iteration, ""
         self.last_val_loss = val_total
 
-        if val_total < self.best_val_loss - self.min_delta:
-            self.best_val_loss = val_total
-            self.best_val_iter = int(iteration)
-            self.bad_val_count = 0
+        if self.smoothed_val_loss is None:
+            smoothed = val_total
         else:
-            self.bad_val_count += 1
-
-        if (
-            self.overfit_gap_v is not None
-            and train_v is not None
-            and val_v is not None
-            and isfinite(float(train_v))
-            and isfinite(float(val_v))
-        ):
-            gap_v = float(val_v) - float(train_v)
-            self.last_gap_v = gap_v
-            if gap_v > self.overfit_gap_v:
-                self.bad_gap_count += 1
-            else:
-                self.bad_gap_count = 0
+            a = self.val_ema_alpha
+            smoothed = a * val_total + (1.0 - a) * self.smoothed_val_loss
+        self.smoothed_val_loss = smoothed
 
         if self.decay_start_iter is not None:
+            if smoothed < self.best_val_loss - self.min_delta:
+                self.best_val_loss = smoothed
+                self.best_val_iter = int(iteration)
             return False, self.stop_iteration, ""
 
         ceiling_start = self.max_iterations - self.decay_iters
         if iteration >= ceiling_start:
-            self.decay_start_iter = int(iteration)
-            self.stop_iteration = min(self.max_iterations, int(iteration) + self.decay_iters)
-            self.trigger_reason = f"max_iterations_ceiling({iteration}/{self.max_iterations})"
+            # Anchor at ceiling_start (matching get_lr's implicit ceiling start) so LR
+            # never jumps backward and cosine decay completes cleanly at max_iterations.
+            self.decay_start_iter = ceiling_start
+            self.stop_iteration = self.max_iterations
+            self.trigger_reason = (
+                f"max_iterations_ceiling(start={ceiling_start}, observed={iteration}/{self.max_iterations})"
+            )
             return True, self.stop_iteration, self.trigger_reason
+
+        if smoothed < self.best_val_loss - self.min_delta:
+            self.best_val_loss = smoothed
+            self.best_val_iter = int(iteration)
+            self.bad_val_count = 0
+        elif iteration >= self.min_stable_iters:
+            # Never accumulate patience failures before min_stable_iters so early high-LR
+            # jitter cannot prematurely fire decay on the very first eligible validation.
+            self.bad_val_count += 1
 
         if not self.auto_stop or iteration < self.min_stable_iters:
             return False, None, ""
 
-        reason = None
         if self.bad_val_count >= self.patience:
             reason = (
-                f"val_plateau(best={self.best_val_loss:.4f}@{self.best_val_iter},"
-                f" cur={val_total:.4f}, bad={self.bad_val_count})"
+                f"val_plateau(best_ema={self.best_val_loss:.4f}@{self.best_val_iter},"
+                f" cur_ema={smoothed:.4f}, raw={val_total:.4f}, bad={self.bad_val_count})"
             )
-        elif self.overfit_gap_v is not None and self.bad_gap_count >= self.patience:
-            gap_str = f"{self.last_gap_v:+.4f}" if self.last_gap_v is not None else "n/a"
-            reason = (
-                f"overfit_gap_v(gap={gap_str}>{self.overfit_gap_v:.4f},"
-                f" bad={self.bad_gap_count})"
-            )
-
-        if reason is not None:
             self.decay_start_iter = int(iteration)
             self.stop_iteration = min(self.max_iterations, int(iteration) + self.decay_iters)
             self.trigger_reason = reason
@@ -471,9 +461,9 @@ def build_lr_scheduler(optimizer, lr_schedule_type, iterations, last_it=-1, **kw
             eta_min=float(kwargs.get("eta_min", 1e-5)),
             warmup_start_factor=float(kwargs.get("warmup_start_factor", 0.05)),
             auto_stop=bool(kwargs.get("auto_stop", True)),
-            patience=int(kwargs.get("patience", 2)),
+            patience=int(kwargs.get("patience", 3)),
             min_delta=float(kwargs.get("min_delta", 0.0008)),
-            overfit_gap_v=kwargs.get("overfit_gap_v", None),
+            val_ema_alpha=float(kwargs.get("val_ema_alpha", 0.5)),
             last_epoch=last_it,
         )
     else:

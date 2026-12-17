@@ -224,15 +224,26 @@ fi
 
 if [[ -n "${STAGE1_IMPORT:-}" ]]; then
   "$VENV_PY" - "$STAGE1_CFG" "$STAGE1_IMPORT" <<'PY'
-import os, sys, yaml
+import os, re, sys, yaml
 from model import build_model
 from utils.file_utils import load_torch_ckpt
 
 with open(sys.argv[1], encoding="utf-8") as f:
     cfg = yaml.safe_load(f)
 model = build_model(cfg["model_type"], **cfg["model_args"])
+bn = os.path.basename(sys.argv[2])
 expected = f"ckpt_ema{cfg['ema_decay']}_{model.name}_{cfg['iterations']:07d}.pt"
-if os.path.basename(sys.argv[2]) != expected:
+if cfg.get("lr_scheduler_type") == "wsd":
+    m = re.fullmatch(
+        rf"ckpt_ema{re.escape(str(cfg['ema_decay']))}_{re.escape(model.name)}_(\d+)\.pt",
+        bn,
+    )
+    if not m or not (1 <= int(m.group(1)) <= int(cfg["iterations"])):
+        raise SystemExit(
+            f"Expected WSD S1 EMA matching ckpt_ema{cfg['ema_decay']}_{model.name}_<iter>.pt "
+            f"(1 <= iter <= {cfg['iterations']}), got {bn!r}"
+        )
+elif bn != expected:
     raise SystemExit(f"Expected final S1 EMA {expected}")
 state, _, _ = load_torch_ckpt(sys.argv[2])
 model.load_state_dict(state, strict=True)
