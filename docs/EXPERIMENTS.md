@@ -35,6 +35,7 @@ while costing **27× more GPU compute** to label. Pure 8-symmetry `b24c256` `eva
 | `dist_ab15` (15% AB / 85% MCTS) vs `dist_ab40` (40% AB) | 632 | `-34.75 +/- 19.62` | `-2.953` | `32,86,129,51,18` | `H0_REJECTED` |
 | `dist_ab40` (`3.20M` 40% AB) vs `control-42` (`12.89M` 36.6% AB) | 7996 | **`+6.95 +/- 5.53`** | `+2.965` | `279,897,1501,1027,294` | **`H1_ACCEPTED`** |
 | **`dist_ab70` (70% AB / 30% MCTS) vs `dist_ab40` (40% AB)** | **3156** | **`+11.56 +/- 8.85`** | **`+2.960`** | `109,333,610,396,130` | **`H1_ACCEPTED`** |
+| `dist_ab100` (100% AB / 0% MCTS) vs `dist_ab70` (70% AB) | 2700 | `-5.15 +/- 9.75` | `-2.949` | `107,344,483,314,102` | `H0_REJECTED` |
 | `dist_ab70` (`3.20M` 70% AB, `32k+12k`) vs `v7` (`12.89M`, full) | 652 | `-34.21 +/- 19.56` | `-2.962` | `34,90,126,58,18` | `H0_REJECTED` *(vs `full-42` `-53.46`!)* |
 
 **Conclusion (Distribution)**: Alpha-Beta selfplay positions dominate playing strength
