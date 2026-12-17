@@ -269,8 +269,9 @@ def _validate_stage_config(
             warmup_iters = s_args.get("warmup_iters", 2000)
             min_stable_iters = s_args.get("min_stable_iters", 48000)
             decay_iters = s_args.get("decay_iters", 24000)
-            patience = s_args.get("patience", 2)
+            patience = s_args.get("patience", 3)
             min_delta = s_args.get("min_delta", 0.0008)
+            val_ema_alpha = s_args.get("val_ema_alpha", 0.5)
             auto_stop = bool(s_args.get("auto_stop", True))
             if type(warmup_iters) is not int or warmup_iters < 0:
                 safety_errors.append(f"[{label}] wsd warmup_iters must be an int >= 0, got {warmup_iters!r}.")
@@ -291,6 +292,12 @@ def _validate_stage_config(
                 safety_errors.append(f"[{label}] wsd patience must be an int >= 1, got {patience!r}.")
             if not isinstance(min_delta, (int, float)) or isinstance(min_delta, bool) or float(min_delta) < 0.0:
                 safety_errors.append(f"[{label}] wsd min_delta must be >= 0, got {min_delta!r}.")
+            if (
+                not isinstance(val_ema_alpha, (int, float))
+                or isinstance(val_ema_alpha, bool)
+                or not (0.0 < float(val_ema_alpha) <= 1.0)
+            ):
+                safety_errors.append(f"[{label}] wsd val_ema_alpha must be in (0, 1], got {val_ema_alpha!r}.")
             if auto_stop:
                 val_interval = cfg.get("val_interval")
                 if not cfg.get("val_datas"):

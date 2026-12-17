@@ -639,6 +639,7 @@ class WSDAutoStoppingTests(unittest.TestCase):
             warmup_start_factor=0.1,
             patience=2,
             min_delta=0.001,
+            val_ema_alpha=1.0,
         )
         self.assertIsInstance(sched, WSDScheduler)
         # Initial warmup step 0
@@ -650,24 +651,31 @@ class WSDAutoStoppingTests(unittest.TestCase):
         sched.step()
         self.assertAlmostEqual(opt.param_groups[0]["lr"], 1.0, places=6)
 
-        # Steps 3..6 remain in stable plateau
+        # Steps 3..8 remain in stable plateau
         for _ in range(4):
             sched.step()
             self.assertAlmostEqual(opt.param_groups[0]["lr"], 1.0, places=6)
 
-        # Validation improves at iter 2, plateaus at iter 4 (< min_stable_iters), plateaus again at iter 6 -> trigger!
+        # P1-1: pre-min_stable_iters non-improvement must NOT accumulate bad_val_count
         self.assertEqual(sched.observe_validation(2, 0.600), (False, None, ""))
         self.assertEqual(sched.observe_validation(4, 0.600), (False, None, ""))
-        triggered, stop_it, reason = sched.observe_validation(6, 0.5995)
+        self.assertEqual(sched.bad_val_count, 0)
+        # First post-min_stable_iters check at iter 6 increments bad_val_count to 1 (< patience=2)
+        self.assertEqual(sched.observe_validation(6, 0.5995), (False, None, ""))
+        self.assertEqual(sched.bad_val_count, 1)
+        sched.step()
+        sched.step()
+        # Second consecutive post-min_stable_iters plateau at iter 8 triggers decay -> stop at 12
+        triggered, stop_it, reason = sched.observe_validation(8, 0.5995)
         self.assertTrue(triggered)
-        self.assertEqual(stop_it, 10)
+        self.assertEqual(stop_it, 12)
         self.assertIn("val_plateau", reason)
 
         # Mid-decay state_dict save & restore parity
-        sched.step()  # step 7 -> progress 0.25
-        lr7 = opt.param_groups[0]["lr"]
-        self.assertGreater(lr7, 0.8)
-        self.assertLess(lr7, 0.9)
+        sched.step()  # step 9 -> progress 0.25
+        lr9 = opt.param_groups[0]["lr"]
+        self.assertGreater(lr9, 0.8)
+        self.assertLess(lr9, 0.9)
         saved_state = sched.state_dict()
 
         p2 = nn.Parameter(torch.zeros(4))
@@ -683,59 +691,83 @@ class WSDAutoStoppingTests(unittest.TestCase):
             warmup_start_factor=0.1,
             patience=2,
             min_delta=0.001,
+            val_ema_alpha=1.0,
         )
         sched2.load_state_dict(saved_state)
-        self.assertEqual(sched2.decay_start_iter, 6)
-        self.assertEqual(sched2.stop_iteration, 10)
+        self.assertEqual(sched2.decay_start_iter, 8)
+        self.assertEqual(sched2.stop_iteration, 12)
 
         for _ in range(3):
             sched.step()
             sched2.step()
             self.assertAlmostEqual(opt.param_groups[0]["lr"], opt2.param_groups[0]["lr"], places=8)
-        # At stop_iteration=10, LR reached eta_min=0.0
+        # At stop_iteration=12, LR reached eta_min=0.0
         self.assertAlmostEqual(opt.param_groups[0]["lr"], 0.0, places=6)
 
-    def test_wsd_overfit_gap_trigger_and_ceiling_fallback(self):
+    def test_wsd_ceiling_fallback_monotonic_without_lr_jump(self):
+        """P0-1: When val_interval does not divide max_iterations - decay_iters,
+        observe_validation must anchor decay_start_iter at ceiling_start so LR never
+        jumps backward and still reaches eta_min at max_iterations."""
         from utils.training_utils import build_lr_scheduler
 
         p = nn.Parameter(torch.zeros(2))
-        opt = torch.optim.AdamW([p], lr=0.002)
+        opt = torch.optim.AdamW([p], lr=1.0)
+        # ceiling_start = 48 - 10 = 38; val checks at 36 and 42 (does not divide 38)
+        sched = build_lr_scheduler(
+            opt,
+            "wsd",
+            iterations=48,
+            warmup_iters=0,
+            min_stable_iters=10,
+            decay_iters=10,
+            eta_min=0.0,
+            auto_stop=False,
+        )
+        lrs = []
+        for step in range(1, 49):
+            sched.step()
+            lrs.append(opt.param_groups[0]["lr"])
+            if step in (36, 42):
+                trig, stop_it, reason = sched.observe_validation(step, 0.50 - 0.001 * step)
+                if step == 36:
+                    self.assertFalse(trig)
+                else:
+                    self.assertTrue(trig)
+                    self.assertEqual(sched.decay_start_iter, 38)
+                    self.assertEqual(stop_it, 48)
+                    self.assertIn("max_iterations_ceiling", reason)
+
+        # LR must be strictly non-increasing from step 38 to 48 and end at eta_min=0.0
+        for a, b in zip(lrs[37:], lrs[38:]):
+            self.assertGreaterEqual(a + 1e-12, b, f"LR jumped upward during ceiling decay: {a} -> {b}")
+        self.assertAlmostEqual(lrs[-1], 0.0, places=6)
+
+    def test_wsd_ema_smoothing_filters_single_jitter_dip(self):
+        """P1-1: val_ema_alpha smoothing + patience=3 resists single noisy high-LR dips."""
+        from utils.training_utils import build_lr_scheduler
+
+        p = nn.Parameter(torch.zeros(2))
+        opt = torch.optim.AdamW([p], lr=0.0016)
         sched = build_lr_scheduler(
             opt,
             "wsd",
             iterations=100,
             warmup_iters=0,
-            min_stable_iters=20,
+            min_stable_iters=10,
             decay_iters=10,
-            patience=2,
-            min_delta=0.0001,
-            overfit_gap_v=0.0015,
+            patience=3,
+            min_delta=0.001,
+            val_ema_alpha=0.5,
         )
-        # val_total keeps improving, but val_v - train_v exceeds overfit_gap_v twice
-        self.assertEqual(sched.observe_validation(10, 0.55, train_v=0.150, val_v=0.153), (False, None, ""))
-        triggered, stop_it, reason = sched.observe_validation(20, 0.54, train_v=0.145, val_v=0.148)
-        self.assertTrue(triggered)
-        self.assertEqual(stop_it, 30)
-        self.assertIn("overfit_gap_v", reason)
+        # Steady improvement interrupted by one noisy spike at iter 20 must NOT trigger
+        self.assertEqual(sched.observe_validation(10, 0.550)[0], False)
+        self.assertEqual(sched.observe_validation(20, 0.556)[0], False)  # single noise spike
+        self.assertEqual(sched.bad_val_count, 1)
+        self.assertEqual(sched.observe_validation(30, 0.542)[0], False)  # ema drops below 0.550 -> resets!
+        self.assertEqual(sched.bad_val_count, 0)
 
-        # Ceiling fallback when auto_stop=False or val keeps improving
-        opt2 = torch.optim.AdamW([p], lr=0.002)
-        sched2 = build_lr_scheduler(
-            opt2,
-            "wsd",
-            iterations=100,
-            warmup_iters=0,
-            min_stable_iters=20,
-            decay_iters=10,
-            auto_stop=False,
-        )
-        self.assertEqual(sched2.observe_validation(80, 0.50), (False, None, ""))
-        trig2, stop2, reason2 = sched2.observe_validation(90, 0.49)
-        self.assertTrue(trig2)
-        self.assertEqual(stop2, 100)
-        self.assertIn("max_iterations_ceiling", reason2)
-
-    def test_wsd_preflight_checks_and_invalid_args(self):
+    def test_wsd_preflight_checks_and_cli_recipe(self):
+        from training.models.mix9.__main__ import recipe
         from training.models.mix9.preflight import _validate_stage_config
 
         base_cfg = {
@@ -757,8 +789,9 @@ class WSDAutoStoppingTests(unittest.TestCase):
                 "warmup_iters": 2000,
                 "min_stable_iters": 48000,
                 "decay_iters": 24000,
-                "patience": 2,
+                "patience": 3,
                 "min_delta": 0.0008,
+                "val_ema_alpha": 0.5,
                 "auto_stop": True,
             },
         }
@@ -767,17 +800,33 @@ class WSDAutoStoppingTests(unittest.TestCase):
         self.assertEqual(safety, [])
         self.assertEqual(eff, [])
 
-        # Missing val_datas with auto_stop=True must fail safety check
         bad_cfg = dict(base_cfg, val_datas=[])
         safety_bad, eff_bad = [], []
         _validate_stage_config(bad_cfg, stage=1, safety_errors=safety_bad, efficiency_errors=eff_bad, check_shards_exist=False)
         self.assertTrue(any("val_datas" in e for e in safety_bad))
 
-        # decay_iters >= iterations must fail safety check
         bad_decay = dict(base_cfg, lr_scheduler_args={**base_cfg["lr_scheduler_args"], "decay_iters": 192000})
         safety_decay, eff_decay = [], []
         _validate_stage_config(bad_decay, stage=1, safety_errors=safety_decay, efficiency_errors=eff_decay, check_shards_exist=False)
         self.assertTrue(any("decay_iters" in e for e in safety_decay))
+
+        # CLI recipe integration with lr_scheduler="wsd" passes preflight
+        settings, configs = recipe(
+            "5090",
+            "full",
+            None,
+            None,
+            Path("/tmp/fake_data"),
+            Path("/tmp/fake_out"),
+            lr_scheduler="wsd",
+        )
+        self.assertEqual(settings["lr_scheduler"], "wsd")
+        self.assertEqual(configs[0]["lr_scheduler_type"], "wsd")
+        self.assertEqual(configs[1]["lr_scheduler_type"], "cosine")
+        s_wsd, e_wsd = [], []
+        _validate_stage_config(configs[0], stage=1, safety_errors=s_wsd, efficiency_errors=e_wsd, check_shards_exist=False)
+        self.assertEqual(s_wsd, [])
+        self.assertEqual(e_wsd, [])
 
     def test_wsd_end_to_end_train_and_manifest_handoff(self):
         import json
@@ -844,6 +893,7 @@ class WSDAutoStoppingTests(unittest.TestCase):
                     "decay_iters": 4,
                     "patience": 1,
                     "min_delta": 1e9,
+                    "val_ema_alpha": 1.0,
                     "auto_stop": True,
                 },
                 "iterations": 16,
@@ -858,7 +908,29 @@ class WSDAutoStoppingTests(unittest.TestCase):
             cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
 
             env = dict(os.environ)
-            env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{TRAINER_DIR}"
+            py_paths = [str(ROOT), str(TRAINER_DIR)]
+            # P0-3: CPU CI installs accelerate/torch/configargparse but not optional tensorboard.
+            if importlib.util.find_spec("tensorboard") is None:
+                tb_stub = Path(tmp) / "tb_stub"
+                tb_stub.mkdir(parents=True)
+                (tb_stub / "sitecustomize.py").write_text(
+                    "import sys, types\n"
+                    "class _NoOpWriter:\n"
+                    "    def __init__(self, *a, **kw): pass\n"
+                    "    def add_scalar(self, *a, **kw): pass\n"
+                    "    def add_scalars(self, *a, **kw): pass\n"
+                    "    def add_histogram(self, *a, **kw): pass\n"
+                    "    def add_text(self, *a, **kw): pass\n"
+                    "    def flush(self): pass\n"
+                    "    def close(self): pass\n"
+                    "mod = types.ModuleType('torch.utils.tensorboard')\n"
+                    "mod.SummaryWriter = _NoOpWriter\n"
+                    "sys.modules['torch.utils.tensorboard'] = mod\n",
+                    encoding="utf-8",
+                )
+                py_paths.insert(0, str(tb_stub))
+
+            env["PYTHONPATH"] = os.pathsep.join(py_paths)
             env["CUDA_VISIBLE_DEVICES"] = ""
             proc = subprocess.run(
                 [sys.executable, str(TRAINER_DIR / "train.py"), "-c", str(cfg_path)],
@@ -882,10 +954,14 @@ class WSDAutoStoppingTests(unittest.TestCase):
             ema_ckpt = rundir / "ckpts" / "ckpt_ema0.99_mix9s_basicns_16f8p16v8d_0000008.pt"
             self.assertTrue(ema_ckpt.is_file(), f"Missing exact WSD final EMA checkpoint {ema_ckpt}")
 
-    def test_train_mix9svq_find_stage_ema_ckpt_honors_wsd_manifest(self):
+    def test_wsd_ddp_broadcast_and_handoff_guards(self):
+        base_src = (TRAINER_DIR / "trainer" / "base.py").read_text(encoding="utf-8")
+        self.assertIn("broadcast_object_list(bcast, from_process=0)", base_src)
+        self.assertIn("self._save_checkpoint(force_state=wsd_final_step)", base_src)
         script_text = (ROOT / "training" / "scripts" / "train_mix9svq.sh").read_text(encoding="utf-8")
         self.assertIn("wsd_stopped.json", script_text)
         self.assertIn("type(wsd_final) is not int", script_text)
+        self.assertIn('cfg.get("lr_scheduler_type") == "wsd"', script_text)
 
 
 if __name__ == "__main__":

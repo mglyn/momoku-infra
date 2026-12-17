@@ -105,6 +105,9 @@ def build_stage_config(
     dataset_type: str = "gpu_katago_tensor",
     train_dirs: list[str] | None = None,
     val_dirs: list[str] | None = None,
+    lr_scheduler: str = "cosine",
+    s1_iterations: int | None = None,
+    wsd_args: dict | None = None,
 ) -> dict:
     """Build a canonical RTX 5090 / 5090 D v2 Mix9s or Mix9sVQ YAML config."""
     if profile_name not in PROFILES:
@@ -154,7 +157,13 @@ def build_stage_config(
         log_interval = max(16, steps // 4)
     elif mode == "full":
         steps = int(round((48000, 14000)[stage - 1] * ratio))
+        if stage == 1 and s1_iterations is not None:
+            steps = int(s1_iterations)
+        elif stage == 1 and lr_scheduler == "wsd":
+            steps = int(round(192000 * ratio))
         interval = steps // 8 if steps % 8 == 0 else steps
+        if stage == 1 and lr_scheduler == "wsd" and steps % 8000 == 0:
+            interval = 8000
         log_interval = 250 if batch_size >= 4096 else 1000
     else:
         raise ValueError(f"Unknown mode: {mode!r}")
@@ -162,11 +171,14 @@ def build_stage_config(
     # Sqrt LR scaling and per-4096-sample matched EMA decay.
     lr_scale = (batch_size / 4096.0) ** 0.5
     ema_exp = batch_size / 4096.0
+    base_lr = (0.0028, 0.0007)[stage - 1]
+    if stage == 1 and lr_scheduler == "wsd":
+        base_lr = 0.0016
     cfg.update(
         rundir=str(out / model),
         batch_size=batch_size,
         iterations=steps,
-        learning_rate=round((0.0028, 0.0007)[stage - 1] * lr_scale, 7),
+        learning_rate=round(base_lr * lr_scale, 7),
         ema_decay=0.999 ** ema_exp,
         random_seed=seed,
         log_interval=log_interval,
@@ -175,6 +187,21 @@ def build_stage_config(
         save_interval=interval,
         temp_save_interval=interval,
     )
+    if stage == 1 and lr_scheduler == "wsd":
+        default_wsd = {
+            "warmup_iters": min(2000, max(1, steps // 10)),
+            "min_stable_iters": min(64000, max(1, steps // 3)),
+            "decay_iters": min(24000, max(1, steps // 4)),
+            "eta_min": 1e-5,
+            "auto_stop": True,
+            "patience": 3,
+            "min_delta": 0.0008,
+            "val_ema_alpha": 0.5,
+        }
+        if wsd_args:
+            default_wsd.update({k: v for k, v in wsd_args.items() if v is not None})
+        cfg["lr_scheduler_type"] = "wsd"
+        cfg["lr_scheduler_args"] = default_wsd
     if stage == 2:
         cfg["model_args"]["ema_decay"] = 0.995 ** ema_exp
     return cfg
@@ -194,6 +221,9 @@ def recipe(
     dataset_type: str = "gpu_katago_tensor",
     train_dirs: list[str] | None = None,
     val_dirs: list[str] | None = None,
+    lr_scheduler: str = "cosine",
+    s1_iterations: int | None = None,
+    wsd_args: dict | None = None,
 ):
     if profile not in PROFILES:
         raise ValueError(f"Unsupported profile {profile!r}. Supported: {sorted(PROFILES)}")
@@ -208,11 +238,16 @@ def recipe(
         "vq": vq,
         "dynamo_mode": dynamo_mode,
         "dataset_type": dataset_type,
+        "lr_scheduler": lr_scheduler,
         "seed": seed,
         "trainer": "native",
         "code_sha256": code_fingerprint(),
         "data": str(data),
     }
+    if s1_iterations is not None:
+        settings["s1_iterations"] = int(s1_iterations)
+    if lr_scheduler == "wsd" and wsd_args:
+        settings["wsd_args"] = {k: v for k, v in wsd_args.items() if v is not None}
     configs = [
         build_stage_config(
             data,
@@ -225,6 +260,9 @@ def recipe(
             dataset_type=dataset_type,
             train_dirs=train_dirs,
             val_dirs=val_dirs,
+            lr_scheduler=lr_scheduler,
+            s1_iterations=s1_iterations,
+            wsd_args=wsd_args,
         )
         for stage in (1, 2)
     ]
@@ -312,6 +350,17 @@ def launch(args) -> None:
     dataset_type = getattr(args, "dataset_type", "gpu_katago_tensor")
     train_dirs = getattr(args, "train_dirs", None)
     val_dirs = getattr(args, "val_dirs", None)
+    lr_scheduler = getattr(args, "lr_scheduler", "cosine")
+    s1_iterations = getattr(args, "s1_iterations", None)
+    wsd_args = {
+        "warmup_iters": getattr(args, "wsd_warmup_iters", None),
+        "min_stable_iters": getattr(args, "wsd_min_stable_iters", None),
+        "decay_iters": getattr(args, "wsd_decay_iters", None),
+        "patience": getattr(args, "wsd_patience", None),
+        "min_delta": getattr(args, "wsd_min_delta", None),
+        "val_ema_alpha": getattr(args, "wsd_val_ema_alpha", None),
+    }
+    wsd_args = {k: v for k, v in wsd_args.items() if v is not None} or None
     allow_inefficient = bool(getattr(args, "allow_inefficient", False)) or (
         os.environ.get("MOMOKU_ALLOW_INEFFICIENT") == "1"
     )
@@ -329,6 +378,9 @@ def launch(args) -> None:
         dataset_type=dataset_type,
         train_dirs=train_dirs,
         val_dirs=val_dirs,
+        lr_scheduler=lr_scheduler,
+        s1_iterations=s1_iterations,
+        wsd_args=wsd_args,
     )
     weight = out / "model.bin.lz4"
     env = build_launch_env(
@@ -420,6 +472,14 @@ def main() -> None:
         default="gpu_katago_tensor",
     )
     train.add_argument("--seed", type=int, default=42)
+    train.add_argument("--lr-scheduler", choices=("cosine", "wsd"), default="cosine")
+    train.add_argument("--s1-iterations", type=int, help="Override Stage 1 max iterations")
+    train.add_argument("--wsd-warmup-iters", type=int, help="WSD warmup iterations")
+    train.add_argument("--wsd-min-stable-iters", type=int, help="WSD minimum stable steps before auto-stop")
+    train.add_argument("--wsd-decay-iters", type=int, help="WSD cosine cooldown iterations")
+    train.add_argument("--wsd-patience", type=int, help="WSD non-improving validations before triggering decay")
+    train.add_argument("--wsd-min-delta", type=float, help="WSD minimum EMA val_loss improvement")
+    train.add_argument("--wsd-val-ema-alpha", type=float, help="WSD EMA smoothing factor for val_loss in (0, 1]")
     train.add_argument("--train-dirs", nargs="+", help="Override train shard subdirs under --data")
     train.add_argument("--val-dirs", nargs="+", help="Override val shard subdirs under --data")
     train.add_argument("--resume", action="store_true")

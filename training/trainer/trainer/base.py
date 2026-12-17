@@ -17,6 +17,7 @@ from accelerate.utils import (
     DistributedType,
     DynamoBackend,
     GradientAccumulationPlugin,
+    broadcast_object_list,
     find_batch_size,
     gather_object,
     send_to_device,
@@ -5271,7 +5272,6 @@ class BaseTrainer:
             self._pipeline_log_epoch = st.epoch
             gpu_loss_sum, gpu_aux_sum, gpu_metric_count = {}, {}, 0
             self._train_metric_schema = None
-            last_train_loss_dict = None
             last_val_loss_dict = None
             wsd_schedulers = self._wsd_schedulers()
             wsd_stop_iter = self._current_wsd_stop_iteration()
@@ -5325,7 +5325,6 @@ class BaseTrainer:
                         gpu_aux_sum,
                         gpu_metric_count,
                     )
-                    last_train_loss_dict = loss_dict
                     gpu_loss_sum, gpu_aux_sum, gpu_metric_count = {}, {}, 0
 
                 if st.iteration % self.log_interval == 0:
@@ -5358,21 +5357,22 @@ class BaseTrainer:
 
                 if val_due or (wsd_final_step and self.val_loader is not None):
                     last_val_loss_dict = self._validate()
-                    if wsd_schedulers and isinstance(last_val_loss_dict, dict):
-                        val_total = last_val_loss_dict.get("total_loss")
-                        val_v = last_val_loss_dict.get("value_loss")
-                        train_v = (
-                            last_train_loss_dict.get("value_loss")
-                            if isinstance(last_train_loss_dict, dict)
+                    if wsd_schedulers:
+                        val_total = (
+                            float(last_val_loss_dict["total_loss"])
+                            if isinstance(last_val_loss_dict, dict)
+                            and "total_loss" in last_val_loss_dict
                             else None
                         )
+                        if accelerator.num_processes > 1:
+                            bcast = [val_total]
+                            broadcast_object_list(bcast, from_process=0)
+                            val_total = bcast[0]
                         if val_total is not None:
                             for sched in wsd_schedulers:
                                 triggered, stop_it, reason = sched.observe_validation(
                                     st.iteration,
                                     val_total,
-                                    train_v=train_v,
-                                    val_v=val_v,
                                 )
                                 if triggered and stop_it is not None:
                                     accelerator.print(
@@ -5396,7 +5396,7 @@ class BaseTrainer:
                 # Checkpoint last: its RNG/sampler state is the exact point from
                 # which the next iteration will continue.
                 if save_due:
-                    self._save_checkpoint()
+                    self._save_checkpoint(force_state=wsd_final_step)
 
                 if wsd_final_step:
                     wsd_stopped_cleanly = True
