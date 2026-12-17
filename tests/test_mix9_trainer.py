@@ -735,6 +735,7 @@ class WSDAutoStoppingTests(unittest.TestCase):
                     self.assertTrue(trig)
                     self.assertEqual(sched.decay_start_iter, 38)
                     self.assertEqual(stop_it, 48)
+                    self.assertEqual(sched.best_val_iter, 42)
                     self.assertIn("max_iterations_ceiling", reason)
 
         # LR must be strictly non-increasing from step 38 to 48 and end at eta_min=0.0
@@ -950,9 +951,24 @@ class WSDAutoStoppingTests(unittest.TestCase):
             self.assertEqual(meta["decay_start_iter"], 4)
             self.assertEqual(meta["configured_iterations"], 16)
             self.assertIn("val_plateau", meta["trigger_reason"])
+            self.assertIsInstance(meta["final_val_loss"], dict)
+            self.assertIn("total_loss", meta["final_val_loss"])
 
             ema_ckpt = rundir / "ckpts" / "ckpt_ema0.99_mix9s_basicns_16f8p16v8d_0000008.pt"
             self.assertTrue(ema_ckpt.is_file(), f"Missing exact WSD final EMA checkpoint {ema_ckpt}")
+
+            # Re-resuming an already-stopped WSD run must exit cleanly and preserve final_val_loss
+            proc2 = subprocess.run(
+                [sys.executable, str(TRAINER_DIR / "train.py"), "-c", str(cfg_path)],
+                cwd=str(TRAINER_DIR),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc2.returncode, 0, f"re-resume train.py failed:\n{proc2.stdout}\n{proc2.stderr}")
+            meta2 = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(meta2["final_iteration"], 8)
+            self.assertEqual(meta2["final_val_loss"], meta["final_val_loss"])
 
     def test_wsd_ddp_broadcast_and_handoff_guards(self):
         base_src = (TRAINER_DIR / "trainer" / "base.py").read_text(encoding="utf-8")
