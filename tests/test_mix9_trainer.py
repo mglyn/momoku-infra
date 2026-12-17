@@ -13,6 +13,8 @@ from training.models.mix9.preflight import PARITY_HASH_FILES, code_fingerprint
 
 ROOT = Path(__file__).resolve().parents[1]
 TRAINER_DIR = ROOT / "training" / "trainer"
+if str(TRAINER_DIR) not in sys.path:
+    sys.path.insert(0, str(TRAINER_DIR))
 
 try:
     import torch
