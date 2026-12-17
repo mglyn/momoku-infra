@@ -5225,6 +5225,19 @@ class BaseTrainer:
         if not wsd:
             return
         primary = wsd[0]
+        out_path = os.path.join(self.rundir, "wsd_stopped.json")
+        if final_val_loss is None and os.path.isfile(out_path):
+            try:
+                with open(out_path, "r", encoding="utf-8") as prev_f:
+                    prev_meta = json.load(prev_f)
+                if (
+                    isinstance(prev_meta, dict)
+                    and prev_meta.get("final_iteration") == int(final_iteration)
+                    and isinstance(prev_meta.get("final_val_loss"), dict)
+                ):
+                    final_val_loss = prev_meta["final_val_loss"]
+            except (OSError, ValueError, TypeError):
+                pass
         payload = {
             "version": 1,
             "final_iteration": int(final_iteration),
@@ -5242,7 +5255,6 @@ class BaseTrainer:
                 else None
             ),
         }
-        out_path = os.path.join(self.rundir, "wsd_stopped.json")
         tmp_path = out_path + ".tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2, sort_keys=True)

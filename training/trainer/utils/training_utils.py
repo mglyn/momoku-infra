@@ -407,6 +407,9 @@ class WSDScheduler(optim.lr_scheduler.LRScheduler):
 
         ceiling_start = self.max_iterations - self.decay_iters
         if iteration >= ceiling_start:
+            if smoothed < self.best_val_loss - self.min_delta:
+                self.best_val_loss = smoothed
+                self.best_val_iter = int(iteration)
             # Anchor at ceiling_start (matching get_lr's implicit ceiling start) so LR
             # never jumps backward and cosine decay completes cleanly at max_iterations.
             self.decay_start_iter = ceiling_start
