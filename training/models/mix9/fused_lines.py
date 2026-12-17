@@ -57,6 +57,65 @@ def _scatter_dchw(grad, idx, accum, rows, count, HW: tl.constexpr, C: tl.constex
                   mask=valid[:, None], sem="relaxed")
 
 
+@triton.jit
+def _gather_mean4_chw(
+    src1, idx1, src2, idx2, dst,
+    rows1, rows2, count,
+    HW: tl.constexpr, C: tl.constexpr, R: tl.constexpr,
+):
+    """Fused 4-direction gather + mean directly into contiguous [B, C, HW]."""
+    i = tl.program_id(0) * R + tl.arange(0, R)
+    c = tl.arange(0, C)
+    in_bounds = i < count
+    b = i // HW
+    hw = i - b * HW
+    base = b * (2 * HW) + hw
+    j0 = tl.load(idx1 + base, mask=in_bounds, other=-1).to(tl.int32)
+    j1 = tl.load(idx1 + base + HW, mask=in_bounds, other=-1).to(tl.int32)
+    j2 = tl.load(idx2 + base, mask=in_bounds, other=-1).to(tl.int32)
+    j3 = tl.load(idx2 + base + HW, mask=in_bounds, other=-1).to(tl.int32)
+    v0 = in_bounds & (j0 >= 0) & (j0 < rows1)
+    v1 = in_bounds & (j1 >= 0) & (j1 < rows1)
+    v2 = in_bounds & (j2 >= 0) & (j2 < rows2)
+    v3 = in_bounds & (j3 >= 0) & (j3 < rows2)
+    x0 = tl.load(src1 + j0[:, None] * C + c[None, :], mask=v0[:, None], other=0).to(tl.float32)
+    x1 = tl.load(src1 + j1[:, None] * C + c[None, :], mask=v1[:, None], other=0).to(tl.float32)
+    x2 = tl.load(src2 + j2[:, None] * C + c[None, :], mask=v2[:, None], other=0).to(tl.float32)
+    x3 = tl.load(src2 + j3[:, None] * C + c[None, :], mask=v3[:, None], other=0).to(tl.float32)
+    out = (x0 + x1 + x2 + x3) * 0.25
+    dst_off = (b[:, None] * C + c[None, :]) * HW + hw[:, None]
+    tl.store(dst + dst_off, out.to(dst.dtype.element_ty), mask=in_bounds[:, None])
+
+
+@triton.jit
+def _scatter_mean4_chw(
+    grad, idx1, idx2, accum1, accum2,
+    rows1, rows2, count,
+    HW: tl.constexpr, C: tl.constexpr, R: tl.constexpr,
+):
+    """Backward for _gather_mean4_chw: reads [B, C, HW] once and atomic-adds 0.25*grad to both tables."""
+    i = tl.program_id(0) * R + tl.arange(0, R)
+    c = tl.arange(0, C)
+    in_bounds = i < count
+    b = i // HW
+    hw = i - b * HW
+    src_off = (b[:, None] * C + c[None, :]) * HW + hw[:, None]
+    g = tl.load(grad + src_off, mask=in_bounds[:, None], other=0).to(tl.float32) * 0.25
+    base = b * (2 * HW) + hw
+    j0 = tl.load(idx1 + base, mask=in_bounds, other=-1).to(tl.int32)
+    j1 = tl.load(idx1 + base + HW, mask=in_bounds, other=-1).to(tl.int32)
+    j2 = tl.load(idx2 + base, mask=in_bounds, other=-1).to(tl.int32)
+    j3 = tl.load(idx2 + base + HW, mask=in_bounds, other=-1).to(tl.int32)
+    v0 = in_bounds & (j0 >= 0) & (j0 < rows1)
+    v1 = in_bounds & (j1 >= 0) & (j1 < rows1)
+    v2 = in_bounds & (j2 >= 0) & (j2 < rows2)
+    v3 = in_bounds & (j3 >= 0) & (j3 < rows2)
+    tl.atomic_add(accum1 + j0[:, None] * C + c[None, :], g, mask=v0[:, None], sem="relaxed")
+    tl.atomic_add(accum1 + j1[:, None] * C + c[None, :], g, mask=v1[:, None], sem="relaxed")
+    tl.atomic_add(accum2 + j2[:, None] * C + c[None, :], g, mask=v2[:, None], sem="relaxed")
+    tl.atomic_add(accum2 + j3[:, None] * C + c[None, :], g, mask=v3[:, None], sem="relaxed")
+
+
 class _GatherRows(torch.autograd.Function):
     @staticmethod
     def forward(ctx, src, idx):
@@ -122,5 +181,51 @@ class _GatherRowsDCHW(torch.autograd.Function):
         return out.to(grad.dtype), None, None, None, None, None
 
 
+class _GatherMean4CHW(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, src1, idx1, src2, idx2, b, h, w):
+        rows1, channels = src1.shape
+        rows2, channels2 = src2.shape
+        hw = h * w
+        expected = b * 2 * hw
+        if (not src1.is_cuda or not src2.is_cuda
+                or src1.device != src2.device or src1.device != idx1.device or src1.device != idx2.device
+                or channels != channels2 or channels not in (64, 128)
+                or src1.dtype != src2.dtype or src1.dtype not in (torch.float32, torch.bfloat16)
+                or idx1.dtype not in (torch.int32, torch.int64)
+                or idx2.dtype not in (torch.int32, torch.int64)
+                or idx1.numel() != expected or idx2.numel() != expected):
+            raise ValueError("Expected matching 64/128-channel FP32/BF16 CUDA tables and [B*2*H*W] integer indices")
+        src1, idx1 = src1.contiguous(), idx1.contiguous()
+        src2, idx2 = src2.contiguous(), idx2.contiguous()
+        ctx.save_for_backward(idx1, idx2)
+        ctx.rows1 = rows1
+        ctx.rows2 = rows2
+        ctx.hw = hw
+        ctx.channels = channels
+        ctx.count = b * hw
+        output = src1.new_empty((b, channels, h, w))
+        if ctx.count:
+            with torch.cuda.device(src1.device):
+                _gather_mean4_chw[(triton.cdiv(ctx.count, 16),)](
+                    src1, idx1, src2, idx2, output,
+                    rows1, rows2, ctx.count, hw, channels, 16)
+        return output
+
+    @staticmethod
+    def backward(ctx, grad):
+        idx1, idx2 = ctx.saved_tensors
+        c = ctx.channels
+        out1 = grad.new_zeros((ctx.rows1, c), dtype=torch.float32)
+        out2 = grad.new_zeros((ctx.rows2, c), dtype=torch.float32)
+        if ctx.count:
+            with torch.cuda.device(grad.device):
+                _scatter_mean4_chw[(triton.cdiv(ctx.count, 16),)](
+                    grad.contiguous(), idx1, idx2, out1, out2,
+                    ctx.rows1, ctx.rows2, ctx.count, ctx.hw, c, 16)
+        return out1.to(grad.dtype), None, out2.to(grad.dtype), None, None, None, None
+
+
 gather_rows = _GatherRows.apply
 gather_rows_dchw = _GatherRowsDCHW.apply
+gather_mean4_chw = _GatherMean4CHW.apply

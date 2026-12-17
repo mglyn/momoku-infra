@@ -9,7 +9,6 @@ set -euo pipefail
 #   TRAINER_DIR=/path/to/pytorch-nnue-trainer MOMOKU_GPU_PROFILE=5090 \
 #   STAGE1_CFG=... STAGE2_CFG=... OUT_WEIGHT=... bash training/scripts/train_mix9svq.sh
 
-: "${TRAINER_DIR:?Set TRAINER_DIR}"
 : "${STAGE1_CFG:?Set STAGE1_CFG}"
 : "${STAGE2_CFG:?Set STAGE2_CFG}"
 # Split runs can export the verified S1 EMA and resume S2 on another host.
@@ -22,6 +21,7 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INFRA_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+TRAINER_DIR="${TRAINER_DIR:-$INFRA_ROOT/training/trainer}"
 
 # Resolve all caller-supplied paths to absolute paths BEFORE changing directories
 STAGE1_CFG="$(realpath "$STAGE1_CFG")"
@@ -57,8 +57,22 @@ export LD_LIBRARY_PATH="$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
 export PYTHONPATH="${INFRA_ROOT}:${TRAINER_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 
 cd "$TRAINER_DIR"
-VENV_PY="$TRAINER_DIR/.venv/bin/python"
-VENV_ACC="$TRAINER_DIR/.venv/bin/accelerate"
+if [[ -n "${MOMOKU_TRAINER_PYTHON:-}" ]]; then
+  VENV_PY="$MOMOKU_TRAINER_PYTHON"
+elif [[ -x "$TRAINER_DIR/.venv/bin/python" ]]; then
+  VENV_PY="$TRAINER_DIR/.venv/bin/python"
+else
+  VENV_PY="$(command -v python3)"
+fi
+if [[ -n "${MOMOKU_TRAINER_ACCELERATE:-}" ]]; then
+  VENV_ACC="$MOMOKU_TRAINER_ACCELERATE"
+elif [[ -x "$TRAINER_DIR/.venv/bin/accelerate" ]]; then
+  VENV_ACC="$TRAINER_DIR/.venv/bin/accelerate"
+elif [[ -x "$(dirname "$VENV_PY")/accelerate" ]]; then
+  VENV_ACC="$(dirname "$VENV_PY")/accelerate"
+else
+  VENV_ACC="$(command -v accelerate)"
+fi
 
 # Mandatory fail-fast 5090 / 5090 D v2 efficiency, GPU, and MemFree preflight
 PREFLIGHT_ARGS=(--stage1 "$STAGE1_CFG" --stage2 "$STAGE2_CFG" --check-shards)
