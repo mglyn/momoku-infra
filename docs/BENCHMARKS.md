@@ -66,3 +66,20 @@ Bit-exact accuracy guard (`tests/verify_u8_spatial_parity.py`, `python3 -O`, 89 
 - `evalraw` `B=85` (`graphExecU8`) 8-symmetry parity: `val_max_diff = 0.0`, `pol_max_diff = 0.0`
 - `evalraw` `B=170` (`chunkGraphExecsU8`) 8-symmetry parity: `val_max_diff = 0.0`, `pol_max_diff = 0.0`
 - `analysis` `NNEvaluator` parity (all 7 binary bits `0..6`): `wr_max_diff = 0.0`, `pol_max_diff = 0.0`
+
+## 6. Algebraic-Cancellation RMSNorm & 2-Barrier Zero-SMEM-H Fused Residual+RMSNorm (SM 12.0 RTX 5090 D v2, CUDA 13.5, `b24c256h8tflrs`, `int8`)
+
+Exploits $\max_j |h_j \cdot \text{rstd} \cdot \gamma_j| = \text{rstd} \cdot \max_j |h_j \cdot \gamma_j|$ ($\text{rstd} > 0$) across `rmsnormInt8WarpKernel` and `gemmGrpResRmsKernel` (`cpp/neuralnet/fastcuda_kernels.cu`): eliminates the second reduction pass, removes the `16–32 KB` `smem.red.h` staging buffer completely (keeping `hReg[2][2][G_PER_W]` in registers as `accF` dies), hoists `nextGamma` and `sW` once per CTA, and cuts epilogue barriers from `6` → `2` (`-18%` to `-20%` on fused `OUT+Res+RMSNorm`, dropping `0.825 ms` → `0.658–0.678 ms` and beating separate `gemmOutGrp32 + rmsnorm` at `0.694–0.713 ms`).
+
+| Workload (Warm-Thermal Paired ABBA, 575 W TDP Wall) | Baseline (Unfused RMSNorm) | **Fused Residual+RMSNorm V3 (default `auto`)** | Net Gain |
+|---|---:|---:|---:|
+| **`evalraw` 8-sym `B=170 S=2`** (`30,000` boards = `240,000` evals, `-no-shortcircuit`) | `28,545.2 evals/s` | **`29,104.6 evals/s`** | **`+1.96%`** |
+| **`evalraw` 8-sym `B=85 S=2`** (`30,000` boards = `240,000` evals, `-no-shortcircuit`) | `28,269.8 evals/s` | **`28,728.5 evals/s`** | **`+1.62%`** |
+| **MCTS `selfplay`** (`G=340, B=85, S=2`, 75 s + graceful drain, GPU NN rows/s) | `27,118.8 rows/s` | **`27,309.4 rows/s`** | **`+0.70%`** |
+
+End-to-end accuracy & determinism guard (`tests/verify_fused_rmsnorm_accuracy.py`, `python3 -O`, 192 boards = 128 real Freestyle 15×15 `.npz` + 64 legal synthetic boards):
+- Auto activation proof (`B=170 S=2`): `out_frms=1 (v=4)`, `dn_frms=1 (v=3)`
+- Single-chunk (`B=85`) vs multi-chunk (`B=170`) determinism: `val_max_diff = 0.0`, `pol_max_diff = 0.0`
+- 8-way D4 symmetry equivariance: `val_max_diff = 0.0`, `pol_max_diff = 5.96e-8`
+- Fused (`fRms=1`) vs unfused (`fRms=0`): `Top-1 = 98.44%`, `Policy KL = 5.47e-5`, `Value MeanP = 4.52e-4`
+- Fused (`fRms=1`) vs unpatched baseline: `Top-1 = 97.92%` (`98.44%` on 256 real-only boards), `Policy KL = 5.54e-5` (30× below INT8's `1.65e-3` KL vs FP32), `Value MeanP = 5.35e-4`

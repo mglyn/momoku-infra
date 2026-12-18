@@ -1,0 +1,402 @@
+diff --git a/cpp/neuralnet/fastcuda_kernels.cu b/cpp/neuralnet/fastcuda_kernels.cu
+index f83d45f..eee191f 100644
+--- a/cpp/neuralnet/fastcuda_kernels.cu
++++ b/cpp/neuralnet/fastcuda_kernels.cu
+@@ -803,7 +803,9 @@ rmsnormQuantKernel(
+   }
+ }
+ 
+-// Ultra-fast single-pass warp-per-row RMSNorm -> INT8 (8 rows/CTA, 0 SMEM, 0 __syncthreads()!)
++// Ultra-fast single-pass warp-per-row RMSNorm -> INT8 with algebraic rstd cancellation!
++// Because rstd > 0 is row-constant: max_j |x_j * rstd * g_j| == rstd * max_j |x_j * g_j|,
++// so ss and mx_raw reduce in ONE interleaved shuffle pass with zero serial wait on rsqrtf!
+ template<int C_DIM>
+ __global__ void __launch_bounds__(256, 4)
+ rmsnormInt8WarpKernel(
+@@ -821,84 +823,79 @@ rmsnormInt8WarpKernel(
+ 
+   int8_t* dst = Y + (size_t)row * C_DIM;
+   if (row >= M) {
+-    #pragma unroll
+-    for (int v = 0; v < VECS; v++) *reinterpret_cast<uint32_t*>(dst + (v * 32 + lane) * 4) = 0u;
++    if constexpr (C_DIM == 256) {
++      *reinterpret_cast<uint2*>(dst + lane * 8) = make_uint2(0u, 0u);
++    } else {
++      #pragma unroll
++      for (int v = 0; v < VECS; v++) *reinterpret_cast<uint32_t*>(dst + (v * 32 + lane) * 4) = 0u;
++    }
+     if (lane == 0) rowScale[row] = 0.0f;
+     return;
+   }
+ 
+   const half* src = X + (size_t)row * C_DIM;
+-  float vals[VECS][4];
++  float yg[VECS][4];
+   float ss = 0.0f;
++  float mx_raw = 0.0f;
+   if constexpr (C_DIM == 256) {
+-    uint4 raw = *reinterpret_cast<const uint4*>(src + lane * 8);
++    uint4 raw  = *reinterpret_cast<const uint4*>(src + lane * 8);
++    uint4 graw = __ldg(reinterpret_cast<const uint4*>(gamma + lane * 8));
+     float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+     float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+     float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&raw.z));
+     float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&raw.w));
+-    vals[0][0] = f0.x; vals[0][1] = f0.y; vals[0][2] = f1.x; vals[0][3] = f1.y;
+-    vals[1][0] = f2.x; vals[1][1] = f2.y; vals[1][2] = f3.x; vals[1][3] = f3.y;
+-    ss = f0.x*f0.x + f0.y*f0.y + f1.x*f1.x + f1.y*f1.y + f2.x*f2.x + f2.y*f2.y + f3.x*f3.x + f3.y*f3.y;
+-  } else {
+-    #pragma unroll
+-    for (int v = 0; v < VECS; v++) {
+-      uint2 raw = *reinterpret_cast<const uint2*>(src + (v * 32 + lane) * 4);
+-      float2 a = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+-      float2 b = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+-      vals[v][0] = a.x; vals[v][1] = a.y; vals[v][2] = b.x; vals[v][3] = b.y;
+-      ss += a.x*a.x + a.y*a.y + b.x*b.x + b.y*b.y;
+-    }
+-  }
+-  ss += __shfl_xor_sync(0xffffffff, ss, 16);
+-  ss += __shfl_xor_sync(0xffffffff, ss, 8);
+-  ss += __shfl_xor_sync(0xffffffff, ss, 4);
+-  ss += __shfl_xor_sync(0xffffffff, ss, 2);
+-  ss += __shfl_xor_sync(0xffffffff, ss, 1);
+-  float rstd = rsqrtf(ss * (1.0f / (float)C_DIM) + eps);
+-
+-  float mx = 0.0f;
+-  if constexpr (C_DIM == 256) {
+-    uint4 graw = __ldg(reinterpret_cast<const uint4*>(gamma + lane * 8));
+     float2 g0 = __half22float2(*reinterpret_cast<const half2*>(&graw.x));
+     float2 g1 = __half22float2(*reinterpret_cast<const half2*>(&graw.y));
+     float2 g2 = __half22float2(*reinterpret_cast<const half2*>(&graw.z));
+     float2 g3 = __half22float2(*reinterpret_cast<const half2*>(&graw.w));
+-    vals[0][0] *= rstd * g0.x; vals[0][1] *= rstd * g0.y; vals[0][2] *= rstd * g1.x; vals[0][3] *= rstd * g1.y;
+-    vals[1][0] *= rstd * g2.x; vals[1][1] *= rstd * g2.y; vals[1][2] *= rstd * g3.x; vals[1][3] *= rstd * g3.y;
+-    mx = fmaxf(fmaxf(fmaxf(fabsf(vals[0][0]), fabsf(vals[0][1])), fmaxf(fabsf(vals[0][2]), fabsf(vals[0][3]))),
+-               fmaxf(fmaxf(fabsf(vals[1][0]), fabsf(vals[1][1])), fmaxf(fabsf(vals[1][2]), fabsf(vals[1][3]))));
++    ss = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, fmaf(f1.x, f1.x, fmaf(f1.y, f1.y,
++         fmaf(f2.x, f2.x, fmaf(f2.y, f2.y, fmaf(f3.x, f3.x, f3.y * f3.y)))))));
++    yg[0][0] = f0.x * g0.x; yg[0][1] = f0.y * g0.y; yg[0][2] = f1.x * g1.x; yg[0][3] = f1.y * g1.y;
++    yg[1][0] = f2.x * g2.x; yg[1][1] = f2.y * g2.y; yg[1][2] = f3.x * g3.x; yg[1][3] = f3.y * g3.y;
++    mx_raw = fmaxf(fmaxf(fmaxf(fabsf(yg[0][0]), fabsf(yg[0][1])), fmaxf(fabsf(yg[0][2]), fabsf(yg[0][3]))),
++                   fmaxf(fmaxf(fabsf(yg[1][0]), fabsf(yg[1][1])), fmaxf(fabsf(yg[1][2]), fabsf(yg[1][3]))));
+   } else {
+     #pragma unroll
+     for (int v = 0; v < VECS; v++) {
++      uint2 raw  = *reinterpret_cast<const uint2*>(src + (v * 32 + lane) * 4);
+       uint2 graw = __ldg(reinterpret_cast<const uint2*>(gamma + (v * 32 + lane) * 4));
++      float2 a = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
++      float2 b = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+       float2 ga = __half22float2(*reinterpret_cast<const half2*>(&graw.x));
+       float2 gb = __half22float2(*reinterpret_cast<const half2*>(&graw.y));
+-      vals[v][0] *= rstd * ga.x; vals[v][1] *= rstd * ga.y;
+-      vals[v][2] *= rstd * gb.x; vals[v][3] *= rstd * gb.y;
+-      mx = fmaxf(mx, fmaxf(fmaxf(fabsf(vals[v][0]), fabsf(vals[v][1])), fmaxf(fabsf(vals[v][2]), fabsf(vals[v][3]))));
+-    }
+-  }
+-  mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 16));
+-  mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 8));
+-  mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 4));
+-  mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
+-  mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
++      ss += a.x*a.x + a.y*a.y + b.x*b.x + b.y*b.y;
++      yg[v][0] = a.x * ga.x; yg[v][1] = a.y * ga.y;
++      yg[v][2] = b.x * gb.x; yg[v][3] = b.y * gb.y;
++      mx_raw = fmaxf(mx_raw, fmaxf(fmaxf(fabsf(yg[v][0]), fabsf(yg[v][1])), fmaxf(fabsf(yg[v][2]), fabsf(yg[v][3]))));
++    }
++  }
++  ss     += __shfl_xor_sync(0xffffffff, ss, 16);
++  mx_raw  = fmaxf(mx_raw, __shfl_xor_sync(0xffffffff, mx_raw, 16));
++  ss     += __shfl_xor_sync(0xffffffff, ss, 8);
++  mx_raw  = fmaxf(mx_raw, __shfl_xor_sync(0xffffffff, mx_raw, 8));
++  ss     += __shfl_xor_sync(0xffffffff, ss, 4);
++  mx_raw  = fmaxf(mx_raw, __shfl_xor_sync(0xffffffff, mx_raw, 4));
++  ss     += __shfl_xor_sync(0xffffffff, ss, 2);
++  mx_raw  = fmaxf(mx_raw, __shfl_xor_sync(0xffffffff, mx_raw, 2));
++  ss     += __shfl_xor_sync(0xffffffff, ss, 1);
++  mx_raw  = fmaxf(mx_raw, __shfl_xor_sync(0xffffffff, mx_raw, 1));
+ 
++  float rstd = rsqrtf(ss * (1.0f / (float)C_DIM) + eps);
++  float mx = mx_raw * rstd;
+   float mxClamped = fmaxf(mx, 1e-12f);
+-  float sc = mxClamped * (1.0f / 127.0f);
+-  float inv_s = 127.0f * fast_rcp(mxClamped);
+-  if (lane == 0) rowScale[row] = sc;
++  if (lane == 0) rowScale[row] = mxClamped * (1.0f / 127.0f);
++  float inv_raw = (mx > 1e-12f) ? (127.0f * fast_rcp(mx_raw)) : ((127.0f / 1e-12f) * rstd);
+ 
+   if constexpr (C_DIM == 256) {
+     uint2 out;
+-    out.x = pack_s8x4_ptx(vals[0][0]*inv_s, vals[0][1]*inv_s, vals[0][2]*inv_s, vals[0][3]*inv_s);
+-    out.y = pack_s8x4_ptx(vals[1][0]*inv_s, vals[1][1]*inv_s, vals[1][2]*inv_s, vals[1][3]*inv_s);
++    out.x = pack_s8x4_ptx(yg[0][0]*inv_raw, yg[0][1]*inv_raw, yg[0][2]*inv_raw, yg[0][3]*inv_raw);
++    out.y = pack_s8x4_ptx(yg[1][0]*inv_raw, yg[1][1]*inv_raw, yg[1][2]*inv_raw, yg[1][3]*inv_raw);
+     *reinterpret_cast<uint2*>(dst + lane * 8) = out;
+   } else {
+     #pragma unroll
+     for (int v = 0; v < VECS; v++) {
+       *reinterpret_cast<uint32_t*>(dst + (v * 32 + lane) * 4) =
+-        pack_s8x4_ptx(vals[v][0]*inv_s, vals[v][1]*inv_s, vals[v][2]*inv_s, vals[v][3]*inv_s);
++        pack_s8x4_ptx(yg[v][0]*inv_raw, yg[v][1]*inv_raw, yg[v][2]*inv_raw, yg[v][3]*inv_raw);
+     }
+   }
+ }
+@@ -4933,7 +4930,7 @@ gemmGrpResRmsKernel(
+   constexpr int G_PER_W = NT / 4; // 1 (WN=32) or 2 (WN=64)
+   union SmemLayout {
+     struct { int8_t a[STAGES][BM * 64]; int8_t w[STAGES][C_DIM * 64]; } main;
+-    struct { half h[BM / 2][C_DIM]; float ss[BM / 2][WN_W]; float mx[BM / 2][WN_W]; } red;
++    struct { float ss[BM][WN_W]; float mx[BM][WN_W]; } red;
+   };
+   extern __shared__ __align__(16) uint8_t dyn_smem_u8[];
+   SmemLayout& smem = *reinterpret_cast<SmemLayout*>(dyn_smem_u8);
+@@ -4945,15 +4942,31 @@ gemmGrpResRmsKernel(
+ 
+   auto ld = [&](int st, int ks) {
+     const int kOff = ks * 64;
+-    #pragma unroll
+-    for (int idx = tid; idx < A_VEC; idx += NTH) {
+-      int r = idx >> 2, c = idx & 3;
+-      cp_async16(&smem.main.a[st][(r << 6) | ((c ^ (r & 3)) << 4)], A + (size_t)(mBase + r) * K_DIM + kOff + (c << 4));
+-    }
+-    #pragma unroll
+-    for (int idx = tid; idx < W_VEC; idx += NTH) {
+-      int r = idx >> 2, c = idx & 3;
+-      cp_async16(&smem.main.w[st][(r << 6) | ((c ^ (r & 3)) << 4)], W + (size_t)r * K_DIM + kOff + (c << 4));
++    if constexpr (A_VEC == 512 && W_VEC == 1024 && NTH == 512) {
++      int r0 = tid >> 2, c0 = tid & 3, sw0 = (r0 << 6) | ((c0 ^ (r0 & 3)) << 4);
++      int idx1 = tid + 512, r1 = idx1 >> 2, c1 = idx1 & 3, sw1 = (r1 << 6) | ((c1 ^ (r1 & 3)) << 4);
++      cp_async16(&smem.main.a[st][sw0], A + (size_t)(mBase + r0) * K_DIM + kOff + (c0 << 4));
++      cp_async16(&smem.main.w[st][sw0], W + (size_t)r0 * K_DIM + kOff + (c0 << 4));
++      cp_async16(&smem.main.w[st][sw1], W + (size_t)r1 * K_DIM + kOff + (c1 << 4));
++    } else if constexpr (A_VEC == 256 && W_VEC == 1024 && NTH == 256) {
++      int r0 = tid >> 2, c0 = tid & 3, sw0 = (r0 << 6) | ((c0 ^ (r0 & 3)) << 4);
++      cp_async16(&smem.main.a[st][sw0], A + (size_t)(mBase + r0) * K_DIM + kOff + (c0 << 4));
++      #pragma unroll
++      for (int i = 0; i < 4; i++) {
++        int idx = tid + i * 256, r = idx >> 2, c = idx & 3;
++        cp_async16(&smem.main.w[st][(r << 6) | ((c ^ (r & 3)) << 4)], W + (size_t)r * K_DIM + kOff + (c << 4));
++      }
++    } else {
++      #pragma unroll
++      for (int idx = tid; idx < A_VEC; idx += NTH) {
++        int r = idx >> 2, c = idx & 3;
++        cp_async16(&smem.main.a[st][(r << 6) | ((c ^ (r & 3)) << 4)], A + (size_t)(mBase + r) * K_DIM + kOff + (c << 4));
++      }
++      #pragma unroll
++      for (int idx = tid; idx < W_VEC; idx += NTH) {
++        int r = idx >> 2, c = idx & 3;
++        cp_async16(&smem.main.w[st][(r << 6) | ((c ^ (r & 3)) << 4)], W + (size_t)r * K_DIM + kOff + (c << 4));
++      }
+     }
+     asm volatile("cp.async.commit_group;\n");
+   };
+@@ -5066,9 +5079,10 @@ gemmGrpResRmsKernel(
+   };
+ 
+   constexpr int KS = K_DIM / 64;
++  constexpr int UNR_KS = (K_DIM == 256) ? 4 : 1;
+   if constexpr (STAGES == 3) {
+     ld(0, 0); ld(1, 1);
+-    #pragma unroll 1
++    #pragma unroll UNR_KS
+     for (int ks = 0; ks < KS; ks++) {
+       if (ks + 1 < KS) asm volatile("cp.async.wait_group 1;\n");
+       else             asm volatile("cp.async.wait_group 0;\n");
+@@ -5078,7 +5092,7 @@ gemmGrpResRmsKernel(
+     }
+   } else {
+     ld(0, 0);
+-    #pragma unroll 1
++    #pragma unroll UNR_KS
+     for (int ks = 0; ks < KS; ks++) {
+       int cur = ks & 1;
+       if (ks + 1 < KS) { ld(cur ^ 1, ks + 1); asm volatile("cp.async.wait_group 1;\n"); }
+@@ -5089,87 +5103,73 @@ gemmGrpResRmsKernel(
+     }
+   }
+ 
++  // v7.0 Unified 2-Barrier Algebraic-Cancellation Zero-SMEM-H Epilogue:
++  // Hoists nextGamma & sW once, keeps hReg[2][2][G_PER_W] in registers as accF[mr] dies
++  // (<= 32 regs total, zero smem.red.h traffic), and reduces ss & mx_raw = max(|h*gamma|)
++  // for ALL BM rows in a SINGLE epilogue barrier (2 barriers total vs 6 previously!).
++  uint4 gReg[G_PER_W];
++  float2 swReg[G_PER_W][4];
++  #pragma unroll
++  for (int g = 0; g < G_PER_W; g++) {
++    const int colBase = wn * WN + g * 32;
++    gReg[g] = __ldg(reinterpret_cast<const uint4*>(nextGamma + colBase + q4 * 8));
++    swReg[g][0] = __ldg(reinterpret_cast<const float2*>(sW + colBase + 0  + q4 * 2));
++    swReg[g][1] = __ldg(reinterpret_cast<const float2*>(sW + colBase + 8  + q4 * 2));
++    swReg[g][2] = __ldg(reinterpret_cast<const float2*>(sW + colBase + 16 + q4 * 2));
++    swReg[g][3] = __ldg(reinterpret_cast<const float2*>(sW + colBase + 24 + q4 * 2));
++  }
++  __syncthreads(); // ensure smem.main reads are done before smem.red writes
++
++  uint4 hReg[2][2][G_PER_W];
+   #pragma unroll
+   for (int mr = 0; mr < 2; mr++) {
+-    __syncthreads();
+     #pragma unroll
+     for (int hr = 0; hr < 2; hr++) {
+-      const int slr = wm * 16 + hr * 8 + gr;
+       const int lr = wm * WM + mr * 16 + hr * 8 + gr;
+       const int gr_out = mBase + lr;
+       const bool live = (gr_out < M);
+       const uint32_t mAct = __ballot_sync(0xffffffff, live);
+-      float ss = 0.0f;
++      float ss = 0.0f, mx_raw = 0.0f;
+       #pragma unroll
+       for (int g = 0; g < G_PER_W; g++) {
+         const int colBase = wn * WN + g * 32;
++        uint4 val = make_uint4(0u, 0u, 0u, 0u);
+         if (live) {
+-          float2 sw0 = __ldg(reinterpret_cast<const float2*>(sW + colBase + 0  + q4*2));
+-          float2 sw1 = __ldg(reinterpret_cast<const float2*>(sW + colBase + 8  + q4*2));
+-          float2 sw2 = __ldg(reinterpret_cast<const float2*>(sW + colBase + 16 + q4*2));
+-          float2 sw3 = __ldg(reinterpret_cast<const float2*>(sW + colBase + 24 + q4*2));
+-          uint4 cur = *reinterpret_cast<const uint4*>(D + (size_t)gr_out * C_DIM + colBase + q4*8);
+-          uint32_t v0 = pack_h2(accF[mr][4*g+0][hr*2]*sw0.x, accF[mr][4*g+0][hr*2+1]*sw0.y);
+-          uint32_t v1 = pack_h2(accF[mr][4*g+1][hr*2]*sw1.x, accF[mr][4*g+1][hr*2+1]*sw1.y);
+-          uint32_t v2 = pack_h2(accF[mr][4*g+2][hr*2]*sw2.x, accF[mr][4*g+2][hr*2+1]*sw2.y);
+-          uint32_t v3 = pack_h2(accF[mr][4*g+3][hr*2]*sw3.x, accF[mr][4*g+3][hr*2+1]*sw3.y);
++          uint4 cur = *reinterpret_cast<const uint4*>(D + (size_t)gr_out * C_DIM + colBase + q4 * 8);
++          uint32_t v0 = pack_h2(accF[mr][4*g+0][hr*2]*swReg[g][0].x, accF[mr][4*g+0][hr*2+1]*swReg[g][0].y);
++          uint32_t v1 = pack_h2(accF[mr][4*g+1][hr*2]*swReg[g][1].x, accF[mr][4*g+1][hr*2+1]*swReg[g][1].y);
++          uint32_t v2 = pack_h2(accF[mr][4*g+2][hr*2]*swReg[g][2].x, accF[mr][4*g+2][hr*2+1]*swReg[g][2].y);
++          uint32_t v3 = pack_h2(accF[mr][4*g+3][hr*2]*swReg[g][3].x, accF[mr][4*g+3][hr*2+1]*swReg[g][3].y);
+           transpose4x4_q4_active(v0, v1, v2, v3, q4, mAct);
+-          uint4 val = make_uint4(v0, v1, v2, v3);
++          val = make_uint4(v0, v1, v2, v3);
+           half2* vh = reinterpret_cast<half2*>(&val);
+           const half2* ch = reinterpret_cast<const half2*>(&cur);
++          const half2* gh = reinterpret_cast<const half2*>(&gReg[g]);
+           #pragma unroll
+           for (int k = 0; k < 4; k++) {
+             vh[k] = __hadd2(ch[k], vh[k]);
+-            float2 fv = __half22float2(vh[k]);
+-            ss = fmaf(fv.x, fv.x, fmaf(fv.y, fv.y, ss));
+-          }
+-          *reinterpret_cast<uint4*>(D + (size_t)gr_out * C_DIM + colBase + q4*8) = val;
+-          *reinterpret_cast<uint4*>(&smem.red.h[slr][colBase + q4*8]) = val;
+-        }
+-      }
+-      ss += __shfl_xor_sync(0xffffffff, ss, 1);
+-      ss += __shfl_xor_sync(0xffffffff, ss, 2);
+-      if (q4 == 0) smem.red.ss[slr][wn] = ss;
+-    }
+-    __syncthreads();
+-
+-    float rstd_r[2];
+-    #pragma unroll
+-    for (int hr = 0; hr < 2; hr++) {
+-      const int slr = wm * 16 + hr * 8 + gr;
+-      const int lr = wm * WM + mr * 16 + hr * 8 + gr;
+-      const int gr_out = mBase + lr;
+-      float ss_tot = 0.0f;
+-      #pragma unroll
+-      for (int w = 0; w < WN_W; w++) ss_tot += smem.red.ss[slr][w];
+-      float rstd = rsqrtf(ss_tot * (1.0f / (float)C_DIM) + eps);
+-      rstd_r[hr] = rstd;
+-      float mx = 0.0f;
+-      if (gr_out < M) {
+-        #pragma unroll
+-        for (int g = 0; g < G_PER_W; g++) {
+-          const int colBase = wn * WN + g * 32;
+-          uint4 hval = *reinterpret_cast<const uint4*>(&smem.red.h[slr][colBase + q4*8]);
+-          uint4 gval = __ldg(reinterpret_cast<const uint4*>(nextGamma + colBase + q4*8));
+-          const half2* vh = reinterpret_cast<const half2*>(&hval);
+-          const half2* gh = reinterpret_cast<const half2*>(&gval);
+-          #pragma unroll
+-          for (int k = 0; k < 4; k++) {
+             float2 fv = __half22float2(vh[k]);
+             float2 gv = __half22float2(gh[k]);
+-            mx = fmaxf(mx, fmaxf(fabsf(fv.x * rstd * gv.x), fabsf(fv.y * rstd * gv.y)));
++            ss = fmaf(fv.x, fv.x, fmaf(fv.y, fv.y, ss));
++            mx_raw = fmaxf(mx_raw, fmaxf(fabsf(fv.x * gv.x), fabsf(fv.y * gv.y)));
+           }
++          *reinterpret_cast<uint4*>(D + (size_t)gr_out * C_DIM + colBase + q4 * 8) = val;
+         }
++        hReg[mr][hr][g] = val;
+       }
+-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
+-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
+-      if (q4 == 0) smem.red.mx[slr][wn] = mx;
++      ss     += __shfl_xor_sync(0xffffffff, ss, 1);
++      mx_raw  = fmaxf(mx_raw, __shfl_xor_sync(0xffffffff, mx_raw, 1));
++      ss     += __shfl_xor_sync(0xffffffff, ss, 2);
++      mx_raw  = fmaxf(mx_raw, __shfl_xor_sync(0xffffffff, mx_raw, 2));
++      if (q4 == 0) { smem.red.ss[lr][wn] = ss; smem.red.mx[lr][wn] = mx_raw; }
+     }
+-    __syncthreads();
++  }
++  __syncthreads();
+ 
++  #pragma unroll
++  for (int mr = 0; mr < 2; mr++) {
+     #pragma unroll
+     for (int hr = 0; hr < 2; hr++) {
+-      const int slr = wm * 16 + hr * 8 + gr;
+       const int lr = wm * WM + mr * 16 + hr * 8 + gr;
+       const int gr_out = mBase + lr;
+       if (gr_out >= Mp_alloc) continue;
+@@ -5180,26 +5180,29 @@ gemmGrpResRmsKernel(
+         if (wn == 0 && q4 == 0) rowScale[gr_out] = 0.0f;
+         continue;
+       }
+-      float mx_tot = 0.0f;
++      float ss_tot = 0.0f, mx_raw_tot = 0.0f;
+       #pragma unroll
+-      for (int w = 0; w < WN_W; w++) mx_tot = fmaxf(mx_tot, smem.red.mx[slr][w]);
+-      float sc = fmaxf(mx_tot, 1e-12f) * (1.0f / 127.0f);
+-      float inv_s = (127.0f / fmaxf(mx_tot, 1e-12f)) * rstd_r[hr];
+-      if (wn == 0 && q4 == 0) rowScale[gr_out] = sc;
++      for (int w = 0; w < WN_W; w++) {
++        ss_tot     += smem.red.ss[lr][w];
++        mx_raw_tot  = fmaxf(mx_raw_tot, smem.red.mx[lr][w]);
++      }
++      float rstd = rsqrtf(ss_tot * (1.0f / (float)C_DIM) + eps);
++      float mx = mx_raw_tot * rstd;
++      float mxC = fmaxf(mx, 1e-12f);
++      if (wn == 0 && q4 == 0) rowScale[gr_out] = mxC * (1.0f / 127.0f);
++      float inv_raw = (mx > 1e-12f) ? (127.0f * fast_rcp(mx_raw_tot)) : ((127.0f / 1e-12f) * rstd);
+       #pragma unroll
+       for (int g = 0; g < G_PER_W; g++) {
+         const int colBase = wn * WN + g * 32;
+-        uint4 hval = *reinterpret_cast<const uint4*>(&smem.red.h[slr][colBase + q4*8]);
+-        uint4 gval = __ldg(reinterpret_cast<const uint4*>(nextGamma + colBase + q4*8));
+-        const half2* vh = reinterpret_cast<const half2*>(&hval);
+-        const half2* gh = reinterpret_cast<const half2*>(&gval);
++        const half2* vh = reinterpret_cast<const half2*>(&hReg[mr][hr][g]);
++        const half2* gh = reinterpret_cast<const half2*>(&gReg[g]);
+         float2 f0 = __half22float2(vh[0]), g0 = __half22float2(gh[0]);
+         float2 f1 = __half22float2(vh[1]), g1 = __half22float2(gh[1]);
+         float2 f2 = __half22float2(vh[2]), g2 = __half22float2(gh[2]);
+         float2 f3 = __half22float2(vh[3]), g3 = __half22float2(gh[3]);
+         uint2 out;
+-        out.x = pack_s8x4_ptx(f0.x*g0.x*inv_s, f0.y*g0.y*inv_s, f1.x*g1.x*inv_s, f1.y*g1.y*inv_s);
+-        out.y = pack_s8x4_ptx(f2.x*g2.x*inv_s, f2.y*g2.y*inv_s, f3.x*g3.x*inv_s, f3.y*g3.y*inv_s);
++        out.x = pack_s8x4_ptx(f0.x*g0.x*inv_raw, f0.y*g0.y*inv_raw, f1.x*g1.x*inv_raw, f1.y*g1.y*inv_raw);
++        out.y = pack_s8x4_ptx(f2.x*g2.x*inv_raw, f2.y*g2.y*inv_raw, f3.x*g3.x*inv_raw, f3.y*g3.y*inv_raw);
+         *reinterpret_cast<uint2*>(Y_q + (size_t)gr_out * C_DIM + colBase + q4 * 8) = out;
+       }
+     }
+@@ -7340,7 +7343,8 @@ struct FastCudaFullEngineImpl {
+           float tB1 = timeKernelGraphLayers(runFus, e0, e1);
+           float tB2 = timeKernelGraphLayers(runFus, e0, e1);
+           float tA2 = timeKernelGraphLayers(runSep, e0, e1);
+-          useFusedOutRms = ((tB1 + tB2) < (tA1 + tA2) * 0.99f);
++          const float outRmsCredit = (multiStream && C_DIM == 256) ? 1.03f : 0.99f;
++          useFusedOutRms = ((tB1 + tB2) < (tA1 + tA2) * outRmsCredit);
+           if (const char* eF = std::getenv("KATAGO_FASTCUDA_FORCE_FUSED_RMS")) useFusedOutRms = (eF[0] == '1');
+           if (const char* eV = std::getenv("KATAGO_FASTCUDA_VERBOSE")) if (eV[0] == '1')
+             std::fprintf(stderr, "[FC_OUT_RMS] sep=%.3fms fus(v=%d)=%.3fms -> use=%d\n", 0.5f*(tA1+tA2), bestFusV, 0.5f*(tB1+tB2), (int)useFusedOutRms);
+@@ -7517,7 +7521,8 @@ struct FastCudaFullEngineImpl {
+           float tB1 = timeKernelGraphLayers(runFus, e0, e1);
+           float tB2 = timeKernelGraphLayers(runFus, e0, e1);
+           float tA2 = timeKernelGraphLayers(runSep, e0, e1);
+-          useFusedDnRms = ((tB1 + tB2) < (tA1 + tA2) * 0.99f);
++          const float dnRmsCredit = (multiStream && C_DIM == 256) ? 1.03f : 0.99f;
++          useFusedDnRms = ((tB1 + tB2) < (tA1 + tA2) * dnRmsCredit);
+           if (const char* eF = std::getenv("KATAGO_FASTCUDA_FORCE_FUSED_RMS")) useFusedDnRms = (eF[0] == '1');
+           if (const char* eV = std::getenv("KATAGO_FASTCUDA_VERBOSE")) if (eV[0] == '1')
+             std::fprintf(stderr, "[FC_DN_RMS]  sep=%.3fms fus(v=%d)=%.3fms -> use=%d\n", 0.5f*(tA1+tA2), bestFusV, 0.5f*(tB1+tB2), (int)useFusedDnRms);

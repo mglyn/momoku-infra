@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Clone pinned hzyhhzy/KataGomo, apply SM 12.0 FASTCUDA & streaming evalraw patches, and build.
+# Clone pinned hzyhhzy/KataGomo, apply SM 12.0 FASTCUDA & optimization patches, and build.
 # Target architecture: SM 12.0 (RTX 5090 / RTX 5090 D v2).
 # Usage:
 #   KATAGOMO_DIR=/path/to/KataGomo ./katagomo/setup_katagomo.sh
@@ -21,7 +21,7 @@ cd "$KATAGOMO_DIR"
 git fetch origin || true
 git checkout "$KATAGOMO_COMMIT"
 
-# Apply SM 12.0 FASTCUDA, MCTS NNEvaluator opt, streaming evalraw, & U8 spatial H2D patches (fail closed on missing patch or conflict).
+# Apply SM 12.0 FASTCUDA, MCTS NNEvaluator opt, streaming evalraw, U8 spatial H2D, & fused RMSNorm patches (fail closed on missing patch or conflict).
 # Replay the patch stack in a scratch copy of touched files from $KATAGOMO_COMMIT so repeat runs and
 # incremental upgrades remain idempotent even when later patches modify files created/edited by earlier ones.
 COMPUTE_ARCH="${GPU_ARCH/sm_/compute_}"
@@ -29,7 +29,8 @@ python3 - "$KATAGOMO_COMMIT" "$GPU_ARCH" "$COMPUTE_ARCH" \
   "$REPO_ROOT/patches/katagomo-sm120-fastcuda.patch" \
   "$REPO_ROOT/patches/katagomo-mcts-nneval-opt.patch" \
   "$REPO_ROOT/patches/katagomo-evalraw-streaming.patch" \
-  "$REPO_ROOT/patches/katagomo-u8-spatial-h2d.patch" <<'PY'
+  "$REPO_ROOT/patches/katagomo-u8-spatial-h2d.patch" \
+  "$REPO_ROOT/patches/katagomo-fused-rmsnorm-opt.patch" <<'PY'
 import os, pathlib, re, subprocess, sys, tempfile
 
 commit, gpu_arch, compute_arch, *patch_paths = sys.argv[1:]
