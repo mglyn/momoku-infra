@@ -26,6 +26,7 @@ from datagen.label_teacher_stream import (  # noqa: E402
 )
 from tests.verify_evalraw_accuracy import (  # noqa: E402
     _has_five_in_row,
+    _run_evalraw_stdio,
     compute_accuracy_metrics,
     make_synthetic_test_boards,
     rotate_packed_boards,
@@ -305,6 +306,13 @@ class EvalrawStreamingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "vcf"):
                 discover_shards([in_dir], out_dir, expected_meta=meta_vcf0)
 
+            # Different KATAGO_FASTCUDA_MODE must fail closed on resume without --overwrite
+            meta_mx8 = build_teacher_meta(
+                model_path=model_a, symmetries=8, use_vcf=1, shortcircuit=True, fastcuda_mode="perf_int8_mx8"
+            )
+            with self.assertRaisesRegex(ValueError, "fastcuda_mode"):
+                discover_shards([in_dir], out_dir, expected_meta=meta_mx8)
+
             # Mutated input shard content must fail closed on resume without --overwrite
             _write_input_shard(in_dir / "s0.npz", n_random=10, seed=999)
             with self.assertRaisesRegex(ValueError, "cached boards do not match"):
@@ -327,6 +335,94 @@ class EvalrawStreamingTests(unittest.TestCase):
 
             # Explicit overwrite=True schedules all 3 shards cleanly
             self.assertEqual(len(discover_shards([in_dir], out_dir, overwrite=True, expected_meta=meta_a)), 3)
+
+    def test_setup_katagomo_sm80_inline_edits_roundtrip_for_idempotent_rebuilds(self):
+        # Extract the two inline Python blocks from katagomo/setup_katagomo.sh (pre-patch normalize & sm_80 apply)
+        # and verify applying sm_80 edits then normalizing restores byte-exact post-SM120 source so
+        # `git apply --reverse --check katagomo-sm120-fastcuda.patch` succeeds on repeat sm_80 builds.
+        setup_text = (ROOT / "katagomo" / "setup_katagomo.sh").read_text(encoding="utf-8")
+        blocks: list[str] = []
+        pos = 0
+        while True:
+            start = setup_text.find("python3 - <<'PY'\n", pos)
+            if start == -1:
+                break
+            body_start = start + len("python3 - <<'PY'\n")
+            end = setup_text.find("\nPY\n", body_start)
+            self.assertNotEqual(end, -1)
+            blocks.append(setup_text[body_start:end])
+            pos = end + 4
+        self.assertGreaterEqual(len(blocks), 2, "Expected normalize and sm_80 inline python blocks in setup_katagomo.sh")
+        normalize_code, apply_sm80_code = blocks[0], blocks[1]
+
+        sample_cu = (
+            "__device__ __forceinline__ void mma_fp8_f16_16832(uint32_t d[2], const uint32_t a[4], const uint32_t b[2]) {\n"
+            "  asm volatile(\n"
+            '    "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\\n"\n'
+            '    : "+r"(d[0]), "+r"(d[1])\n'
+            '    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1])\n'
+            "  );\n"
+            "}\n"
+            "void chooseMicroB() {\n"
+            "    } else if (isSm120 && smCount == 170 && boardLen == 15 && totalB > 85 && (totalB % 85) == 0) {\n"
+            "      microB = 85;\n"
+            "      nChunks = totalB / 85;\n"
+            "    }\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            cu_path = Path(td) / "cpp" / "neuralnet" / "fastcuda_kernels.cu"
+            cu_path.parent.mkdir(parents=True)
+            cu_path.write_text(sample_cu, encoding="utf-8", newline="\n")
+
+            import os
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(td)
+                # 1st sm_80 apply mutates both sites
+                exec(compile(apply_sm80_code, "<sm80_apply>", "exec"), {})
+                mutated = cu_path.read_text(encoding="utf-8")
+                self.assertIn("__CUDA_ARCH__ >= 890", mutated)
+                self.assertIn("smCount == 108", mutated)
+
+                # Pre-patch normalize on 2nd run must restore byte-exact post-SM120 text
+                exec(compile(normalize_code, "<sm80_normalize>", "exec"), {})
+                restored = cu_path.read_text(encoding="utf-8")
+                self.assertEqual(restored, sample_cu)
+
+                # 2nd sm_80 apply succeeds cleanly and matches 1st sm_80 output identically
+                exec(compile(apply_sm80_code, "<sm80_apply_2>", "exec"), {})
+                self.assertEqual(cu_path.read_text(encoding="utf-8"), mutated)
+            finally:
+                os.chdir(old_cwd)
+
+    def test_verify_evalraw_stdio_timeout_bounds_blocking_read(self):
+        # Verify _run_evalraw_stdio kills a hung subprocess and raises TimeoutError promptly
+        hang_src = textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import time
+            time.sleep(30)
+            """
+        )
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            hang_bin = tdp / "hang_katago.py"
+            hang_bin.write_text(hang_src, encoding="utf-8")
+            hang_bin.chmod(hang_bin.stat().st_mode | stat.S_IEXEC)
+            if sys.platform == "win32":
+                shim = tdp / "hang_katago.cmd"
+                shim.write_text(f'@"{sys.executable}" "{hang_bin}" %*\r\n', encoding="utf-8")
+                exe = shim
+            else:
+                exe = hang_bin
+            cfg = tdp / "c.cfg"
+            cfg.write_text("", encoding="utf-8")
+            b, _ = make_synthetic_test_boards(n_random=2, seed=1)
+            with self.assertRaises(TimeoutError):
+                _run_evalraw_stdio(
+                    exe, tdp / "m.bin.gz", cfg, [b], [], {}, request_response=True, timeout_s=0.4
+                )
 
 
 if __name__ == "__main__":
