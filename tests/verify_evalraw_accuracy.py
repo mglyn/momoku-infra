@@ -24,6 +24,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 
 import numpy as np
 
@@ -183,6 +184,7 @@ def _run_evalraw_stdio(
     env: dict[str, str],
     *,
     request_response: bool = False,
+    timeout_s: float = 120.0,
 ) -> np.ndarray:
     cmd = [
         str(katago), "evalraw",
@@ -193,6 +195,25 @@ def _run_evalraw_stdio(
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    timed_out = threading.Event()
+
+    def _on_timeout() -> None:
+        timed_out.set()
+        try:
+            if sys.platform == "win32":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            proc.kill()
+        except Exception:
+            pass
+
+    timer = threading.Timer(timeout_s, _on_timeout)
+    timer.daemon = True
+    timer.start()
     outs = []
     try:
         if request_response:
@@ -225,10 +246,27 @@ def _run_evalraw_stdio(
                 raw = _read_exact_pipe(proc.stdout, n * OUT_FLOATS * 4)
                 outs.append(np.frombuffer(raw, dtype=np.float32).reshape(n, OUT_FLOATS).copy())
         err = proc.stderr.read().decode("utf-8", errors="replace")
-        rc = proc.wait(timeout=60)
+        rc = proc.wait(timeout=30)
+        if timed_out.is_set():
+            raise TimeoutError(f"evalraw -stdio timed out after {timeout_s:.1f}s:\n{err}")
         if rc != 0:
             raise RuntimeError(f"evalraw -stdio failed (rc={rc}):\n{err}")
+    except BaseException:
+        if timed_out.is_set():
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                pass
+            raise TimeoutError(f"evalraw -stdio timed out after {timeout_s:.1f}s (possible pipe/batch deadlock)")
+        raise
     finally:
+        timer.cancel()
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=10)
+            except Exception:
+                pass
         for pipe in (proc.stdin, proc.stdout, proc.stderr):
             try:
                 if pipe is not None and not pipe.closed:

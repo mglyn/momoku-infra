@@ -120,14 +120,21 @@ def build_teacher_meta(
     symmetries: int,
     use_vcf: int,
     shortcircuit: bool = True,
+    fastcuda_mode: str | None = None,
 ) -> dict[str, Any]:
     """Build provenance metadata binding cached teacher labels to model & inference settings."""
+    mode = (
+        fastcuda_mode
+        if fastcuda_mode is not None
+        else os.environ.get("KATAGO_FASTCUDA_MODE", "")
+    ).strip()
     return {
         "schema_version": TEACHER_CACHE_SCHEMA_VERSION,
         "model_sha256": compute_file_sha256(Path(model_path)),
         "symmetries": int(symmetries),
         "vcf": int(use_vcf),
         "shortcircuit": bool(shortcircuit),
+        "fastcuda_mode": mode,
     }
 
 
@@ -191,7 +198,7 @@ def _check_cached_shard(
                     f"expected={TEACHER_CACHE_SCHEMA_VERSION!r}"
                 )
             if expected_meta is not None:
-                for field in ("model_sha256", "symmetries", "vcf", "shortcircuit"):
+                for field in ("model_sha256", "symmetries", "vcf", "shortcircuit", "fastcuda_mode"):
                     if field in expected_meta and meta.get(field) != expected_meta[field]:
                         raise ValueError(
                             f"provenance mismatch on {field!r}: "
@@ -357,11 +364,17 @@ def run_streaming_label(
         seen_dsts.add(dst_r)
 
     if teacher_meta is None:
+        eff_mode = (
+            extra_env["KATAGO_FASTCUDA_MODE"]
+            if (extra_env and "KATAGO_FASTCUDA_MODE" in extra_env)
+            else os.environ.get("KATAGO_FASTCUDA_MODE", "")
+        )
         teacher_meta = build_teacher_meta(
             model_path=model_path,
             symmetries=symmetries,
             use_vcf=use_vcf,
             shortcircuit=not no_shortcircuit,
+            fastcuda_mode=eff_mode,
         )
 
     with tempfile.NamedTemporaryFile("w", suffix=".cfg", delete=False, encoding="utf-8") as cf:

@@ -21,6 +21,35 @@ cd "$KATAGOMO_DIR"
 git fetch origin || true
 git checkout "$KATAGOMO_COMMIT"
 
+# If this checkout previously ran an SM 8.0 (A100) build, strip ONLY the two known inline SM 8.0
+# edits from fastcuda_kernels.cu before patch verification so reverse-check stays idempotent on
+# repeat sm_80 builds and sm_80 <-> sm_120a rebuilds (while still failing closed on real conflicts).
+if [ -f "cpp/neuralnet/fastcuda_kernels.cu" ]; then
+  python3 - <<'PY'
+p = "cpp/neuralnet/fastcuda_kernels.cu"
+with open(p, "r", encoding="utf-8") as f:
+    src = f.read()
+orig = src
+
+sm80_branch = '\n    } else if (!isSm120 && smCount == 108 && boardLen == 15 && totalB > 54 && (totalB % 54) == 0) {\n      microB = 54;\n      nChunks = totalB / 54;'
+if sm80_branch in src:
+    src = src.replace(sm80_branch, "", 1)
+
+fp8_open = '__device__ __forceinline__ void mma_fp8_f16_16832(uint32_t d[2], const uint32_t a[4], const uint32_t b[2]) {\n#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)\n  asm volatile('
+fp8_orig = '__device__ __forceinline__ void mma_fp8_f16_16832(uint32_t d[2], const uint32_t a[4], const uint32_t b[2]) {\n  asm volatile('
+if fp8_open in src:
+    idx = src.find(fp8_open)
+    end_guard = src.find('\n#else\n  d[0] = d[1] = 0;\n#endif\n}', idx)
+    if end_guard != -1:
+        src = src[:idx] + fp8_orig + src[idx + len(fp8_open):end_guard] + '\n}' + src[end_guard + len('\n#else\n  d[0] = d[1] = 0;\n#endif\n}'):]
+
+if src != orig:
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(src)
+    print("Normalized prior SM 8.0 inline edits in fastcuda_kernels.cu before patch check.")
+PY
+fi
+
 # Apply SM120 FASTCUDA & streaming evalraw patches (fail closed on missing patch or conflict)
 for pfile in \
   "$REPO_ROOT/patches/katagomo-sm120-fastcuda.patch" \
