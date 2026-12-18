@@ -1,0 +1,960 @@
+diff --git a/cpp/CMakeLists.txt b/cpp/CMakeLists.txt
+--- a/cpp/CMakeLists.txt
++++ b/cpp/CMakeLists.txt
+@@ -974,6 +974,7 @@ add_executable(katago
+   command/benchmark.cpp
+   command/contribute.cpp
+   command/evalsgf.cpp
++  command/evalraw.cpp
+   command/gatekeeper.cpp
+   command/genbook.cpp
+   command/gputest.cpp
+diff --git a/cpp/main.cpp b/cpp/main.cpp
+--- a/cpp/main.cpp
++++ b/cpp/main.cpp
+@@ -84,6 +84,8 @@ static int handleSubcommand(const string& subcommand, const vector<string>& args
+     return MainCmds::contribute(subArgs);
+   if(subcommand == "evalsgf")
+     return MainCmds::evalsgf(subArgs);
++  if(subcommand == "evalraw")
++    return MainCmds::evalraw(subArgs);
+   else if(subcommand == "gatekeeper")
+     return MainCmds::gatekeeper(subArgs);
+   else if(subcommand == "genconfig")
+diff --git a/cpp/main.h b/cpp/main.h
+--- a/cpp/main.h
++++ b/cpp/main.h
+@@ -11,6 +11,7 @@ namespace MainCmds {
+ #endif
+   int contribute(const std::vector<std::string>& args);
+   int evalsgf(const std::vector<std::string>& args);
++  int evalraw(const std::vector<std::string>& args);
+   int gatekeeper(const std::vector<std::string>& args);
+   int genconfig(const std::vector<std::string>& args, const std::string& firstCommand);
+   int gtp(const std::vector<std::string>& args);
+diff --git a/cpp/command/evalraw.cpp b/cpp/command/evalraw.cpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/command/evalraw.cpp
+@@ -0,0 +1,921 @@
++#include "../core/global.h"
++#include "../core/config_parser.h"
++#include "../core/logger.h"
++#include "../core/timer.h"
++#include "../game/board.h"
++#include "../game/boardhistory.h"
++#include "../game/gamelogic.h"
++#include "../game/rules.h"
++#include "../neuralnet/modelversion.h"
++#include "../neuralnet/nneval.h"
++#include "../neuralnet/nninputs.h"
++#include "../neuralnet/nninterface.h"
++#include "../command/commandline.h"
++#include "../main.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <deque>
++#include <exception>
++#include <fstream>
++#include <iostream>
++#include <memory>
++#include <mutex>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++using namespace std;
++
++namespace {
++
++constexpr int kBoardSize = 15;
++constexpr int kHW = kBoardSize * kBoardSize;
++constexpr int kPolicySize = kHW + 1;
++constexpr size_t kInBytesPerBoard = 58;    // 29B own + 29B opp (big-endian packbits)
++constexpr size_t kOutFloatsPerBoard = 228; // W, L, D, policy[225]
++
++struct SpinLock {
++  atomic_flag flag = ATOMIC_FLAG_INIT;
++  inline void lock() noexcept {
++    while(flag.test_and_set(memory_order_acquire)) {
++#if defined(__x86_64__) || defined(_M_X64)
++      __builtin_ia32_pause();
++#endif
++    }
++  }
++  inline void unlock() noexcept { flag.clear(memory_order_release); }
++};
++
++struct EvalJob {
++  size_t jobId = 0;
++  string inPath;
++  string outPath;
++  size_t numRows = 0;
++  vector<uint8_t> inBuf;
++  vector<float> outBuf;
++  atomic<size_t> nextRow{0};
++  atomic<size_t> remainingRows{0};
++  atomic<size_t> shortCircuitedRows{0};
++  atomic<size_t> nnEvalsRun{0};
++  double startSec = 0.0;
++};
++
++struct PreparedBoard {
++  EvalJob* job = nullptr;
++  size_t rowIdx = 0;
++  const uint8_t* ownBits = nullptr;
++  const uint8_t* oppBits = nullptr;
++  Color winner = C_WALL;
++  bool isLegal[kPolicySize];
++  int legalCount = 0;
++  int numSyms = 8;
++
++  vector<float> rowSpatial;
++  vector<float> rowGlobal;
++
++  SpinLock accumLock;
++  double sumW = 0.0;
++  double sumL = 0.0;
++  double sumD = 0.0;
++  double sumPol[kHW];
++  atomic<int> remainingSyms{0};
++
++  PreparedBoard(int spatialLen, int globalLen)
++    : rowSpatial((size_t)spatialLen, 0.0f), rowGlobal((size_t)globalLen, 0.0f) {
++    memset(isLegal, 0, sizeof(isLegal));
++    memset(sumPol, 0, sizeof(sumPol));
++  }
++};
++
++struct EvalSlot {
++  PreparedBoard* board = nullptr;
++  int sym = 0;
++};
++
++class BoardPool {
++ public:
++  BoardPool(size_t capacity, int spatialLen, int globalLen) {
++    storage_.reserve(capacity);
++    freeList_.reserve(capacity);
++    for(size_t i = 0; i < capacity; i++) {
++      storage_.push_back(make_unique<PreparedBoard>(spatialLen, globalLen));
++      freeList_.push_back(storage_.back().get());
++    }
++  }
++
++  PreparedBoard* acquire(const atomic<bool>& aborted) {
++    unique_lock<mutex> lk(mu_);
++    cv_.wait(lk, [&]() { return !freeList_.empty() || aborted.load(memory_order_acquire); });
++    if(aborted.load(memory_order_acquire)) return nullptr;
++    PreparedBoard* pb = freeList_.back();
++    freeList_.pop_back();
++    return pb;
++  }
++
++  void release(PreparedBoard* pb) {
++    {
++      lock_guard<mutex> lk(mu_);
++      freeList_.push_back(pb);
++    }
++    cv_.notify_one();
++  }
++
++  void notifyAll() { cv_.notify_all(); }
++
++ private:
++  vector<unique_ptr<PreparedBoard>> storage_;
++  vector<PreparedBoard*> freeList_;
++  mutex mu_;
++  condition_variable cv_;
++};
++
++static inline void finalizeBoardOutput(PreparedBoard* pb) {
++  float* dst = pb->job->outBuf.data() + pb->rowIdx * kOutFloatsPerBoard;
++  const double invS = 1.0 / (double)pb->numSyms;
++  double w = pb->sumW * invS;
++  double l = pb->sumL * invS;
++  double d = pb->sumD * invS;
++  double ws = w + l + d;
++  if(ws > 1e-9) {
++    w /= ws;
++    l /= ws;
++    d /= ws;
++  }
++  dst[0] = (float)w;
++  dst[1] = (float)l;
++  dst[2] = (float)d;
++
++  double pSum = 0.0;
++  for(int cell = 0; cell < kHW; cell++) {
++    const uint8_t mask = (uint8_t)(1u << (7 - (cell & 7)));
++    const int byteIdx = cell >> 3;
++    if((pb->ownBits[byteIdx] & mask) || (pb->oppBits[byteIdx] & mask)) {
++      pb->sumPol[cell] = 0.0;
++    } else {
++      pSum += pb->sumPol[cell];
++    }
++  }
++  if(pSum > 1e-12) {
++    const double invP = 1.0 / pSum;
++    for(int cell = 0; cell < kHW; cell++) {
++      dst[3 + cell] = (float)(pb->sumPol[cell] * invP);
++    }
++  } else {
++    memset(dst + 3, 0, kHW * sizeof(float));
++  }
++}
++
++static bool readExact(istream& is, void* dst, size_t bytes) {
++  is.read(reinterpret_cast<char*>(dst), (streamsize)bytes);
++  return (size_t)is.gcount() == bytes;
++}
++
++static bool writeExact(ostream& os, const void* src, size_t bytes) {
++  os.write(reinterpret_cast<const char*>(src), (streamsize)bytes);
++  return (bool)os;
++}
++
++}  // namespace
++
++int MainCmds::evalraw(const vector<string>& args) {
++  Board::initHash();
++
++  ConfigParser cfg;
++  string modelFile;
++  string inFile;
++  string outFile;
++  string manifestFile;
++  bool stdioMode = false;
++  int numSyms = 8;
++  int numThreads = 0;
++  int useVCF = 1;
++  int batchSizeOverride = 0;
++  int streamsOverride = 0;
++  bool noShortCircuit = false;
++
++  try {
++    KataGoCommandLine cmd(
++      "High-throughput direct-engine streaming pure-NN teacher evaluator for 15x15 Freestyle packed boards."
++    );
++    cmd.addConfigFileArg("", "");
++    cmd.addModelFileArg();
++    cmd.addOverrideConfigArg();
++
++    TCLAP::ValueArg<string> inArg("", "in", "Input binary file: N * 58 bytes (own[29] + opp[29] big-endian packbits)", false, "", "FILE");
++    TCLAP::ValueArg<string> outArg("", "out", "Output binary file: N * 228 float32 (W, L, D, policy[225])", false, "", "FILE");
++    TCLAP::ValueArg<string> manifestArg("", "manifest", "Persistent multi-shard TSV manifest (<in_bin>\\t<out_bin> per line)", false, "", "FILE");
++    TCLAP::SwitchArg stdioArg("", "stdio", "Persistent framed binary streaming over stdin/stdout (uint64 N + N*58B -> uint64 N + N*228 f32)", false);
++    TCLAP::ValueArg<int> symArg("", "symmetries", "Number of D4 symmetries to average (1..8, default 8)", false, 8, "INT");
++    TCLAP::ValueArg<int> thrArg("", "threads", "CPU feature producer threads (0=auto, clamped <=32)", false, 0, "INT");
++    TCLAP::ValueArg<int> vcfArg("", "vcf", "Use VCF input features (1=yes, 0=no, default 1)", false, 1, "INT");
++    TCLAP::ValueArg<int> bsArg("", "batch-size", "Override nnMaxBatchSize (0=use cfg or 170)", false, 0, "INT");
++    TCLAP::ValueArg<int> stArg("", "streams", "Override numNNServerThreadsPerModel (0=use cfg or 2)", false, 0, "INT");
++    TCLAP::SwitchArg noScArg("", "no-shortcircuit", "Disable exact tactical 1-move short-circuit (debug/parity)", false);
++    cmd.add(inArg);
++    cmd.add(outArg);
++    cmd.add(manifestArg);
++    cmd.add(stdioArg);
++    cmd.add(symArg);
++    cmd.add(thrArg);
++    cmd.add(vcfArg);
++    cmd.add(bsArg);
++    cmd.add(stArg);
++    cmd.add(noScArg);
++    cmd.parseArgs(args);
++
++    modelFile = cmd.getModelFile();
++    inFile = inArg.getValue();
++    outFile = outArg.getValue();
++    manifestFile = manifestArg.getValue();
++    stdioMode = stdioArg.getValue();
++    numSyms = symArg.getValue();
++    numThreads = thrArg.getValue();
++    useVCF = vcfArg.getValue();
++    batchSizeOverride = bsArg.getValue();
++    streamsOverride = stArg.getValue();
++    noShortCircuit = noScArg.getValue();
++    cmd.getConfig(cfg);
++  } catch(TCLAP::ArgException& e) {
++    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
++    return 1;
++  }
++
++  if(numSyms < 1 || numSyms > 8) {
++    cerr << "Error: --symmetries must be in 1..8" << endl;
++    return 1;
++  }
++
++  vector<pair<string, string>> fileTasks;
++  if(stdioMode) {
++    if(!inFile.empty() || !outFile.empty() || !manifestFile.empty()) {
++      cerr << "Error: --stdio cannot be combined with --in/--out/--manifest" << endl;
++      return 1;
++    }
++  } else if(!manifestFile.empty()) {
++    ifstream mf(manifestFile);
++    if(!mf) {
++      cerr << "Error: cannot open manifest " << manifestFile << endl;
++      return 1;
++    }
++    string line;
++    while(getline(mf, line)) {
++      while(!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' '))
++        line.pop_back();
++      if(line.empty() || line[0] == '#') continue;
++      size_t tab = line.find('\t');
++      if(tab == string::npos) tab = line.find(' ');
++      if(tab == string::npos) {
++        cerr << "Error: malformed manifest line: " << line << endl;
++        return 1;
++      }
++      string inp = line.substr(0, tab);
++      size_t p2 = tab + 1;
++      while(p2 < line.size() && (line[p2] == '\t' || line[p2] == ' ')) p2++;
++      string outp = line.substr(p2);
++      if(inp.empty() || outp.empty()) {
++        cerr << "Error: malformed manifest line: " << line << endl;
++        return 1;
++      }
++      fileTasks.emplace_back(inp, outp);
++    }
++    if(fileTasks.empty()) {
++      cerr << "Error: manifest " << manifestFile << " has no tasks" << endl;
++      return 1;
++    }
++  } else {
++    if(inFile.empty() || outFile.empty()) {
++      cerr << "Error: specify --in and --out, or --manifest, or --stdio" << endl;
++      return 1;
++    }
++    fileTasks.emplace_back(inFile, outFile);
++  }
++
++  const int cfgBatchSize = cfg.contains("nnMaxBatchSize") ? cfg.getInt("nnMaxBatchSize", 1, 4096) : 170;
++  const int cfgStreams = cfg.contains("numNNServerThreadsPerModel") ? cfg.getInt("numNNServerThreadsPerModel", 1, 16) : 2;
++  const int gpuIdx = cfg.contains("cudaGpuToUse") ? cfg.getInt("cudaGpuToUse", -1, 64) : 0;
++  const int batchSize = (batchSizeOverride > 0) ? batchSizeOverride : cfgBatchSize;
++  const int numStreams = (streamsOverride > 0) ? streamsOverride : cfgStreams;
++
++  const int hwThreads = (int)max(1u, thread::hardware_concurrency());
++  const int producerThreads = (numThreads > 0)
++    ? min(numThreads, min(32, max(4, hwThreads)))
++    : min(16, max(4, hwThreads / 2));
++
++  // Direct NeuralNet initialization (zero NNEvaluator mutex/condvar/cache/heap overhead!)
++  Logger logger(&cfg, false, false, false, false);
++  NeuralNet::globalInitialize();
++  LoadedModel* loadedModel = NeuralNet::loadModelFile(modelFile, "");
++  const int modelVersion = NeuralNet::getModelVersion(loadedModel);
++  const int inputsVersion = NNModelVersion::getInputsVersion(modelVersion);
++  const int numSpatialFeatures = NNModelVersion::getNumSpatialFeatures(modelVersion);
++  const int numGlobalFeatures = NNModelVersion::getNumGlobalFeatures(modelVersion);
++  const int spatialLen = numSpatialFeatures * kHW;
++  const bool inputsUseNHWC = true;
++
++  vector<int> gpuIdxs(numStreams, gpuIdx);
++  ComputeContext* computeCtx = NeuralNet::createComputeContext(
++    gpuIdxs,
++    &logger,
++    kBoardSize,
++    kBoardSize,
++    "",
++    "",
++    false,
++    enabled_t::Auto,
++    enabled_t::Auto,
++    false,
++    loadedModel
++  );
++
++  // Pre-initialize all GPU ComputeHandles + pinned InputBuffers before timed loop
++  // so CUDA autotune cost is paid strictly once per process.
++  vector<ComputeHandle*> handles(numStreams, nullptr);
++  vector<InputBuffers*> inputBufsList(numStreams, nullptr);
++  for(int s = 0; s < numStreams; s++) {
++    handles[s] = NeuralNet::createComputeHandle(
++      computeCtx,
++      loadedModel,
++      &logger,
++      batchSize,
++      true,  // requireExactNNLen = true (15x15 exact, zero mask overhead)
++      inputsUseNHWC,
++      gpuIdx,
++      s,
++      numStreams
++    );
++    inputBufsList[s] = NeuralNet::createInputBuffers(loadedModel, batchSize, kBoardSize, kBoardSize);
++  }
++
++  const Rules rules(Rules::BASICRULE_FREESTYLE, 0, false, 0);
++  const size_t poolCapacity = (size_t)max(1024, (batchSize * numStreams * 4) / max(1, numSyms) + 256);
++  BoardPool boardPool(poolCapacity, spatialLen, numGlobalFeatures);
++
++  // Shared pipeline queues
++  constexpr size_t kMaxInflightJobs = 3;
++  mutex jobMu;
++  condition_variable jobCv;
++  deque<shared_ptr<EvalJob>> activeJobs;
++  bool readerDone = false;
++
++  mutex slotMu;
++  condition_variable slotNotEmptyCv;
++  condition_variable slotNotFullCv;
++  deque<EvalSlot> slotQueue;
++  const size_t maxSlotQueue = (size_t)batchSize * (size_t)numStreams * 6;
++  bool producersDone = false;
++
++  mutex writeMu;
++  condition_variable writeCv;
++  deque<shared_ptr<EvalJob>> completedQueue;
++  size_t nextWriteJobId = 0;
++  vector<shared_ptr<EvalJob>> pendingWriteReorder;
++
++  atomic<bool> aborted{false};
++  mutex errMu;
++  exception_ptr firstError = nullptr;
++  auto recordError = [&](exception_ptr ep) {
++    {
++      lock_guard<mutex> lk(errMu);
++      if(!firstError) firstError = ep;
++    }
++    aborted.store(true, memory_order_release);
++    boardPool.notifyAll();
++    jobCv.notify_all();
++    slotNotEmptyCv.notify_all();
++    slotNotFullCv.notify_all();
++    writeCv.notify_all();
++  };
++
++  ClockTimer totalTimer;
++  atomic<size_t> grandTotalRows{0};
++  atomic<size_t> grandTotalNnEvals{0};
++  atomic<size_t> grandTotalShortCircuit{0};
++  atomic<size_t> grandTotalBatches{0};
++
++  auto notifyJobFinished = [&](EvalJob* jobRaw) {
++    lock_guard<mutex> wlk(writeMu);
++    shared_ptr<EvalJob> donePtr;
++    {
++      lock_guard<mutex> jlk(jobMu);
++      for(auto it = activeJobs.begin(); it != activeJobs.end(); ++it) {
++        if(it->get() == jobRaw) {
++          donePtr = *it;
++          activeJobs.erase(it);
++          break;
++        }
++      }
++    }
++    jobCv.notify_all();
++    if(donePtr) {
++      pendingWriteReorder.push_back(std::move(donePtr));
++      while(true) {
++        bool moved = false;
++        for(auto it = pendingWriteReorder.begin(); it != pendingWriteReorder.end(); ++it) {
++          if((*it)->jobId == nextWriteJobId) {
++            completedQueue.push_back(std::move(*it));
++            pendingWriteReorder.erase(it);
++            nextWriteJobId++;
++            moved = true;
++            break;
++          }
++        }
++        if(!moved) break;
++      }
++      writeCv.notify_all();
++    }
++  };
++
++  // Stage 1: Async Input Reader Thread (prefetches next shard / stdin frame while GPU works)
++  thread readerThread([&]() {
++    try {
++      size_t jid = 0;
++      if(stdioMode) {
++        while(!aborted.load(memory_order_acquire)) {
++          uint64_t nRows64 = 0;
++          if(!readExact(cin, &nRows64, sizeof(nRows64))) break;
++          if(nRows64 == 0) break;
++          auto job = make_shared<EvalJob>();
++          job->jobId = jid++;
++          job->numRows = (size_t)nRows64;
++          job->inBuf.resize(job->numRows * kInBytesPerBoard);
++          if(!readExact(cin, job->inBuf.data(), job->inBuf.size()))
++            throw runtime_error("Truncated stdin frame in --stdio mode");
++          job->outBuf.assign(job->numRows * kOutFloatsPerBoard, 0.0f);
++          job->remainingRows.store(job->numRows, memory_order_relaxed);
++          job->startSec = totalTimer.getSeconds();
++
++          unique_lock<mutex> lk(jobMu);
++          jobCv.wait(lk, [&]() { return activeJobs.size() < kMaxInflightJobs || aborted.load(memory_order_acquire); });
++          if(aborted.load(memory_order_acquire)) break;
++          activeJobs.push_back(std::move(job));
++          lk.unlock();
++          jobCv.notify_all();
++        }
++      } else {
++        for(const auto& kv : fileTasks) {
++          if(aborted.load(memory_order_acquire)) break;
++          ifstream fin(kv.first, ios::binary | ios::ate);
++          if(!fin) throw runtime_error("Cannot open input file: " + kv.first);
++          const size_t fileBytes = (size_t)fin.tellg();
++          if(fileBytes == 0 || fileBytes % kInBytesPerBoard != 0)
++            throw runtime_error("Input size " + to_string(fileBytes) + " is not a positive multiple of 58 bytes: " + kv.first);
++          auto job = make_shared<EvalJob>();
++          job->jobId = jid++;
++          job->inPath = kv.first;
++          job->outPath = kv.second;
++          job->numRows = fileBytes / kInBytesPerBoard;
++          job->inBuf.resize(fileBytes);
++          fin.seekg(0);
++          if(!readExact(fin, job->inBuf.data(), fileBytes))
++            throw runtime_error("Failed reading input file: " + kv.first);
++          fin.close();
++          job->outBuf.assign(job->numRows * kOutFloatsPerBoard, 0.0f);
++          job->remainingRows.store(job->numRows, memory_order_relaxed);
++          job->startSec = totalTimer.getSeconds();
++
++          unique_lock<mutex> lk(jobMu);
++          jobCv.wait(lk, [&]() { return activeJobs.size() < kMaxInflightJobs || aborted.load(memory_order_acquire); });
++          if(aborted.load(memory_order_acquire)) break;
++          activeJobs.push_back(std::move(job));
++          lk.unlock();
++          jobCv.notify_all();
++        }
++      }
++      {
++        lock_guard<mutex> lk(jobMu);
++        readerDone = true;
++      }
++      jobCv.notify_all();
++    } catch(...) {
++      recordError(current_exception());
++    }
++  });
++
++  // Stage 2: CPU Feature Producer Pool (Board + VCF + 1x fillRow per board; exact tactical short-circuit)
++  atomic<int> activeProducers{producerThreads};
++  vector<thread> prodThreads;
++  prodThreads.reserve(producerThreads);
++  for(int t = 0; t < producerThreads; t++) {
++    prodThreads.emplace_back([&]() {
++      try {
++        vector<EvalSlot> localSlots;
++        localSlots.reserve((size_t)numSyms * 16);
++
++        while(!aborted.load(memory_order_acquire)) {
++          shared_ptr<EvalJob> curJob;
++          size_t startRow = 0, endRow = 0;
++          {
++            unique_lock<mutex> lk(jobMu);
++            jobCv.wait(lk, [&]() {
++              if(aborted.load(memory_order_acquire)) return true;
++              for(const auto& j : activeJobs) {
++                if(j->nextRow.load(memory_order_relaxed) < j->numRows) return true;
++              }
++              return readerDone;
++            });
++            if(aborted.load(memory_order_acquire)) break;
++            for(const auto& j : activeJobs) {
++              size_t s = j->nextRow.fetch_add(16, memory_order_relaxed);
++              if(s < j->numRows) {
++                curJob = j;
++                startRow = s;
++                endRow = min(j->numRows, s + 16);
++                break;
++              }
++            }
++            if(!curJob) {
++              if(readerDone) break;
++              continue;
++            }
++          }
++
++          localSlots.clear();
++          size_t scCount = 0;
++
++          for(size_t idx = startRow; idx < endRow; idx++) {
++            if(aborted.load(memory_order_acquire)) break;
++            const uint8_t* ownBits = curJob->inBuf.data() + idx * kInBytesPerBoard;
++            const uint8_t* oppBits = ownBits + 29;
++
++            Board board(kBoardSize, kBoardSize);
++            for(int cell = 0; cell < kHW; cell++) {
++              const uint8_t mask = (uint8_t)(1u << (7 - (cell & 7)));
++              const int byteIdx = cell >> 3;
++              const bool isOwn = (ownBits[byteIdx] & mask) != 0;
++              const bool isOpp = (oppBits[byteIdx] & mask) != 0;
++              if(isOwn || isOpp) {
++                board.setStone(Location::getLoc(cell % kBoardSize, cell / kBoardSize, kBoardSize), isOwn ? C_WHITE : C_BLACK);
++              }
++            }
++            BoardHistory hist(board, P_WHITE, rules);
++
++            MiscNNInputParams params;
++            params.useVCFInput = (useVCF != 0);
++            params.useForbiddenInput = false;
++            params.useHistoryInput = false;
++            params.resultsBeforeNN.init(board, hist, P_WHITE, params.useVCFInput);
++
++            const GameLogic::ResultsBeforeNN& rbn = params.resultsBeforeNN;
++
++            // Exact tactical 1-move short-circuit: mathematically 100% identical to running 8 NN evals
++            if(
++              !noShortCircuit &&
++              (rbn.winner == P_WHITE || rbn.winner == P_BLACK) &&
++              rbn.myOnlyLoc != Board::NULL_LOC &&
++              rbn.myOnlyLoc != Board::PASS_LOC
++            ) {
++              const int onlyPos = NNPos::locToPos(rbn.myOnlyLoc, kBoardSize, kBoardSize, kBoardSize);
++              float* dst = curJob->outBuf.data() + idx * kOutFloatsPerBoard;
++              dst[0] = (rbn.winner == P_WHITE) ? 1.0f : 0.0f;
++              dst[1] = (rbn.winner == P_BLACK) ? 1.0f : 0.0f;
++              dst[2] = 0.0f;
++              memset(dst + 3, 0, kHW * sizeof(float));
++              if(onlyPos >= 0 && onlyPos < kHW) dst[3 + onlyPos] = 1.0f;
++              scCount++;
++              if(curJob->remainingRows.fetch_sub(1, memory_order_acq_rel) == 1) {
++                notifyJobFinished(curJob.get());
++              }
++              continue;
++            }
++
++            PreparedBoard* pb = boardPool.acquire(aborted);
++            if(!pb) break;
++            pb->job = curJob.get();
++            pb->rowIdx = idx;
++            pb->ownBits = ownBits;
++            pb->oppBits = oppBits;
++            pb->winner = rbn.winner;
++            pb->numSyms = numSyms;
++            pb->sumW = 0.0;
++            pb->sumL = 0.0;
++            pb->sumD = 0.0;
++            memset(pb->sumPol, 0, sizeof(pb->sumPol));
++            pb->remainingSyms.store(numSyms, memory_order_relaxed);
++
++            int legalCount = 0;
++            if(rbn.myOnlyLoc == Board::NULL_LOC) {
++              for(int i = 0; i < kPolicySize; i++) {
++                Loc loc = NNPos::posToLoc(i, kBoardSize, kBoardSize, kBoardSize, kBoardSize);
++                bool leg = hist.isLegal(board, loc, P_WHITE);
++                pb->isLegal[i] = leg;
++                legalCount += (int)leg;
++              }
++            } else {
++              memset(pb->isLegal, 0, sizeof(pb->isLegal));
++              int op = NNPos::locToPos(rbn.myOnlyLoc, kBoardSize, kBoardSize, kBoardSize);
++              pb->isLegal[op] = true;
++              legalCount = 1;
++              if(rbn.winner != P_WHITE && rbn.myOnlyLoc == Board::PASS_LOC) {
++                int pp = NNPos::locToPos(Board::PASS_LOC, kBoardSize, kBoardSize, kBoardSize);
++                if(!pb->isLegal[pp]) { pb->isLegal[pp] = true; legalCount++; }
++              }
++            }
++            pb->legalCount = max(1, legalCount);
++
++            // Compute spatial + global features ONLY ONCE per board (reused across all numSyms!)
++            if(inputsVersion == 7)
++              NNInputs::fillRowV7(board, hist, P_WHITE, params, kBoardSize, kBoardSize, inputsUseNHWC, pb->rowSpatial.data(), pb->rowGlobal.data());
++            else if(inputsVersion == 101)
++              NNInputs::fillRowV101(board, hist, P_WHITE, params, kBoardSize, kBoardSize, inputsUseNHWC, pb->rowSpatial.data(), pb->rowGlobal.data());
++            else if(inputsVersion == 102)
++              NNInputs::fillRowV102(board, hist, P_WHITE, params, kBoardSize, kBoardSize, inputsUseNHWC, pb->rowSpatial.data(), pb->rowGlobal.data());
++            else
++              throw runtime_error("Unsupported inputsVersion: " + to_string(inputsVersion));
++
++            for(int s = 0; s < numSyms; s++) {
++              localSlots.push_back(EvalSlot{pb, s});
++            }
++          }
++
++          if(scCount > 0) {
++            curJob->shortCircuitedRows.fetch_add(scCount, memory_order_relaxed);
++            grandTotalShortCircuit.fetch_add(scCount, memory_order_relaxed);
++          }
++
++          if(!localSlots.empty() && !aborted.load(memory_order_acquire)) {
++            unique_lock<mutex> slk(slotMu);
++            slotNotFullCv.wait(slk, [&]() {
++              return slotQueue.size() <= maxSlotQueue || aborted.load(memory_order_acquire);
++            });
++            if(!aborted.load(memory_order_acquire)) {
++              for(const auto& sl : localSlots) slotQueue.push_back(sl);
++            }
++            slk.unlock();
++            slotNotEmptyCv.notify_all();
++          }
++        }
++      } catch(...) {
++        recordError(current_exception());
++      }
++      if(activeProducers.fetch_sub(1, memory_order_acq_rel) == 1) {
++        {
++          lock_guard<mutex> slk(slotMu);
++          producersDone = true;
++        }
++        slotNotEmptyCv.notify_all();
++      }
++    });
++  }
++
++  // Stage 3: GPU Consumer Threads (strictly 100% full B/B batches via direct NeuralNet::getOutput)
++  vector<thread> gpuThreads;
++  gpuThreads.reserve(numStreams);
++  for(int s = 0; s < numStreams; s++) {
++    gpuThreads.emplace_back([&, s]() {
++      try {
++        ComputeHandle* handle = handles[s];
++        InputBuffers* inBufs = inputBufsList[s];
++
++        vector<unique_ptr<NNResultBuf>> rowBufObjs(batchSize);
++        vector<NNResultBuf*> rowPtrs(batchSize, nullptr);
++        vector<NNOutput> outObjs(batchSize);
++        vector<NNOutput*> outPtrs(batchSize, nullptr);
++        for(int i = 0; i < batchSize; i++) {
++          rowBufObjs[i] = make_unique<NNResultBuf>();
++          rowBufObjs[i]->boardXSizeForServer = kBoardSize;
++          rowBufObjs[i]->boardYSizeForServer = kBoardSize;
++          rowBufObjs[i]->rowSpatialSize = spatialLen;
++          rowBufObjs[i]->rowGlobalSize = numGlobalFeatures;
++          rowPtrs[i] = rowBufObjs[i].get();
++          outObjs[i].nnXLen = kBoardSize;
++          outObjs[i].nnYLen = kBoardSize;
++          outPtrs[i] = &outObjs[i];
++        }
++        vector<float> policyBuf((size_t)batchSize * (size_t)NNPos::MAX_NN_POLICY_SIZE, 0.0f);
++        vector<EvalSlot> batchSlots;
++        batchSlots.reserve(batchSize);
++
++        while(!aborted.load(memory_order_acquire)) {
++          batchSlots.clear();
++          {
++            unique_lock<mutex> slk(slotMu);
++            slotNotEmptyCv.wait(slk, [&]() {
++              return (int)slotQueue.size() >= batchSize ||
++                     (producersDone && !slotQueue.empty()) ||
++                     producersDone ||
++                     aborted.load(memory_order_acquire);
++            });
++            if(aborted.load(memory_order_acquire)) break;
++            if(slotQueue.empty()) {
++              if(producersDone) break;
++              continue;
++            }
++            const int take = min(batchSize, (int)slotQueue.size());
++            for(int i = 0; i < take; i++) {
++              batchSlots.push_back(slotQueue.front());
++              slotQueue.pop_front();
++            }
++          }
++          slotNotFullCv.notify_all();
++
++          const int filled = (int)batchSlots.size();
++          for(int i = 0; i < filled; i++) {
++            PreparedBoard* pb = batchSlots[i].board;
++            rowBufObjs[i]->rowSpatial = pb->rowSpatial.data();
++            rowBufObjs[i]->rowGlobal = pb->rowGlobal.data();
++            rowBufObjs[i]->symmetry = batchSlots[i].sym;
++          }
++
++          vector<NNOutput*> activeOuts(outPtrs.begin(), outPtrs.begin() + filled);
++          NeuralNet::getOutput(handle, inBufs, filled, rowPtrs.data(), activeOuts, policyBuf.data());
++
++          // Clear non-owning pointers immediately so NNResultBuf destructor never double-frees
++          for(int i = 0; i < filled; i++) {
++            rowBufObjs[i]->rowSpatial = nullptr;
++            rowBufObjs[i]->rowGlobal = nullptr;
++          }
++
++          grandTotalBatches.fetch_add(1, memory_order_relaxed);
++          grandTotalNnEvals.fetch_add((size_t)filled, memory_order_relaxed);
++
++          // Post-process & accumulate contiguous runs belonging to the same PreparedBoard
++          int i = 0;
++          while(i < filled) {
++            PreparedBoard* pb = batchSlots[i].board;
++            double locW = 0.0, locL = 0.0, locD = 0.0;
++            double locPol[kHW];
++            memset(locPol, 0, sizeof(locPol));
++            int runLen = 0;
++
++            while(i + runLen < filled && batchSlots[i + runLen].board == pb) {
++              const int r = i + runLen;
++              const NNOutput& o = outObjs[r];
++
++              // Value softmax (exact match with nneval.cpp)
++              double winProb, lossProb, noResultProb;
++              if(pb->winner == P_WHITE) {
++                winProb = 1.0; lossProb = 0.0; noResultProb = 0.0;
++              } else if(pb->winner == P_BLACK) {
++                winProb = 0.0; lossProb = 1.0; noResultProb = 0.0;
++              } else {
++                double wl = (double)o.whiteWinProb;
++                double ll = (double)o.whiteLossProb;
++                double nl = (double)o.whiteNoResultProb;
++                double mx = max(max(wl, ll), nl);
++                winProb = exp(wl - mx);
++                lossProb = exp(ll - mx);
++                noResultProb = exp(nl - mx);
++                double ps = winProb + lossProb + noResultProb;
++                winProb /= ps;
++                lossProb /= ps;
++                noResultProb /= ps;
++              }
++              locW += winProb;
++              locL += lossProb;
++              locD += noResultProb;
++
++              // Policy softmax (exact match with nneval.cpp)
++              const float* polLogits = policyBuf.data() + (size_t)r * (size_t)NNPos::MAX_NN_POLICY_SIZE;
++              float maxP = -1e25f;
++              float masked[kPolicySize];
++              for(int c = 0; c < kPolicySize; c++) {
++                float v = pb->isLegal[c] ? polLogits[c] : -1e30f;
++                masked[c] = v;
++                if(v > maxP) maxP = v;
++              }
++              float pSum = 0.0f;
++              for(int c = 0; c < kPolicySize; c++) {
++                masked[c] = expf(masked[c] - maxP);
++                pSum += masked[c];
++              }
++              if(pSum > 0.0f) {
++                const float invPs = 1.0f / pSum;
++                for(int c = 0; c < kHW; c++) {
++                  if(pb->isLegal[c]) locPol[c] += (double)(masked[c] * invPs);
++                }
++              } else {
++                const double unif = 1.0 / (double)pb->legalCount;
++                for(int c = 0; c < kHW; c++) {
++                  if(pb->isLegal[c]) locPol[c] += unif;
++                }
++              }
++              runLen++;
++            }
++
++            pb->job->nnEvalsRun.fetch_add((size_t)runLen, memory_order_relaxed);
++            bool finishedBoard = false;
++            if(runLen == pb->numSyms) {
++              // Fast path: all symmetries landed in this batch — zero lock!
++              pb->sumW = locW;
++              pb->sumL = locL;
++              pb->sumD = locD;
++              memcpy(pb->sumPol, locPol, sizeof(locPol));
++              finishedBoard = true;
++            } else {
++              pb->accumLock.lock();
++              pb->sumW += locW;
++              pb->sumL += locL;
++              pb->sumD += locD;
++              for(int c = 0; c < kHW; c++) pb->sumPol[c] += locPol[c];
++              pb->accumLock.unlock();
++              finishedBoard = (pb->remainingSyms.fetch_sub(runLen, memory_order_acq_rel) == runLen);
++            }
++
++            if(finishedBoard) {
++              EvalJob* jobRaw = pb->job;
++              finalizeBoardOutput(pb);
++              boardPool.release(pb);
++              if(jobRaw->remainingRows.fetch_sub(1, memory_order_acq_rel) == 1) {
++                notifyJobFinished(jobRaw);
++              }
++            }
++            i += runLen;
++          }
++        }
++      } catch(...) {
++        recordError(current_exception());
++      }
++    });
++  }
++
++  // Stage 4: Async Output Writer Thread (writes completed shards/frames while GPU crunches next shard)
++  atomic<bool> workersFinished{false};
++  thread writerThread([&]() {
++    try {
++      while(true) {
++        shared_ptr<EvalJob> job;
++        {
++          unique_lock<mutex> wlk(writeMu);
++          writeCv.wait(wlk, [&]() {
++            return !completedQueue.empty() || workersFinished.load(memory_order_acquire) || aborted.load(memory_order_acquire);
++          });
++          if(aborted.load(memory_order_acquire)) break;
++          if(completedQueue.empty()) {
++            if(workersFinished.load(memory_order_acquire)) break;
++            continue;
++          }
++          job = std::move(completedQueue.front());
++          completedQueue.pop_front();
++        }
++
++        if(stdioMode) {
++          uint64_t n64 = (uint64_t)job->numRows;
++          if(!writeExact(cout, &n64, sizeof(n64)) ||
++             !writeExact(cout, job->outBuf.data(), job->outBuf.size() * sizeof(float))) {
++            throw runtime_error("Failed writing stdout frame in --stdio mode");
++          }
++          cout.flush();
++        } else {
++          ofstream fout(job->outPath, ios::binary);
++          if(!fout) throw runtime_error("Cannot open output file: " + job->outPath);
++          if(!writeExact(fout, job->outBuf.data(), job->outBuf.size() * sizeof(float)))
++            throw runtime_error("Failed writing output file: " + job->outPath);
++          fout.close();
++        }
++        grandTotalRows.fetch_add(job->numRows, memory_order_relaxed);
++      }
++    } catch(...) {
++      recordError(current_exception());
++    }
++  });
++
++  readerThread.join();
++  for(auto& th : prodThreads) th.join();
++  for(auto& th : gpuThreads) th.join();
++  workersFinished.store(true, memory_order_release);
++  writeCv.notify_all();
++  writerThread.join();
++
++  const double elapsed = totalTimer.getSeconds();
++
++  for(int s = 0; s < numStreams; s++) {
++    if(inputBufsList[s]) NeuralNet::freeInputBuffers(inputBufsList[s]);
++    if(handles[s]) NeuralNet::freeComputeHandle(handles[s]);
++  }
++  NeuralNet::freeComputeContext(computeCtx);
++  NeuralNet::freeLoadedModel(loadedModel);
++  NeuralNet::globalCleanup();
++
++  if(firstError) {
++    try { rethrow_exception(firstError); }
++    catch(const exception& e) { cerr << "Error: " << e.what() << endl; }
++    return 1;
++  }
++
++  const size_t totalRows = grandTotalRows.load();
++  const size_t totalNnEvals = grandTotalNnEvals.load();
++  const size_t totalSc = grandTotalShortCircuit.load();
++  const size_t totalBatches = grandTotalBatches.load();
++  const double totalLogicalEvals = (double)totalRows * (double)numSyms;
++  const double avgB = totalBatches > 0 ? (double)totalNnEvals / (double)totalBatches : 0.0;
++  FILE* logOut = stdioMode ? stderr : stdout;
++  fprintf(
++    logOut,
++    "EVALRAW_DONE: rows=%zu syms=%d evals=%.0f nn_evals=%zu short_circuit=%zu batches=%zu avgB=%.2f/%d elapsed=%.3fs rows/s=%.1f evals/s=%.1f nn_evals/s=%.1f\n",
++    totalRows, numSyms, totalLogicalEvals, totalNnEvals, totalSc, totalBatches, avgB, batchSize,
++    elapsed,
++    (double)totalRows / max(1e-6, elapsed),
++    totalLogicalEvals / max(1e-6, elapsed),
++    (double)totalNnEvals / max(1e-6, elapsed)
++  );
++  fflush(logOut);
++  return 0;
++}

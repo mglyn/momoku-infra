@@ -33,3 +33,15 @@ All numbers below were measured on `katagomo_b24c256h8tflrs.bin.gz` (Gom2026 Fre
 - Observed yield: **`327.6` NN evaluations per `.npz` training row** (`~145 bytes/row` compressed without SGFs).
 - Verified 6-hour overnight run on `2× A100`: `119,400` games, `501.2M` NN evals → **`1,529,761` rows** (`211.7 MB`).
 - Combined `1× 5090D v2 + 2× A100` sustained production rate: **~12–13M rows/day** (~2.4 days for Rapfi paper's 30.8M baseline).
+
+## 4. Offline 8-Symmetry Teacher Labeling (`evalraw`, SM 12.0 RTX 5090, `b24c256h8tflrs`, `int8`, `vcf=1`)
+
+| Pipeline | Config | `avgB` | GPU Active / Bubble (`nsys`) | Steady-State Throughput | Notes |
+|---|---|---:|---:|---:|---|
+| Legacy `NNEvaluator` `evalraw` + 10-shard subprocess restarts | `B=85, S=2, T=170` | `48.4 / 85` (57%) | `96.54%` (`43%` wasted pad slots) | `19,817–22,212 evals/s` | 8× redundant `fillRow` & VCF, `uint8` lossy policy quant, 27× process restarts |
+| **Direct-Engine Persistent Streaming `evalraw` + `label_teacher_stream.py`** | **`B=170 (microB=85), S=2, -stdio`** | **`169.99 / 170` (99.99%)** | **`99.30%` / `0.70%` bubble** | **`31,182–31,374 evals/s`** (`+57%` end-to-end) | 1× VCF & `fillRow`, full `float32` policy (zero `uint8` loss), `5.2%` exact tactical short-circuit (`0.0` diff), 3-stage Disk/CPU/GPU overlap (`200k` real boards = `1.6M` evals verified end-to-end) |
+
+Accuracy guard (`tests/verify_evalraw_accuracy.py`, 257 real Freestyle positions):
+- Tactical short-circuit vs full NN: `max_diff = 0.0`
+- `-stdio` pipe & `-manifest` vs file mode: `max_diff = 0.0`
+- 8-way D4 symmetry equivariance: `val_max_diff = 0.0`, `pol_max_diff = 2.98e-8`
