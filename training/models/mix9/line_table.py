@@ -26,12 +26,33 @@ GRAPH_BUCKETS = {
     8192: 196608,
 }
 
+# Asymmetric per-tower (hv, diag) buckets: diagonal lines have ~30% fewer unique
+# 11-cell codes than horizontal/vertical lines, cutting ~45% of wasted tower FLOPs.
+# Tier 0 covers 100% of real Gomoku batches (+25% headroom, zero switching);
+# Tier 1 covers dense synthetic random boards (e.g., parity gate) without misses.
+GRAPH_BUCKETS_DUAL = {
+    1024: ((53248, 40960), (65536, 65536)),
+    2048: ((65536, 49152), (98304, 98304)),
+    4096: ((90112, 65536), (131072, 131072)),
+    8192: ((122880, 86016), (196608, 196608)),
+}
+
 
 def _select_bucket(batch_size: int, active_count: int) -> int | None:
     cap = GRAPH_BUCKETS.get(batch_size)
     if cap is None or active_count > cap:
         return None
     return cap
+
+
+def _select_dual_buckets(batch_size: int, n1: int, n2: int) -> tuple[int, int] | None:
+    tiers = GRAPH_BUCKETS_DUAL.get(batch_size)
+    if tiers is None:
+        return None
+    for b1, b2 in tiers:
+        if n1 <= b1 and n2 <= b2:
+            return (b1, b2)
+    return None
 
 
 def encode_lines(rows, length):
@@ -160,26 +181,39 @@ class LineTable:
         self.graph_hits = 0
         self.graph_misses = 0
         if self.fused:
-            from .fused_lines import encode_boards_to_lines, gather_mean4_chw, gather_rows, gather_rows_dchw
+            from .fused_lines import (
+                allocate_unique_scratch,
+                encode_boards_to_lines,
+                gather_mean4_chw,
+                gather_rows,
+                gather_rows_dchw,
+                unique_lines_fixed,
+            )
             self.encode_boards_gpu = encode_boards_to_lines
             self.gather = gather_rows
             self.gather_dchw = gather_rows_dchw
             self.gather_mean4_chw = gather_mean4_chw
+            self.unique_fixed = unique_lines_fixed
+            self.allocate_unique_scratch = allocate_unique_scratch
             self.first = F.pad(self.leaves, (0, 0, 0, 1))[self.edges[3].long()]
 
-    def encode_board(self, board_input: torch.Tensor) -> torch.Tensor:
+    def encode_board(self, board_input: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         """Compute compressed 11-cell [B, 4, H, W] int32 line codes on GPU (or CPU fallback)."""
         if board_input.is_cuda and tuple(board_input.shape[1:]) == (2, 15, 15):
             fn = getattr(self, "encode_boards_gpu", None)
             if fn is None:
                 from .fused_lines import encode_boards_to_lines
                 fn = self.encode_boards_gpu = encode_boards_to_lines
-            return fn(board_input)
+            return fn(board_input, out=out)
         boards_np = np.ascontiguousarray(board_input.detach().cpu().numpy(), dtype=np.int8)
         b, _, h, w = boards_np.shape
         out_np = np.empty((b, 4, h, w), dtype=np.int32)
         codec.transform_boards_to_line_encoding(boards_np, out_np, 11, raw_code=False)
-        return torch.from_numpy(out_np).to(device=board_input.device, dtype=torch.int32)
+        res = torch.from_numpy(out_np).to(device=board_input.device, dtype=torch.int32)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
 
     def _validate_mapping(self, mapping):
         if (mapping.norm is not None or getattr(mapping, "reversal_pool", False)
@@ -187,13 +221,50 @@ class LineTable:
                 or not isinstance(mapping.activation, torch.nn.SiLU)):
             raise ValueError("Only standard Mix9s mappings are supported")
 
+    def dual_unique_features_fixed(
+        self,
+        mapping1,
+        mapping2,
+        codes: torch.Tensor,
+        *,
+        cap1: int,
+        cap2: int,
+        scratch1: dict[str, torch.Tensor],
+        scratch2: dict[str, torch.Tensor],
+        apply_s1_quant: bool = False,
+    ):
+        """Zero-sync fixed-bucket dual tower evaluation for outer Full-Step CUDA Graph capture.
+
+        Compiles `_CompiledDualTower` with Inductor `mode='default'` (avoiding nested
+        `CUDAGraphTrees`) and uses `unique_lines_fixed` so zero D2H host syncs occur.
+        Returns `(f1_full, u1_pad, inv1, n1_gpu, f2_full, u2_pad, inv2, n2_gpu)`.
+        """
+        self._validate_mapping(mapping1)
+        self._validate_mapping(mapping2)
+        pad_code = int(self.edges[11].shape[0])
+        c1 = codes[:, :2].reshape(-1)
+        c2 = codes[:, 2:].reshape(-1)
+        u1_pad, inv1, n1_gpu = self.unique_fixed(c1, cap1, pad_code, scratch1)
+        u2_pad, inv2, n2_gpu = self.unique_fixed(c2, cap2, pad_code, scratch2)
+        b = int(codes.shape[0])
+        key = ("dual_inductor_default", id(mapping1), id(mapping2), b, cap1, cap2, apply_s1_quant)
+        if key not in self.graphs:
+            dual = _CompiledDualTower(
+                mapping1, mapping2, self.first, self.edges, self.gather,
+                apply_s1_quant=apply_s1_quant,
+            )
+            self.graphs[key] = torch.compile(dual, backend="inductor", mode="default")
+        self.graph_hits += 2
+        f1_full, f2_full = self.graphs[key](u1_pad, u2_pad)
+        return f1_full, u1_pad, inv1, n1_gpu, f2_full, u2_pad, inv2, n2_gpu
+
     def dual_unique_features(self, mapping1, mapping2, codes, *, apply_s1_quant: bool = False):
         """Evaluate both directional towers in unique-line space (clamped to [-511/32, 511/32]).
 
         When ``self.graph`` is enabled during CUDA BF16 training, compiles both
         towers into a single TorchInductor ``reduce-overhead`` (CUDAGraphTrees)
-        graph with fixed bucket padding, avoiding ``make_graphed_callables`` pool
-        conflicts on PyTorch >= 2.10 while cutting ~500 eager launches/step to 1.
+        graph with tight asymmetric fixed bucket padding, avoiding ``make_graphed_callables``
+        pool conflicts on PyTorch >= 2.10 while cutting ~500 eager launches/step to 1.
         """
         self._validate_mapping(mapping1)
         self._validate_mapping(mapping2)
@@ -201,17 +272,18 @@ class LineTable:
         u2, inv2 = torch.unique(codes[:, 2:].reshape(-1), sorted=True, return_inverse=True)
         n1, n2 = u1.numel(), u2.numel()
         b = codes.shape[0]
-        supported_shape = tuple(codes.shape[1:]) == (4, 15, 15) and b in GRAPH_BUCKETS
+        supported_shape = tuple(codes.shape[1:]) == (4, 15, 15) and b in GRAPH_BUCKETS_DUAL
         if (self.graph and self.fused and mapping1.training and mapping2.training
                 and torch.is_grad_enabled() and codes.is_cuda
                 and torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") == torch.bfloat16
                 and supported_shape):
-            bucket = _select_bucket(b, max(n1, n2))
-            if bucket is not None:
+            buckets = _select_dual_buckets(b, n1, n2)
+            if buckets is not None:
+                b1, b2 = buckets
                 pad_code = int(self.edges[11].shape[0])
-                p1 = F.pad(u1, (0, bucket - n1), value=pad_code)
-                p2 = F.pad(u2, (0, bucket - n2), value=pad_code)
-                key = ("dual_inductor", id(mapping1), id(mapping2), b, bucket, apply_s1_quant)
+                p1 = F.pad(u1, (0, b1 - n1), value=pad_code)
+                p2 = F.pad(u2, (0, b2 - n2), value=pad_code)
+                key = ("dual_inductor", id(mapping1), id(mapping2), b, b1, b2, apply_s1_quant)
                 if key not in self.graphs:
                     dual = _CompiledDualTower(
                         mapping1, mapping2, self.first, self.edges, self.gather,

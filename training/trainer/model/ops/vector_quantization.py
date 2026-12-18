@@ -58,6 +58,68 @@ if triton is not None:
         tl.atomic_add(out_ptr + idx, 1, mask=valid, sem="relaxed")
 
     @triton.jit
+    def _bincount_masked_kernel(
+        idx_ptr,
+        out_ptr,
+        n_valid_ptr,
+        n_max,
+        num_bins: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        n_valid = tl.minimum(tl.load(n_valid_ptr).to(tl.int32), n_max)
+        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = offsets < n_valid
+        idx = tl.load(idx_ptr + offsets, mask=mask, other=-1)
+        valid = mask & (idx >= 0) & (idx < num_bins)
+        tl.atomic_add(out_ptr + idx, 1, mask=valid, sem="relaxed")
+
+    @triton.jit
+    def _masked_index_add_2d_kernel(
+        dst_ptr,
+        idx_ptr,
+        src_ptr,
+        n_valid_ptr,
+        n_max,
+        alpha,
+        DIM: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        n_valid = tl.minimum(tl.load(n_valid_ptr).to(tl.int32), n_max)
+        row_offsets = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+        row_mask = row_offsets < n_valid
+        d_offsets = tl.arange(0, DIM)
+        idx = tl.load(idx_ptr + row_offsets, mask=row_mask, other=-1).to(tl.int64)
+        valid = row_mask & (idx >= 0)
+        vals = tl.load(
+            src_ptr + row_offsets[:, None] * DIM + d_offsets[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        ).to(tl.float32) * alpha
+        tl.atomic_add(
+            dst_ptr + idx[:, None] * DIM + d_offsets[None, :],
+            vals,
+            mask=valid[:, None],
+            sem="relaxed",
+        )
+
+    @triton.jit
+    def _perplexity_partial_masked_kernel(
+        cluster_size_ptr,
+        partial_ptr,
+        n_valid_ptr,
+        NUM_CODES: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        block = tl.program_id(0)
+        offsets = block * BLOCK + tl.arange(0, BLOCK)
+        mask = offsets < NUM_CODES
+        num_assignments = tl.maximum(tl.load(n_valid_ptr).to(tl.float32), 1.0)
+        counts = tl.load(cluster_size_ptr + offsets, mask=mask, other=0).to(tl.float32)
+        probabilities = counts / num_assignments
+        entropy_terms = probabilities * tl.log(probabilities + 1e-10)
+        tl.store(partial_ptr + block, tl.sum(entropy_terms, axis=0))
+
+    @triton.jit
     def _ema_codebook_kernel(
         embed_ptr,
         embed_avg_ptr,
@@ -635,6 +697,8 @@ def supports_accelerated_l2_argmin(x: torch.Tensor, codebook: torch.Tensor) -> b
 def accelerated_perplexity_stats(
     cluster_size: torch.Tensor,
     num_assignments: int,
+    *,
+    n_valid: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Return fused CUDA VQ statistics for a caller-supplied exact count.
 
@@ -649,7 +713,7 @@ def accelerated_perplexity_stats(
         and cluster_size.is_contiguous()
         and cluster_size.ndim == 1
         and cluster_size.shape[0] in (16384, 65536)
-        and num_assignments > 0
+        and (num_assignments > 0 or n_valid is not None)
     )
     if not supported:
         return None
@@ -658,14 +722,24 @@ def accelerated_perplexity_stats(
     num_partials = triton.cdiv(cluster_size.shape[0], block)
     partials = torch.empty((num_partials,), dtype=torch.float32, device=cluster_size.device)
     output = torch.empty((2,), dtype=torch.float32, device=cluster_size.device)
-    _perplexity_partial_kernel[(num_partials,)](
-        cluster_size,
-        partials,
-        num_assignments,
-        NUM_CODES=cluster_size.shape[0],
-        BLOCK=block,
-        num_warps=num_warps,
-    )
+    if n_valid is not None:
+        _perplexity_partial_masked_kernel[(num_partials,)](
+            cluster_size,
+            partials,
+            n_valid,
+            NUM_CODES=cluster_size.shape[0],
+            BLOCK=block,
+            num_warps=num_warps,
+        )
+    else:
+        _perplexity_partial_kernel[(num_partials,)](
+            cluster_size,
+            partials,
+            num_assignments,
+            NUM_CODES=cluster_size.shape[0],
+            BLOCK=block,
+            num_warps=num_warps,
+        )
     _perplexity_finalize_kernel[(1,)](
         partials,
         output,
@@ -678,7 +752,12 @@ def accelerated_perplexity_stats(
 
 
 @torch.no_grad()
-def fast_bincount(indices: torch.Tensor, minlength: int) -> torch.Tensor:
+def fast_bincount(
+    indices: torch.Tensor,
+    minlength: int,
+    *,
+    n_valid: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Zero-D2H-sync bincount for indices known to lie in [0, minlength).
 
     Avoids PyTorch's CUDA ``torch.bincount`` min/max D2H host syncs (~9 ms/step
@@ -690,16 +769,63 @@ def fast_bincount(indices: torch.Tensor, minlength: int) -> torch.Tensor:
         n = flat.numel()
         if n > 0:
             block = 256
-            _bincount_kernel[(triton.cdiv(n, block),)](
-                flat.contiguous(),
-                out,
-                n,
-                num_bins=minlength,
-                BLOCK=block,
-                num_warps=4,
-            )
+            if n_valid is not None:
+                _bincount_masked_kernel[(triton.cdiv(n, block),)](
+                    flat.contiguous(),
+                    out,
+                    n_valid,
+                    n,
+                    num_bins=minlength,
+                    BLOCK=block,
+                    num_warps=4,
+                )
+            else:
+                _bincount_kernel[(triton.cdiv(n, block),)](
+                    flat.contiguous(),
+                    out,
+                    n,
+                    num_bins=minlength,
+                    BLOCK=block,
+                    num_warps=4,
+                )
         return out
     return torch.bincount(flat, minlength=minlength)
+
+
+@torch.no_grad()
+def masked_embed_avg_ema_update_(
+    embed_avg: torch.Tensor,
+    embed_indices: torch.Tensor,
+    x: torch.Tensor,
+    ema_decay: float,
+    n_valid: torch.Tensor,
+) -> bool:
+    """Zero-sync masked EMA update of ``embed_avg`` for fixed-bucket CUDA Graph capture."""
+    if (
+        triton is None
+        or not embed_avg.is_cuda
+        or embed_avg.dtype != torch.float32
+        or not embed_avg.is_contiguous()
+        or x.ndim != 2
+        or x.shape[1] != embed_avg.shape[1]
+        or x.shape[1] not in (32, 64, 96, 128)
+    ):
+        return False
+    embed_avg.mul_(ema_decay)
+    n_max = int(x.shape[0])
+    if n_max > 0:
+        _masked_index_add_2d_kernel[(triton.cdiv(n_max, 16),)](
+            embed_avg,
+            embed_indices.contiguous(),
+            x.contiguous(),
+            n_valid,
+            n_max,
+            1.0 - float(ema_decay),
+            DIM=x.shape[1],
+            BLOCK_N=16,
+            num_warps=4,
+        )
+    return True
 
 
 @torch.no_grad()

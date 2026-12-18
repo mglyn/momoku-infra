@@ -652,7 +652,9 @@ class Mix9sNet(QuantizedHeadMixin, TraceableModel):
     def do_feature_quantization(self, feature, data):
         return feature, {}, {}  # Not implemented
 
-    def do_unique_feature_quantization(self, f1, u1, inv1, f2, u2, inv2, data, shape):
+    def do_unique_feature_quantization(
+        self, f1, u1, inv1, f2, u2, inv2, data, shape, *, n1_valid=None, n2_valid=None
+    ):
         return f1, f2, {}, {}  # Not implemented
 
     def _get_line_table(self, device):
@@ -674,11 +676,37 @@ class Mix9sNet(QuantizedHeadMixin, TraceableModel):
         codes = data.get("line_encoding")
         device = codes.device if codes is not None else data["board_input"].device
         table = self._get_line_table(device)
+        fs_ctx = getattr(table, "_fullstep_ctx", None)
         if codes is None:
-            codes = table.encode_board(data["board_input"])
+            codes_out = fs_ctx["codes_buf"] if fs_ctx is not None else None
+            codes = table.encode_board(data["board_input"], out=codes_out)
         vq_data = data if "line_encoding" in data else {**data, "line_encoding": codes}
         if table.fused and codes.is_cuda and "_trace" not in self.__dict__:
             is_s1 = type(self).do_unique_feature_quantization is Mix9sNet.do_unique_feature_quantization
+            if fs_ctx is not None and self.training and torch.is_grad_enabled():
+                f1, u1, inv1, n1_gpu, f2, u2, inv2, n2_gpu = table.dual_unique_features_fixed(
+                    self.mapping1,
+                    self.mapping2,
+                    codes,
+                    cap1=fs_ctx["cap1"],
+                    cap2=fs_ctx["cap2"],
+                    scratch1=fs_ctx["scratch1"],
+                    scratch2=fs_ctx["scratch2"],
+                    apply_s1_quant=is_s1,
+                )
+                if is_s1:
+                    aux_losses, aux_outputs = {}, {}
+                else:
+                    f1, f2, aux_losses, aux_outputs = self.do_unique_feature_quantization(
+                        f1, u1, inv1, f2, u2, inv2, vq_data, codes.shape,
+                        n1_valid=n1_gpu, n2_valid=n2_gpu,
+                    )
+                    f1 = fake_quant(torch.clamp(f1, min=-16, max=511 / 32), scale=32, num_bits=16)
+                    f2 = fake_quant(torch.clamp(f2, min=-16, max=511 / 32), scale=32, num_bits=16)
+                b, _, h, w = codes.shape
+                feature = table.gather_mean4_chw(f1, inv1, f2, inv2, b, h, w)
+                return feature, aux_losses, aux_outputs
+
             f1, u1, inv1, f2, u2, inv2 = table.dual_unique_features(
                 self.mapping1, self.mapping2, codes, apply_s1_quant=is_s1
             )

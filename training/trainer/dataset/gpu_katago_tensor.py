@@ -87,6 +87,68 @@ if _HAS_TRITON:
         p_norm = p_raw / (p_sum + 1e-9)
         tl.store(out_policy_ptr + b.to(tl.int64) * HW + cell, p_norm, mask=m)
 
+    @triton.jit
+    def _gather_unpack_d4_static_kernel(
+        board_packed_ptr,  # [N, 2, PACKED_BYTES] uint8
+        policy_i16_ptr,    # [N, HW] int16
+        value_ptr,         # [N, 3] float32
+        stm_ptr,           # [N, 1] int8
+        perm_ptr,          # [N] int64
+        sym_all_ptr,       # [N] int32 (unused when HAS_SYM=False)
+        sym_perm_ptr,      # [NUM_SYMS, HW] int32
+        batch_offset_ptr,  # [1] int64 GPU scalar
+        out_board_ptr,     # [B, 2, HW] int8
+        out_policy_ptr,    # [B, HW] float32
+        out_value_ptr,     # [B, 3] float32
+        out_stm_ptr,       # [B, 1] float32
+        BS: tl.constexpr,
+        HAS_SYM: tl.constexpr,
+        PACKED_BYTES: tl.constexpr,
+        HW: tl.constexpr,
+        HW_PAD: tl.constexpr,
+    ):
+        b = tl.program_id(0)
+        batch_off = tl.load(batch_offset_ptr).to(tl.int64)
+        pos = batch_off * BS + b.to(tl.int64)
+        row = tl.load(perm_ptr + pos).to(tl.int64)
+        cell = tl.arange(0, HW_PAD)
+        m = cell < HW
+
+        if HAS_SYM:
+            sym = tl.load(sym_all_ptr + pos).to(tl.int32)
+            src_cell = tl.load(sym_perm_ptr + sym * HW + cell, mask=m, other=0)
+        else:
+            src_cell = cell
+
+        byte_idx = src_cell >> 3
+        bit_shift = 7 - (src_cell & 7)
+        bp_base = row * (2 * PACKED_BYTES)
+        b0 = tl.load(board_packed_ptr + bp_base + byte_idx, mask=m, other=0)
+        b1 = tl.load(board_packed_ptr + bp_base + PACKED_BYTES + byte_idx, mask=m, other=0)
+        v0 = ((b0 >> bit_shift) & 1).to(tl.int8)
+        v1 = ((b1 >> bit_shift) & 1).to(tl.int8)
+        ob_base = b.to(tl.int64) * (2 * HW)
+        tl.store(out_board_ptr + ob_base + cell, v0, mask=m)
+        tl.store(out_board_ptr + ob_base + HW + cell, v1, mask=m)
+
+        p_raw = tl.load(policy_i16_ptr + row * HW + src_cell, mask=m, other=0).to(tl.float32)
+        p_sum = tl.sum(tl.where(m, p_raw, 0.0), axis=0)
+        p_norm = p_raw / (p_sum + 1e-9)
+        tl.store(out_policy_ptr + b.to(tl.int64) * HW + cell, p_norm, mask=m)
+
+        # Fuse value_target [3] and stm_input [1] gather into the same CTA (zero extra launches).
+        v_lane = tl.arange(0, 4)
+        v_mask = v_lane < 3
+        v_vals = tl.load(value_ptr + row * 3 + v_lane, mask=v_mask, other=0.0)
+        tl.store(out_value_ptr + b.to(tl.int64) * 3 + v_lane, v_vals, mask=v_mask)
+        stm_val = tl.load(stm_ptr + row).to(tl.float32)
+        tl.store(out_stm_ptr + b.to(tl.int64), stm_val)
+
+    @triton.jit
+    def _increment_i64_kernel(ptr):
+        v = tl.load(ptr)
+        tl.store(ptr, v + 1)
+
 
 def _load_one_shard(
     path: str,
@@ -601,6 +663,91 @@ class GpuKatagoTensorDataset(IterableDataset):
         if ri_t is not None:
             batch["rule_index"] = ri_t
         return batch
+
+    def allocate_static_fullstep_buffers(
+        self,
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        """Allocate fixed-address GPU buffers for Full-Step CUDA Graph replay."""
+        if self.storage_tier != "gpu_vram" or not _HAS_TRITON:
+            raise RuntimeError("Static full-step GPU gather requires gpu_vram tier and Triton")
+        bs = self.batch_size
+        bs_t, ri_t = self._get_static_meta(bs)
+        static_batch: dict[str, torch.Tensor] = {
+            "board_size": bs_t,
+            "board_input": torch.empty((bs, 2, self.board_h, self.board_w), dtype=torch.int8, device=self.device),
+            "stm_input": torch.empty((bs, 1), dtype=torch.float32, device=self.device),
+            "value_target": torch.empty((bs, 3), dtype=torch.float32, device=self.device),
+            "policy_target": torch.empty((bs, self.board_h, self.board_w), dtype=torch.float32, device=self.device),
+        }
+        if ri_t is not None:
+            static_batch["rule_index"] = ri_t
+        perm_buf = torch.empty((self.num_rows,), dtype=torch.int64, device=self.device)
+        sym_buf = (
+            torch.empty((self.num_rows,), dtype=torch.int32, device=self.device)
+            if self.apply_symmetry
+            else None
+        )
+        batch_offset_gpu = torch.zeros((), dtype=torch.int64, device=self.device)
+        return static_batch, perm_buf, sym_buf, batch_offset_gpu
+
+    def fill_static_epoch_buffers(
+        self,
+        epoch: int,
+        perm_buf: torch.Tensor,
+        sym_buf: torch.Tensor | None,
+    ) -> None:
+        """Populate fixed-address epoch shuffle/symmetry tensors bit-identically to ``__iter__``."""
+        ctx = getattr(self, "runtime_context", None)
+        root_seed = 42 if ctx is None else int(ctx.seed)
+        gen = torch.Generator(device=self.device)
+        gen.manual_seed((root_seed * 1_000_003 + int(epoch) * 97_531 + 17) & ((1 << 63) - 1))
+        if self.shuffle:
+            torch.randperm(self.num_rows, device=self.device, dtype=torch.int64, generator=gen, out=perm_buf)
+        else:
+            torch.arange(self.num_rows, device=self.device, dtype=torch.int64, out=perm_buf)
+        if sym_buf is not None:
+            torch.randint(
+                0, self.num_symmetries, (self.num_rows,), device=self.device, dtype=torch.int32,
+                generator=gen, out=sym_buf,
+            )
+
+    def gather_into_static_batch(
+        self,
+        static_batch: dict[str, torch.Tensor],
+        perm_buf: torch.Tensor,
+        sym_buf: torch.Tensor | None,
+        batch_offset_gpu: torch.Tensor,
+        *,
+        advance_offset: bool = True,
+    ) -> None:
+        """Single-kernel GPU gather+unpack+D4 into fixed buffers (100% CUDA-Graph capturable)."""
+        bs = self.batch_size
+        has_sym = sym_buf is not None
+        sym_arg = sym_buf if has_sym else self._sym_perm
+        hw_pad = triton.next_power_of_2(self.hw)
+        with torch.cuda.device(self.device):
+            _gather_unpack_d4_static_kernel[(bs,)](
+                self.board_packed,
+                self.policy_i16,
+                self.value_target,
+                self.stm_input,
+                perm_buf,
+                sym_arg,
+                self._sym_perm,
+                batch_offset_gpu,
+                static_batch["board_input"],
+                static_batch["policy_target"],
+                static_batch["value_target"],
+                static_batch["stm_input"],
+                BS=bs,
+                HAS_SYM=has_sym,
+                PACKED_BYTES=self.packed_bytes,
+                HW=self.hw,
+                HW_PAD=hw_pad,
+                num_warps=4,
+            )
+            if advance_offset:
+                _increment_i64_kernel[(1,)](batch_offset_gpu)
 
     def __len__(self) -> int:
         if self.drop_last:

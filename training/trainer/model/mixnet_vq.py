@@ -207,6 +207,8 @@ class LineFeatureVQMixin:
         num_directions,
         H,
         W,
+        *,
+        n_valid=None,
     ):
         """Quantize already-deduplicated line features without dense expand/re-unique round-trip."""
         if real_mask is None:
@@ -245,7 +247,9 @@ class LineFeatureVQMixin:
         for module in vq_layer.vq_modules:
             module.set_eval_entry_mask(unique_real)
         if getattr(vq_layer, "_supports_apply_ste", False):
-            feature_per_line_encoding_vq, info, _ = vq_layer(feature_u, apply_ste=False)
+            feature_per_line_encoding_vq, info, _ = vq_layer(
+                feature_u, apply_ste=False, n_valid=n_valid
+            )
         else:
             feature_per_line_encoding_vq, info, _ = vq_layer(feature_u)
 
@@ -325,16 +329,18 @@ class LineFeatureVQMixin:
         return aux_losses, aux_outputs
 
     @torch.compiler.disable
-    def do_unique_feature_quantization(self, f1, u1, inv1, f2, u2, inv2, data, shape):
+    def do_unique_feature_quantization(
+        self, f1, u1, inv1, f2, u2, inv2, data, shape, *, n1_valid=None, n2_valid=None
+    ):
         batch_size, _, H, W = shape
         real_mask = None if self.training else data.get("is_real")
         if real_mask is None and not self.training:
             real_mask = torch.ones(batch_size, dtype=torch.bool, device=f1.device)
         f1_vq, info_1 = self._quantize_unique_line_feature(
-            f1, u1, inv1, 0, real_mask, batch_size, 2, H, W
+            f1, u1, inv1, 0, real_mask, batch_size, 2, H, W, n_valid=n1_valid
         )
         f2_vq, info_2 = self._quantize_unique_line_feature(
-            f2, u2, inv2, 1, real_mask, batch_size, 2, H, W
+            f2, u2, inv2, 1, real_mask, batch_size, 2, H, W, n_valid=n2_valid
         )
         aux_losses, aux_outputs = self._build_vq_aux(f1_vq, info_1, info_2)
         return f1_vq, f2_vq, aux_losses, aux_outputs

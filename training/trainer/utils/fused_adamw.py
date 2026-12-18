@@ -106,6 +106,113 @@ if triton is not None:
         denominator = tl.sqrt(v) * rsqrt_bias_correction2 + eps
         tl.store(param_ptr + offsets, p - step_size * (m / denominator), mask=mask)
 
+    @triton.jit
+    def _grad_norm_sq_kernel(
+        grad_ptrs,
+        chunk_tensor,
+        chunk_offset,
+        numels,
+        norm_sq_ptr,
+        BLOCK: tl.constexpr,
+    ):
+        chunk = tl.program_id(0)
+        tensor = tl.load(chunk_tensor + chunk)
+        numel = tl.load(numels + tensor)
+        grad_ptr = tl.load(grad_ptrs + tensor).to(tl.pointer_type(tl.float32))
+        offsets = tl.load(chunk_offset + chunk) + tl.arange(0, BLOCK)
+        mask = offsets < numel
+        g = tl.load(grad_ptr + offsets, mask=mask, other=0.0)
+        sq = tl.sum(g * g, axis=0)
+        tl.atomic_add(norm_sq_ptr, sq, sem="relaxed")
+
+    @triton.jit
+    def _finalize_grad_norm_kernel(
+        norm_sq_ptr,
+        grad_norm_out_ptr,
+        clip_coef_out_ptr,
+        max_norm,
+        HAS_CLIP: tl.constexpr,
+    ):
+        norm_sq = tl.load(norm_sq_ptr)
+        tl.store(norm_sq_ptr, 0.0)
+        total_norm = tl.sqrt(norm_sq)
+        tl.store(grad_norm_out_ptr, total_norm)
+        if HAS_CLIP:
+            cc = max_norm / (total_norm + 1e-6)
+            cc = tl.where(cc < 1.0, cc, tl.where(cc == cc, 1.0, cc))
+            tl.store(clip_coef_out_ptr, cc)
+        else:
+            tl.store(clip_coef_out_ptr, 1.0)
+
+    @triton.jit
+    def _multi_tensor_adamw_fused_ema_zero_kernel(
+        param_ptrs,
+        grad_ptrs,
+        exp_avg_ptrs,
+        exp_avg_sq_ptrs,
+        ema_ptrs,
+        chunk_tensor,
+        chunk_offset,
+        numels,
+        hparams_table_ptr,  # [MAX_K, 3] float32: (decay, step_size, rsqrt_bc2)
+        chunk_step_ptr,     # [1] int32 GPU scalar
+        clip_coef_ptr,      # [1] float32 GPU scalar
+        beta2,
+        one_minus_beta1,
+        one_minus_beta2,
+        eps,
+        one_minus_ema_decay,
+        HAS_EMA: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        chunk = tl.program_id(0)
+        step_idx = tl.load(chunk_step_ptr).to(tl.int64)
+        hp_base = step_idx * 3
+        decay = tl.load(hparams_table_ptr + hp_base)
+        step_size = tl.load(hparams_table_ptr + hp_base + 1)
+        rsqrt_bias_correction2 = tl.load(hparams_table_ptr + hp_base + 2)
+        clip_coef = tl.load(clip_coef_ptr)
+
+        tensor = tl.load(chunk_tensor + chunk)
+        numel = tl.load(numels + tensor)
+        param_ptr = tl.load(param_ptrs + tensor).to(tl.pointer_type(tl.float32))
+        grad_ptr = tl.load(grad_ptrs + tensor).to(tl.pointer_type(tl.float32))
+        exp_avg_ptr = tl.load(exp_avg_ptrs + tensor).to(tl.pointer_type(tl.float32))
+        exp_avg_sq_ptr = tl.load(exp_avg_sq_ptrs + tensor).to(tl.pointer_type(tl.float32))
+
+        offsets = tl.load(chunk_offset + chunk) + tl.arange(0, BLOCK)
+        mask = offsets < numel
+        p = tl.load(param_ptr + offsets, mask=mask, other=0.0)
+        g = tl.load(grad_ptr + offsets, mask=mask, other=0.0) * clip_coef
+        m = tl.load(exp_avg_ptr + offsets, mask=mask, other=0.0)
+        v = tl.load(exp_avg_sq_ptr + offsets, mask=mask, other=0.0)
+
+        p = p * decay
+        m = m + (g - m) * one_minus_beta1
+        v = v * beta2 + (g * g) * one_minus_beta2
+        tl.store(exp_avg_ptr + offsets, m, mask=mask)
+        tl.store(exp_avg_sq_ptr + offsets, v, mask=mask)
+
+        denominator = tl.sqrt(v) * rsqrt_bias_correction2 + eps
+        p_new = p - step_size * (m / denominator)
+        tl.store(param_ptr + offsets, p_new, mask=mask)
+
+        if HAS_EMA:
+            ema_addr = tl.load(ema_ptrs + tensor)
+            if ema_addr != 0:
+                ema_ptr = ema_addr.to(tl.pointer_type(tl.float32))
+                e = tl.load(ema_ptr + offsets, mask=mask, other=0.0)
+                e = e + (p_new - e) * one_minus_ema_decay
+                tl.store(ema_ptr + offsets, e, mask=mask)
+
+        # Fuse zero_grad into the same single pass (fixed static grad buffers).
+        tl.store(grad_ptr + offsets, 0.0, mask=mask)
+
+    @triton.jit
+    def _increment_i32_kernel(ptr):
+        v = tl.load(ptr)
+        tl.store(ptr, v + 1)
+
 
 def _flat_layout(tensor: Tensor) -> tuple | None:
     """Describe how linear indexing from ``data_ptr()`` traverses a tensor.
@@ -529,9 +636,222 @@ class MultiTensorAdamW(Optimizer):
         return loss
 
 
+class StaticFullStepOptimizerPlan:
+    """Fixed-address CUDA-Graph-capturable clip_grad_norm + MultiTensorAdamW + ModelEMA + zero_grad.
+
+    Eliminates per-step host dispatch, staging-ring copies, separate gradient
+    scaling passes, separate EMA streams/events, and separate ``zero_grad``
+    passes while preserving exact FP32 arithmetic and ``torch.optim.AdamW``
+    state_dict compatibility.
+    """
+
+    MAX_CHUNK_STEPS = 2048
+
+    def __init__(
+        self,
+        optimizer: MultiTensorAdamW,
+        *,
+        max_grad_norm: float | None = None,
+        ema_model=None,
+    ):
+        if triton is None or not torch.cuda.is_available():
+            raise RuntimeError("StaticFullStepOptimizerPlan requires CUDA and Triton")
+        self.optimizer = optimizer
+        self.max_grad_norm = None if max_grad_norm is None else float(max_grad_norm)
+        self.ema_model = ema_model
+
+        # Build id(param) -> shadow mapping when ModelEMA is active
+        shadow_by_param_id: dict[int, Tensor] = {}
+        self.has_ema = False
+        self.one_minus_ema_decay = 0.0
+        if ema_model is not None:
+            for shadows, params in ema_model._groups:
+                for s, p in zip(shadows, params):
+                    if s.dtype != torch.float32 or not s.is_cuda:
+                        raise RuntimeError("StaticFullStepOptimizerPlan requires FP32 CUDA EMA shadows")
+                    shadow_by_param_id[id(p)] = s
+            self.has_ema = True
+            self.one_minus_ema_decay = float(1.0 - ema_model.decay)
+
+        device = None
+        all_grad_ptrs: list[int] = []
+        all_chunk_tensor: list[int] = []
+        all_chunk_offset: list[int] = []
+        all_numels: list[int] = []
+        self.groups_meta = []
+
+        for g_idx, group in enumerate(optimizer.param_groups):
+            if group["amsgrad"] or group["maximize"] or not group.get("decoupled_weight_decay", True):
+                raise RuntimeError("StaticFullStepOptimizerPlan only supports standard decoupled AdamW")
+            g_params: list[Tensor] = []
+            for p in group["params"]:
+                if not p.requires_grad:
+                    continue
+                if not p.is_cuda or p.dtype != torch.float32 or _flat_layout(p) is None:
+                    raise RuntimeError("All trainable parameters must be dense FP32 CUDA tensors")
+                if device is None:
+                    device = p.device
+                elif p.device != device:
+                    raise RuntimeError("All parameters must reside on a single CUDA device")
+                # Pre-allocate fixed-address gradient and optimizer states
+                if p.grad is None:
+                    p.grad = torch.zeros_like(p)
+                elif _flat_layout(p.grad) != _flat_layout(p):
+                    p.grad = torch.zeros_like(p)
+                else:
+                    p.grad.zero_()
+                state = optimizer.state[p]
+                if "exp_avg" not in state:
+                    state["step"] = 0
+                    state["exp_avg"] = torch.zeros_like(p)
+                    state["exp_avg_sq"] = torch.zeros_like(p)
+                g_params.append(p)
+
+            if not g_params:
+                continue
+            steps = {optimizer.state[p]["step"] for p in g_params}
+            if len(steps) != 1:
+                raise RuntimeError(f"Mismatched step counts in param group {g_idx}: {steps}")
+
+            states = [optimizer.state[p] for p in g_params]
+            g_chunk_tensor: list[int] = []
+            g_chunk_offset: list[int] = []
+            for pos, p in enumerate(g_params):
+                global_pos = len(all_grad_ptrs)
+                all_grad_ptrs.append(p.grad.data_ptr())
+                all_numels.append(p.numel())
+                for off in range(0, p.numel(), _BLOCK):
+                    g_chunk_tensor.append(pos)
+                    g_chunk_offset.append(off)
+                    all_chunk_tensor.append(global_pos)
+                    all_chunk_offset.append(off)
+
+            def _tbl(vals: list[int]) -> Tensor:
+                return torch.tensor(vals, dtype=torch.int64, device=device)
+
+            ema_ptrs_list = [
+                shadow_by_param_id[id(p)].data_ptr() if id(p) in shadow_by_param_id else 0
+                for p in g_params
+            ]
+            self.groups_meta.append({
+                "group": group,
+                "params": g_params,
+                "grads": [p.grad for p in g_params],
+                "param_ptrs": _tbl([p.data_ptr() for p in g_params]),
+                "grad_ptrs": _tbl([p.grad.data_ptr() for p in g_params]),
+                "exp_avg_ptrs": _tbl([s["exp_avg"].data_ptr() for s in states]),
+                "exp_avg_sq_ptrs": _tbl([s["exp_avg_sq"].data_ptr() for s in states]),
+                "ema_ptrs": _tbl(ema_ptrs_list),
+                "chunk_tensor": _tbl(g_chunk_tensor),
+                "chunk_offset": _tbl(g_chunk_offset),
+                "numels": _tbl([p.numel() for p in g_params]),
+                "num_chunks": len(g_chunk_tensor),
+                "hparams_table": torch.empty((self.MAX_CHUNK_STEPS, 3), dtype=torch.float32, device=device),
+                "hparams_host": torch.empty((self.MAX_CHUNK_STEPS, 3), dtype=torch.float32, pin_memory=True),
+            })
+
+        if device is None or not self.groups_meta:
+            raise RuntimeError("No trainable parameters found for StaticFullStepOptimizerPlan")
+
+        self.device = device
+        self.all_grad_ptrs = torch.tensor(all_grad_ptrs, dtype=torch.int64, device=device)
+        self.all_chunk_tensor = torch.tensor(all_chunk_tensor, dtype=torch.int64, device=device)
+        self.all_chunk_offset = torch.tensor(all_chunk_offset, dtype=torch.int64, device=device)
+        self.all_numels = torch.tensor(all_numels, dtype=torch.int64, device=device)
+        self.total_chunks = len(all_chunk_tensor)
+
+        self.norm_sq_buf = torch.zeros((), dtype=torch.float32, device=device)
+        self.grad_norm_buf = torch.zeros((), dtype=torch.float32, device=device)
+        self.clip_coef_buf = torch.ones((), dtype=torch.float32, device=device)
+        self.chunk_step_gpu = torch.zeros((), dtype=torch.int32, device=device)
+
+    def prepare_chunk_hparams(self, per_step_group_lrs: list[list[float]]) -> None:
+        """Upload precomputed per-step (decay, step_size, rsqrt_bc2) table for a chunk of K steps."""
+        k = len(per_step_group_lrs)
+        if k <= 0 or k > self.MAX_CHUNK_STEPS:
+            raise ValueError(f"Chunk length {k} outside [1, {self.MAX_CHUNK_STEPS}]")
+        for g_idx, gm in enumerate(self.groups_meta):
+            group = gm["group"]
+            beta1, beta2 = group["betas"]
+            wd = group["weight_decay"]
+            base_step = self.optimizer.state[gm["params"][0]]["step"]
+            host_view = gm["hparams_host"][:k].numpy()
+            for s in range(k):
+                lr = float(per_step_group_lrs[s][g_idx])
+                step = base_step + s + 1
+                bc1 = 1.0 - beta1**step
+                bc2 = 1.0 - beta2**step
+                host_view[s, 0] = 1.0 - lr * wd
+                host_view[s, 1] = lr / bc1
+                host_view[s, 2] = bc2**-0.5
+            gm["hparams_table"][:k].copy_(gm["hparams_host"][:k], non_blocking=True)
+        self.chunk_step_gpu.zero_()
+
+    def commit_host_steps(self, num_steps: int) -> None:
+        """Sync host-side ``state[param]['step']`` counters after ``num_steps`` graph replays."""
+        for gm in self.groups_meta:
+            for p in gm["params"]:
+                self.optimizer.state[p]["step"] += num_steps
+
+    def zero_grads_inplace(self) -> None:
+        """Re-attach and zero all fixed-address gradient buffers in place."""
+        for gm in self.groups_meta:
+            for p, g in zip(gm["params"], gm["grads"]):
+                p.grad = g
+                g.zero_()
+
+    @torch.no_grad()
+    def record_in_graph(self) -> Tensor:
+        """Emit norm + fused clip/AdamW/EMA/zero_grad + counter increment into the active CUDA Graph."""
+        with torch.cuda.device(self.device):
+            _grad_norm_sq_kernel[(self.total_chunks,)](
+                self.all_grad_ptrs,
+                self.all_chunk_tensor,
+                self.all_chunk_offset,
+                self.all_numels,
+                self.norm_sq_buf,
+                BLOCK=_BLOCK,
+                num_warps=_NUM_WARPS,
+            )
+            _finalize_grad_norm_kernel[(1,)](
+                self.norm_sq_buf,
+                self.grad_norm_buf,
+                self.clip_coef_buf,
+                0.0 if self.max_grad_norm is None else self.max_grad_norm,
+                HAS_CLIP=(self.max_grad_norm is not None),
+                num_warps=1,
+            )
+            for gm in self.groups_meta:
+                group = gm["group"]
+                beta1, beta2 = group["betas"]
+                _multi_tensor_adamw_fused_ema_zero_kernel[(gm["num_chunks"],)](
+                    gm["param_ptrs"],
+                    gm["grad_ptrs"],
+                    gm["exp_avg_ptrs"],
+                    gm["exp_avg_sq_ptrs"],
+                    gm["ema_ptrs"],
+                    gm["chunk_tensor"],
+                    gm["chunk_offset"],
+                    gm["numels"],
+                    gm["hparams_table"],
+                    self.chunk_step_gpu,
+                    self.clip_coef_buf,
+                    beta2,
+                    1.0 - beta1,
+                    1.0 - beta2,
+                    group["eps"],
+                    self.one_minus_ema_decay,
+                    HAS_EMA=self.has_ema,
+                    BLOCK=_BLOCK,
+                    num_warps=_NUM_WARPS,
+                )
+            _increment_i32_kernel[(1,)](self.chunk_step_gpu)
+        return self.grad_norm_buf
+
+
 def multi_tensor_adamw_available() -> bool:
     """Whether the single-pass CUDA step can be used on this build."""
     return triton is not None and torch.cuda.is_available()
 
 
-__all__ = ["MultiTensorAdamW", "multi_tensor_adamw_available"]
+__all__ = ["MultiTensorAdamW", "StaticFullStepOptimizerPlan", "multi_tensor_adamw_available"]
