@@ -240,7 +240,7 @@ class TestUnifyDatasetPipeline(unittest.TestCase):
                 ab_meta,
                 ab_sc=np.array([0], dtype=np.int32),
                 ab_exact=np.array([0], dtype=np.int8),
-                ab_pt=np.array([-1], dtype=np.int32),
+                ab_pt=np.array([0], dtype=np.int8),
                 ply=np.array([8], dtype=np.int16),
             )
 
@@ -453,48 +453,64 @@ class TestUnifyDatasetPipeline(unittest.TestCase):
             self.assertEqual(int(got_pol1[self.perms[sym1][empty1[1]]]), 21000)
 
     def test_ab_fast_harmonization_exact_mate_policy_injection_occupied_guard_and_nonmate(self):
-        """Verify all 3 ab_fast branches + mate policy injection + occupied ab_pt guard."""
+        """Verify all 3 ab_fast branches + winning-only ab_move injection + occupied guard."""
         own0, opp0 = _make_asym_board(10, 4, 4)
         own1, opp1 = _make_asym_board(11, 4, 4)
         own2, opp2 = _make_asym_board(12, 4, 4)
         own3, opp3 = _make_asym_board(13, 4, 4)
+        own4, opp4 = _make_asym_board(14, 4, 4)
         bins = np.stack([
             _pack_board(own0, opp0),
             _pack_board(own1, opp1),
             _pack_board(own2, opp2),
             _pack_board(own3, opp3),
+            _pack_board(own4, opp4),
         ], axis=0)
-        stms = np.array([1, 1, 1, 1], dtype=np.int8)
+        stms = np.array([1, 1, 1, 1, 1], dtype=np.int8)
 
         b24_wld = np.array([
             [0.40, 0.40, 0.20],
+            [0.35, 0.45, 0.20],
             [0.70, 0.20, 0.10],
             [0.50, 0.30, 0.20],
             [0.30, 0.50, 0.20],
         ], dtype=np.float32)
         outcomes = np.array([
             [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
             [1.0, 0.0, 0.0],
             [0.0, 0.0, 1.0],
         ], dtype=np.float32)
 
-        occs = [(o | p).reshape(-1).astype(bool) for o, p in ((own0, opp0), (own1, opp1), (own2, opp2), (own3, opp3))]
+        occs = [
+            (o | p).reshape(-1).astype(bool)
+            for o, p in ((own0, opp0), (own1, opp1), (own2, opp2), (own3, opp3), (own4, opp4))
+        ]
         empties = [np.flatnonzero(~oc) for oc in occs]
         occ_cells_1 = np.flatnonzero(occs[1])
 
-        b24_pol = np.zeros((4, 225), dtype=np.float32)
-        for i in range(4):
+        b24_pol = np.zeros((5, 225), dtype=np.float32)
+        for i in range(5):
             b24_pol[i, empties[i][0]] = 0.80
             b24_pol[i, empties[i][1]] = 0.20
 
-        legal_mate_pt = int(empties[0][2])
-        occupied_mate_pt = int(occ_cells_1[0])
+        legal_win_mv = int(empties[0][2])
+        occupied_win_mv = int(occ_cells_1[0])
+        legal_loss_mv = int(empties[2][2])
 
-        ab_sc = np.array([29990, -25000, 260, 29999], dtype=np.int32)
-        ab_exact = np.array([1, 1, 1, 0], dtype=np.int8)
-        ab_pt = np.array([legal_mate_pt, occupied_mate_pt, int(empties[2][2]), int(empties[3][2])], dtype=np.int32)
-        ply = np.array([8, 8, 8, 8], dtype=np.int16)
+        # Row 0: winning mate + legal move -> inject
+        # Row 1: winning mate + occupied move -> skip (occupied guard)
+        # Row 2: losing mate + legal move -> skip (winning-mate-only policy injection!)
+        # Row 3: exact non-mate
+        # Row 4: non-exact
+        ab_sc = np.array([29990, 28000, -25000, 260, 29999], dtype=np.int32)
+        ab_exact = np.array([1, 1, 1, 1, 0], dtype=np.int8)
+        ab_move = np.array(
+            [legal_win_mv, occupied_win_mv, legal_loss_mv, int(empties[3][2]), int(empties[4][2])],
+            dtype=np.int32,
+        )
+        ply = np.array([8, 8, 8, 8, 8], dtype=np.int16)
 
         with tempfile.TemporaryDirectory() as tmp:
             src_dir = os.path.join(tmp, "ab_src")
@@ -503,7 +519,7 @@ class TestUnifyDatasetPipeline(unittest.TestCase):
             os.makedirs(src_dir)
 
             _write_katago_shard(os.path.join(src_dir, "s0.npz"), bins, stms, outcomes, b24_wld, b24_pol)
-            np.savez_compressed(meta_path, ab_sc=ab_sc, ab_exact=ab_exact, ab_pt=ab_pt, ply=ply)
+            np.savez_compressed(meta_path, ab_sc=ab_sc, ab_exact=ab_exact, ab_move=ab_move, ply=ply)
 
             cfg = unify.UnifyConfig(
                 output_dir=out_dir,
@@ -513,11 +529,11 @@ class TestUnifyDatasetPipeline(unittest.TestCase):
             )
             man = unify.unify_dataset(cfg)
             det = man["sources"]["ab_fast"]["details"]
-            self.assertEqual(det["ab_exact_mate_rows"], 2)
+            self.assertEqual(det["ab_exact_mate_rows"], 3)
             self.assertEqual(det["ab_exact_nonmate_rows"], 1)
             self.assertEqual(det["ab_nonexact_rows"], 1)
             self.assertEqual(det["ab_mate_policy_injected"], 1)
-            self.assertEqual(det["ab_mate_policy_skipped"], 1)
+            self.assertEqual(det["ab_mate_policy_skipped"], 2)
 
             rows = _load_all_unified_rows(out_dir)
 
@@ -526,29 +542,44 @@ class TestUnifyDatasetPipeline(unittest.TestCase):
             np.testing.assert_allclose(w0, 0.85 * np.array([1.0, 0.0, 0.0]) + 0.15 * b24_wld[0], atol=1e-5)
             self.assertEqual(int(p0[self.perms[sym0][empties[0][0]]]), 12000)
             self.assertEqual(int(p0[self.perms[sym0][empties[0][1]]]), 3000)
-            self.assertEqual(int(p0[self.perms[sym0][legal_mate_pt]]), 15000)
+            self.assertEqual(int(p0[self.perms[sym0][legal_win_mv]]), 15000)
 
             k1, sym1 = _canonical_key_for_board(own1, opp1, self.inv_perms)
             _, _, w1, p1 = rows[k1]
-            np.testing.assert_allclose(w1, 0.85 * np.array([0.0, 1.0, 0.0]) + 0.15 * b24_wld[1], atol=1e-5)
-            self.assertEqual(int(p1[self.perms[sym1][occupied_mate_pt]]), 0)
+            np.testing.assert_allclose(w1, 0.85 * np.array([1.0, 0.0, 0.0]) + 0.15 * b24_wld[1], atol=1e-5)
+            self.assertEqual(int(p1[self.perms[sym1][occupied_win_mv]]), 0)
             self.assertEqual(int(p1[self.perms[sym1][empties[1][0]]]), 24000)
             self.assertEqual(int(p1[self.perms[sym1][empties[1][1]]]), 6000)
 
+            # Losing mate MUST NOT inject legal_loss_mv into policy!
             k2, sym2 = _canonical_key_for_board(own2, opp2, self.inv_perms)
             _, _, w2, p2 = rows[k2]
-            ab_w, ab_l, ab_d = unify.compute_ab_cp_wld(260.0, float(b24_wld[2, 2]), 260.0)
-            exp_w2 = 0.65 * b24_wld[2] + 0.25 * np.array([ab_w, ab_l, ab_d]) + 0.10 * outcomes[2]
-            np.testing.assert_allclose(w2, exp_w2, atol=1e-5)
+            np.testing.assert_allclose(w2, 0.85 * np.array([0.0, 1.0, 0.0]) + 0.15 * b24_wld[2], atol=1e-5)
+            self.assertEqual(int(p2[self.perms[sym2][legal_loss_mv]]), 0)
             self.assertEqual(int(p2[self.perms[sym2][empties[2][0]]]), 24000)
+            self.assertEqual(int(p2[self.perms[sym2][empties[2][1]]]), 6000)
 
-            k3, _ = _canonical_key_for_board(own3, opp3, self.inv_perms)
-            _, _, w3, _ = rows[k3]
-            exp_w3 = 0.85 * b24_wld[3] + 0.15 * outcomes[3]
+            k3, sym3 = _canonical_key_for_board(own3, opp3, self.inv_perms)
+            _, _, w3, p3 = rows[k3]
+            ab_w, ab_l, ab_d = unify.compute_ab_cp_wld(260.0, float(b24_wld[3, 2]), 260.0)
+            exp_w3 = 0.65 * b24_wld[3] + 0.25 * np.array([ab_w, ab_l, ab_d]) + 0.10 * outcomes[3]
             np.testing.assert_allclose(w3, exp_w3, atol=1e-5)
+            self.assertEqual(int(p3[self.perms[sym3][empties[3][0]]]), 24000)
+
+            k4, _ = _canonical_key_for_board(own4, opp4, self.inv_perms)
+            _, _, w4, _ = rows[k4]
+            exp_w4 = 0.85 * b24_wld[4] + 0.15 * outcomes[4]
+            np.testing.assert_allclose(w4, exp_w4, atol=1e-5)
 
     def test_ab_legacy_relabel_partial_raw_ab_dir_and_heuristic_fallback(self):
-        """P1-1: Partial raw_ab_dir covering 1 of 2 mates falls back to heuristic on non-hit rows when enabled."""
+        """P1-1 + P0-3: Partial raw_ab_dir falls back to tightened 0.95/0.95/0.05 heuristic (not 0.68 false positives)."""
+        # Verify tightened defaults on UnifyConfig
+        default_cfg = unify.UnifyConfig(output_dir="/tmp/unused", sources=[])
+        self.assertEqual(default_cfg.drop_long_draw_min_stones, 0)
+        self.assertAlmostEqual(default_cfg.legacy_mate_margin, 0.95)
+        self.assertAlmostEqual(default_cfg.legacy_mate_min_wl, 0.95)
+        self.assertAlmostEqual(default_cfg.legacy_mate_max_draw, 0.05)
+
         # Mate 0: covered by raw_ab_dir `.jsonl.gz` (even with MCTS disagreeing: [0.70, 0.30, 0.0], margin 0.40)
         mvs = ["7,7", "7,8", "8,7", "8,8", "9,7"]
         b_grid = np.zeros((15, 15), dtype=np.uint8)
@@ -566,32 +597,39 @@ class TestUnifyDatasetPipeline(unittest.TestCase):
         win_move_grid[7, 9] = 1
         rot_win_cell = int(np.flatnonzero(_apply_d4_grid(win_move_grid, sym_r).reshape(-1))[0])
 
-        # Mate 1: NOT in raw_ab_dir, detectable by heuristic ([0.85, 0.15, 0.0])
+        # Mate 1: NOT in raw_ab_dir, detectable by tightened default heuristic ([0.98, 0.02, 0.00])
         own1, opp1 = _make_asym_board(20, 4, 4)
-        # Row 2: normal non-mate ([0.55, 0.35, 0.10])
+        # Row 2: strong non-mate ([0.85, 0.15, 0.00]) — would falsely trigger old 0.68 heuristic, MUST stay non-mate under 0.95!
         own2, opp2 = _make_asym_board(21, 4, 4)
+        # Row 3: normal non-mate ([0.55, 0.35, 0.10])
+        own3, opp3 = _make_asym_board(22, 4, 4)
 
-        bins = np.stack([_pack_board(own_rot, opp_rot), _pack_board(own1, opp1), _pack_board(own2, opp2)], axis=0)
-        stms = np.array([1, 1, 1], dtype=np.int8)
-        td0 = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+        bins = np.stack(
+            [_pack_board(own_rot, opp_rot), _pack_board(own1, opp1), _pack_board(own2, opp2), _pack_board(own3, opp3)],
+            axis=0,
+        )
+        stms = np.array([1, 1, 1, 1], dtype=np.int8)
+        td0 = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
         src_wld = np.array([
             [0.70, 0.30, 0.00],  # raw_ab_dir hit
-            [0.85, 0.15, 0.00],  # heuristic fallback hit
+            [0.98, 0.02, 0.00],  # tightened heuristic fallback hit (margin=0.96 >= 0.95)
+            [0.85, 0.15, 0.00],  # strong non-mate (margin=0.70 < 0.95 -> NOT hardened!)
             [0.55, 0.35, 0.10],  # normal non-mate
         ], dtype=np.float32)
         t_wld = np.array([
             [0.20, 0.60, 0.20],
             [0.40, 0.40, 0.20],
+            [0.35, 0.45, 0.20],
             [0.25, 0.55, 0.20],
         ], dtype=np.float32)
 
-        src_pol = np.zeros((3, 225), dtype=np.float32)
-        tea_pol = np.zeros((3, 225), dtype=np.float32)
+        src_pol = np.zeros((4, 225), dtype=np.float32)
+        tea_pol = np.zeros((4, 225), dtype=np.float32)
         occ0 = (own_rot | opp_rot).reshape(-1).astype(bool)
         other_empty0 = [c for c in np.flatnonzero(~occ0) if c != rot_win_cell][0]
         src_pol[0, other_empty0] = 1.0
         tea_pol[0, other_empty0] = 1.0
-        for i, (o, p) in enumerate(((own1, opp1), (own2, opp2)), start=1):
+        for i, (o, p) in enumerate(((own1, opp1), (own2, opp2), (own3, opp3)), start=1):
             e = np.flatnonzero(~(o | p).reshape(-1).astype(bool))
             src_pol[i, e[0]] = 1.0
             tea_pol[i, e[1]] = 1.0
@@ -609,7 +647,7 @@ class TestUnifyDatasetPipeline(unittest.TestCase):
             with gzip.open(os.path.join(raw_dir, "g0.jsonl.gz"), "wt", encoding="utf-8") as gf:
                 gf.write(json.dumps(rec) + "\n")
 
-            # (1) Default legacy_heuristic_fallback=True recovers BOTH mates!
+            # (1) Default tightened thresholds (0.95/0.95/0.05) recover row 0 + row 1 ONLY (row 2 stays non-mate!)
             out_fb = os.path.join(tmp, "out_fb")
             man_fb = unify.unify_dataset(
                 unify.UnifyConfig(
@@ -632,7 +670,7 @@ class TestUnifyDatasetPipeline(unittest.TestCase):
             self.assertEqual(det_fb["legacy_mates_from_raw_ab"], 1)
             self.assertEqual(det_fb["legacy_mates_from_heuristic"], 1)
             self.assertEqual(det_fb["legacy_mates_recovered"], 2)
-            self.assertEqual(det_fb["legacy_nonmate_rows"], 1)
+            self.assertEqual(det_fb["legacy_nonmate_rows"], 2)
 
             rows_fb = _load_all_unified_rows(out_fb)
             k0, sym0 = _canonical_key_for_board(own_rot, opp_rot, self.inv_perms)
@@ -647,7 +685,35 @@ class TestUnifyDatasetPipeline(unittest.TestCase):
             k2, _ = _canonical_key_for_board(own2, opp2, self.inv_perms)
             np.testing.assert_allclose(rows_fb[k2][2], 0.40 * t_wld[2] + 0.60 * src_wld[2], atol=1e-5)
 
-            # (2) legacy_heuristic_fallback=False recovers ONLY raw_ab_dir hit (mate 1 treated as non-mate)
+            k3, _ = _canonical_key_for_board(own3, opp3, self.inv_perms)
+            np.testing.assert_allclose(rows_fb[k3][2], 0.40 * t_wld[3] + 0.60 * src_wld[3], atol=1e-5)
+
+            # (2) Explicit threshold override (0.68/0.70/0.15) still works when intentionally requested
+            out_ov = os.path.join(tmp, "out_ov")
+            man_ov = unify.unify_dataset(
+                unify.UnifyConfig(
+                    output_dir=out_ov,
+                    sources=[
+                        unify.SourceSpec(
+                            name="leg_override",
+                            kind="ab_legacy_relabel",
+                            src_dir=src_dir,
+                            teacher_dir=tea_dir,
+                            raw_ab_dir=raw_dir,
+                            legacy_mate_margin=0.68,
+                            legacy_mate_min_wl=0.70,
+                            legacy_mate_max_draw=0.15,
+                        )
+                    ],
+                    num_buckets=1,
+                    stabilizer_avg=False,
+                )
+            )
+            det_ov = man_ov["sources"]["leg_override"]["details"]
+            self.assertEqual(det_ov["legacy_mates_from_heuristic"], 2)
+            self.assertEqual(det_ov["legacy_mates_recovered"], 3)
+
+            # (3) legacy_heuristic_fallback=False recovers ONLY raw_ab_dir hit (mate 1 treated as non-mate)
             out_nofb = os.path.join(tmp, "out_nofb")
             man_nofb = unify.unify_dataset(
                 unify.UnifyConfig(
@@ -767,7 +833,7 @@ class TestUnifyDatasetPipeline(unittest.TestCase):
                 ab_meta,
                 ab_sc=np.array([29995, 29990], dtype=np.int32),
                 ab_exact=np.array([1, 1], dtype=np.int8),
-                ab_pt=np.array([int(e0[1]), int(e1[1])], dtype=np.int32),
+                ab_move=np.array([int(e0[1]), int(e1[1])], dtype=np.int32),
                 ply=np.array([10, 10], dtype=np.int16),
             )
 
@@ -915,16 +981,16 @@ class TestUnifyDatasetPipeline(unittest.TestCase):
             k_ld, _ = _canonical_key_for_board(own_ld, opp_ld, self.inv_perms)
             self.assertNotIn(k_ld, rows_on)
 
-            man_off = unify.unify_dataset(
+            man_default = unify.unify_dataset(
                 unify.UnifyConfig(
                     output_dir=out_off,
                     sources=[unify.SourceSpec(name="pb", kind="preblended", src_dir=src_dir)],
-                    drop_long_draw_min_stones=0,
                     num_buckets=2,
                 )
             )
-            self.assertEqual(man_off["totals"]["long_draw_dropped"], 0)
-            self.assertEqual(man_off["totals"]["total_unique_kept"], 4)
+            self.assertEqual(man_default["config"]["drop_long_draw_min_stones"], 0)
+            self.assertEqual(man_default["totals"]["long_draw_dropped"], 0)
+            self.assertEqual(man_default["totals"]["total_unique_kept"], 4)
 
     def test_bucketed_multipass_equivalence_1_vs_4_buckets_and_workers(self):
         """num_buckets=1 (workers=1) and num_buckets=4 (workers=2) must produce bit-identical canonical rows."""
@@ -1070,7 +1136,7 @@ class TestUnifyDatasetPipeline(unittest.TestCase):
                 a_meta,
                 ab_sc=np.array([100, -100], dtype=np.int32),
                 ab_exact=np.array([1, 1], dtype=np.int8),
-                ab_pt=np.array([-1, -1], dtype=np.int32),
+                ab_pt=np.array([0, 1], dtype=np.int8),
                 ply=np.array([8, 8], dtype=np.int16),
             )
 
@@ -1166,7 +1232,7 @@ class TestUnifyDatasetPipeline(unittest.TestCase):
                 os.path.join(meta_dir, "part_0000_meta.npz"),
                 ab_sc=np.array([0], dtype=np.int32),
                 ab_exact=np.array([0], dtype=np.int8),
-                ab_pt=np.array([-1], dtype=np.int32),
+                ab_pt=np.array([0], dtype=np.int8),
                 ply=np.array([3], dtype=np.int16),
             )
             _write_katago_shard(
@@ -1181,7 +1247,7 @@ class TestUnifyDatasetPipeline(unittest.TestCase):
                 os.path.join(meta_dir, "part_0001_meta.npz"),
                 ab_sc=np.array([0], dtype=np.int32),
                 ab_exact=np.array([0], dtype=np.int8),
-                ab_pt=np.array([-1], dtype=np.int32),
+                ab_pt=np.array([1], dtype=np.int8),
                 ply=np.array([8], dtype=np.int16),
             )
 
@@ -1201,6 +1267,364 @@ class TestUnifyDatasetPipeline(unittest.TestCase):
             c_right = int(self.perms[sym_id][7 * 15 + 8])
             self.assertEqual(int(p_sym[c_left]), 15000)
             self.assertEqual(int(p_sym[c_right]), 15000)
+
+    def test_p0_1_ab_pt_boolean_flag_never_injects_corner_move(self):
+        """P0-1 regression: `ab_pt` (0/1 perturbed flag) must NEVER be read as a move index or inject onto corner (0,0)."""
+        own0 = np.zeros((15, 15), dtype=np.uint8)
+        opp0 = np.zeros((15, 15), dtype=np.uint8)
+        # Keep corners (0,0) [idx 0] and (1,0) [idx 1] empty; place stones near center
+        own0[7, 7] = 1
+        own0[7, 8] = 1
+        own0[8, 6] = 1
+        opp0[6, 7] = 1
+        opp0[8, 8] = 1
+        opp0[9, 7] = 1
+
+        own1 = own0.copy()
+        opp1 = opp0.copy()
+        own1[6, 8] = 1
+        opp1[9, 8] = 1
+
+        bins = np.stack([_pack_board(own0, opp0), _pack_board(own1, opp1)], axis=0)
+        stms = np.array([1, 1], dtype=np.int8)
+        b24_wld = np.array([[0.45, 0.40, 0.15], [0.50, 0.35, 0.15]], dtype=np.float32)
+        outcomes = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32)
+
+        center_move_0 = 7 * 15 + 9  # empty center cell
+        center_move_1 = 6 * 15 + 6  # empty center cell
+        b24_pol = np.zeros((2, 225), dtype=np.float32)
+        b24_pol[0, center_move_0] = 1.0
+        b24_pol[1, center_move_1] = 1.0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = os.path.join(tmp, "ab_src")
+            meta_pt_only = os.path.join(tmp, "meta_pt_only.npz")
+            meta_best_mv = os.path.join(tmp, "meta_best_mv.npz")
+            raw_npz = os.path.join(tmp, "raw_ab_pt.npz")
+            os.makedirs(src_dir)
+
+            _write_katago_shard(os.path.join(src_dir, "s0.npz"), bins, stms, outcomes, b24_wld, b24_pol)
+            # Production schema: `ab_pt` is 0/1 perturbed flag, NO `ab_move` / `ab_best_move`
+            np.savez_compressed(
+                meta_pt_only,
+                ab_sc=np.array([29995, 29990], dtype=np.int32),
+                ab_exact=np.array([1, 1], dtype=np.int8),
+                ab_pt=np.array([0, 1], dtype=np.int8),
+                ply=np.array([6, 8], dtype=np.int16),
+            )
+
+            out_pt = os.path.join(tmp, "out_pt")
+            man_pt = unify.unify_dataset(
+                unify.UnifyConfig(
+                    output_dir=out_pt,
+                    sources=[unify.SourceSpec(name="ab_w3", kind="ab_fast", src_dir=src_dir, meta_npz=meta_pt_only)],
+                    num_buckets=1,
+                    stabilizer_avg=False,
+                )
+            )
+            det = man_pt["sources"]["ab_w3"]["details"]
+            self.assertEqual(det["ab_exact_mate_rows"], 2)
+            self.assertEqual(det["ab_mate_policy_injected"], 0)
+            self.assertEqual(det["ab_mate_policy_skipped"], 2)
+
+            rows_pt = _load_all_unified_rows(out_pt)
+            for own_g, opp_g, c_mv, bw in ((own0, opp0, center_move_0, b24_wld[0]), (own1, opp1, center_move_1, b24_wld[1])):
+                k, sym = _canonical_key_for_board(own_g, opp_g, self.inv_perms)
+                _, _, got_w, got_p = rows_pt[k]
+                np.testing.assert_allclose(got_w, 0.85 * np.array([1.0, 0.0, 0.0]) + 0.15 * bw, atol=1e-5)
+                # Corners (0,0) and (1,0) MUST have zero policy mass; b24 policy stays 100% on center_move!
+                self.assertEqual(int(got_p[self.perms[sym][0]]), 0)
+                self.assertEqual(int(got_p[self.perms[sym][1]]), 0)
+                self.assertEqual(int(got_p[self.perms[sym][c_mv]]), 30000)
+
+            # `load_raw_ab_mate_lookup()` on `.npz` with `ab_pt` only must also ignore `ab_pt` (canon_move == -1)
+            np.savez_compressed(
+                raw_npz,
+                binaryInputNCHWPacked=bins,
+                ab_sc=np.array([29995, 29990], dtype=np.int32),
+                ab_exact=np.array([1, 1], dtype=np.int8),
+                ab_pt=np.array([0, 1], dtype=np.int8),
+            )
+            lookup = unify.load_raw_ab_mate_lookup(raw_npz, self.inv_perms, self.perms)
+            self.assertEqual(len(lookup), 2)
+            for sign, c_mv in lookup.values():
+                self.assertEqual(sign, 1)
+                self.assertEqual(c_mv, -1)
+
+            # Explicit `ab_best_move` (alongside `ab_pt` 0/1 flag) MUST inject onto `ab_best_move`, ignoring `ab_pt`
+            alt_mv_0 = 8 * 15 + 7
+            alt_mv_1 = 5 * 15 + 7
+            np.savez_compressed(
+                meta_best_mv,
+                ab_sc=np.array([29995, 29990], dtype=np.int32),
+                ab_exact=np.array([1, 1], dtype=np.int8),
+                ab_pt=np.array([0, 1], dtype=np.int8),
+                ab_best_move=np.array([alt_mv_0, alt_mv_1], dtype=np.int32),
+            )
+            out_bm = os.path.join(tmp, "out_bm")
+            man_bm = unify.unify_dataset(
+                unify.UnifyConfig(
+                    output_dir=out_bm,
+                    sources=[unify.SourceSpec(name="ab_bm", kind="ab_fast", src_dir=src_dir, meta_npz=meta_best_mv)],
+                    num_buckets=1,
+                    stabilizer_avg=False,
+                )
+            )
+            self.assertEqual(man_bm["sources"]["ab_bm"]["details"]["ab_mate_policy_injected"], 2)
+            rows_bm = _load_all_unified_rows(out_bm)
+            k0, sym0 = _canonical_key_for_board(own0, opp0, self.inv_perms)
+            _, _, _, p0_bm = rows_bm[k0]
+            self.assertEqual(int(p0_bm[self.perms[sym0][0]]), 0)
+            self.assertEqual(int(p0_bm[self.perms[sym0][center_move_0]]), 15000)
+            self.assertEqual(int(p0_bm[self.perms[sym0][alt_mv_0]]), 15000)
+
+    def test_p0_1_ab_move_policy_injection_winning_mates_only(self):
+        """P0-1 regression: policy injection happens ONLY on winning mates (+20000), NEVER on losing mates (-20000)."""
+        own_w, opp_w = _make_asym_board(701, 4, 4)
+        own_l, opp_l = _make_asym_board(702, 4, 4)
+        bins = np.stack([_pack_board(own_w, opp_w), _pack_board(own_l, opp_l)], axis=0)
+        ew = np.flatnonzero(~(own_w | opp_w).reshape(-1).astype(bool))
+        el = np.flatnonzero(~(own_l | opp_l).reshape(-1).astype(bool))
+
+        b24_wld = np.array([[0.40, 0.40, 0.20], [0.40, 0.40, 0.20]], dtype=np.float32)
+        outcomes = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+        b24_pol = np.zeros((2, 225), dtype=np.float32)
+        b24_pol[0, ew[0]] = 1.0
+        b24_pol[1, el[0]] = 1.0
+
+        # 1) harmonize_ab_fast_arrays: row 0 winning mate (+20000), row 1 losing mate (-20000)
+        _, wld_f, pol_f, mate_f, sign_f, valid_f, diag_f = unify.harmonize_ab_fast_arrays(
+            bins,
+            b24_wld,
+            b24_pol,
+            outcomes,
+            ab_sc=np.array([20000, -20000], dtype=np.int32),
+            ab_exact=np.array([1, 1], dtype=np.int8),
+            ab_move=np.array([int(ew[1]), int(el[1])], dtype=np.int32),
+        )
+        self.assertTrue(bool(np.all(valid_f)))
+        self.assertTrue(bool(np.all(mate_f)))
+        np.testing.assert_array_equal(sign_f, [1, -1])
+        self.assertEqual(diag_f["ab_mate_policy_injected"], 1)
+        self.assertEqual(diag_f["ab_mate_policy_skipped"], 1)
+        np.testing.assert_allclose(wld_f[0], 0.85 * np.array([1.0, 0.0, 0.0]) + 0.15 * b24_wld[0], atol=1e-5)
+        np.testing.assert_allclose(wld_f[1], 0.85 * np.array([0.0, 1.0, 0.0]) + 0.15 * b24_wld[1], atol=1e-5)
+        self.assertAlmostEqual(float(pol_f[0, ew[0]]), 0.50, places=5)
+        self.assertAlmostEqual(float(pol_f[0, ew[1]]), 0.50, places=5)
+        # Losing mate keeps 100% b24 policy (zero mass injected onto el[1])
+        self.assertAlmostEqual(float(pol_f[1, el[0]]), 1.00, places=5)
+        self.assertAlmostEqual(float(pol_f[1, el[1]]), 0.00, places=5)
+
+        # 2) harmonize_ab_legacy_arrays: even if raw_ab_mates carries a legal move for a losing mate, NEVER inject it!
+        kw, sym_w = _canonical_key_for_board(own_w, opp_w, self.inv_perms)
+        kl, sym_l = _canonical_key_for_board(own_l, opp_l, self.inv_perms)
+        raw_mates = {
+            kw: (1, int(self.perms[sym_w][ew[1]])),
+            kl: (-1, int(self.perms[sym_l][el[1]])),
+        }
+        gt = np.zeros((2, 64), dtype=np.float32)
+        gt[:, 0:3] = outcomes
+        gt[:, 16:19] = b24_wld
+        _, wld_l, pol_l, mate_l, sign_l, valid_l, diag_l = unify.harmonize_ab_legacy_arrays(
+            bins,
+            gt,
+            b24_pol,
+            b24_wld,
+            b24_pol,
+            inv_perms=self.inv_perms,
+            raw_ab_mates=raw_mates,
+        )
+        self.assertTrue(bool(np.all(valid_l)))
+        self.assertTrue(bool(np.all(mate_l)))
+        np.testing.assert_array_equal(sign_l, [1, -1])
+        self.assertEqual(diag_l["legacy_mates_from_raw_ab"], 2)
+        self.assertAlmostEqual(float(pol_l[0, ew[0]]), 0.50, places=5)
+        self.assertAlmostEqual(float(pol_l[0, ew[1]]), 0.50, places=5)
+        self.assertAlmostEqual(float(pol_l[1, el[0]]), 1.00, places=5)
+        self.assertAlmostEqual(float(pol_l[1, el[1]]), 0.00, places=5)
+
+        # 3) load_raw_ab_mate_lookup() on `.npz` also omits move (-1) on losing mates
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_npz = os.path.join(tmp, "raw.npz")
+            np.savez_compressed(
+                raw_npz,
+                binaryInputNCHWPacked=bins,
+                ab_sc=np.array([25000, -25000], dtype=np.int32),
+                ab_exact=np.array([1, 1], dtype=np.int8),
+                ab_move=np.array([int(ew[1]), int(el[1])], dtype=np.int32),
+            )
+            lk = unify.load_raw_ab_mate_lookup(raw_npz, self.inv_perms, self.perms)
+            self.assertEqual(lk[kw], (1, int(self.perms[sym_w][ew[1]])))
+            self.assertEqual(lk[kl], (-1, -1))
+
+    def test_p0_1_boolean_ab_move_guard_raises_value_error(self):
+        """P0-1 regression: boolean-only `ab_move` / `ab_best_move` on >=100 mate rows MUST raise ValueError."""
+        n = 120
+        own0, opp0 = _make_asym_board(710, 4, 4)
+        b0 = _pack_board(own0, opp0)
+        bins = np.repeat(b0[None, :, :], n, axis=0)
+        e0 = int(np.flatnonzero(~(own0 | opp0).reshape(-1).astype(bool))[0])
+        b24_wld = np.tile(np.array([[0.40, 0.40, 0.20]], dtype=np.float32), (n, 1))
+        outcomes = np.tile(np.array([[1.0, 0.0, 0.0]], dtype=np.float32), (n, 1))
+        b24_pol = np.zeros((n, 225), dtype=np.float32)
+        b24_pol[:, e0] = 1.0
+        ab_sc = np.full(n, 29990, dtype=np.int32)
+        ab_exact = np.ones(n, dtype=np.int8)
+
+        # (a) 0/1 int8 array on 120 mate rows raises ValueError in harmonize_ab_fast_arrays
+        bool_like_01 = np.array([i % 2 for i in range(n)], dtype=np.int8)
+        with self.assertRaisesRegex(ValueError, "boolean flag"):
+            unify.harmonize_ab_fast_arrays(bins, b24_wld, b24_pol, outcomes, ab_sc, ab_exact, bool_like_01)
+
+        # (b) All-zeros int32 array on 120 mate rows also raises ValueError
+        all_zeros = np.zeros(n, dtype=np.int32)
+        with self.assertRaisesRegex(ValueError, "boolean flag"):
+            unify.harmonize_ab_fast_arrays(bins, b24_wld, b24_pol, outcomes, ab_sc, ab_exact, all_zeros)
+
+        # (c) Boolean dtype raises ValueError even on a small batch
+        with self.assertRaisesRegex(ValueError, "boolean"):
+            unify.harmonize_ab_fast_arrays(
+                bins[:4], b24_wld[:4], b24_pol[:4], outcomes[:4], ab_sc[:4], ab_exact[:4], np.zeros(4, dtype=bool)
+            )
+
+        # (d) All -1 sentinel (unset moves) is allowed and does NOT raise
+        all_unset = np.full(n, -1, dtype=np.int32)
+        _, _, _, _, _, valid_u, diag_u = unify.harmonize_ab_fast_arrays(
+            bins, b24_wld, b24_pol, outcomes, ab_sc, ab_exact, all_unset
+        )
+        self.assertEqual(int(valid_u.sum()), n)
+        self.assertEqual(diag_u["ab_mate_policy_injected"], 0)
+
+        # (e) Guard also triggers in `load_raw_ab_mate_lookup()` and `unify_dataset()` meta_npz
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_npz = os.path.join(tmp, "bad_raw.npz")
+            np.savez_compressed(
+                raw_npz,
+                binaryInputNCHWPacked=bins,
+                ab_sc=ab_sc,
+                ab_exact=ab_exact,
+                ab_best_move=bool_like_01,
+            )
+            with self.assertRaisesRegex(ValueError, "boolean flag"):
+                unify.load_raw_ab_mate_lookup(raw_npz, self.inv_perms, self.perms)
+
+            src_dir = os.path.join(tmp, "src")
+            meta_npz = os.path.join(tmp, "bad_meta.npz")
+            os.makedirs(src_dir)
+            _write_katago_shard(os.path.join(src_dir, "s0.npz"), bins, np.ones(n, dtype=np.int8), outcomes, b24_wld, b24_pol)
+            np.savez_compressed(meta_npz, ab_sc=ab_sc, ab_exact=ab_exact, ab_move=bool_like_01)
+            with self.assertRaisesRegex(ValueError, "boolean flag"):
+                unify.unify_dataset(
+                    unify.UnifyConfig(
+                        output_dir=os.path.join(tmp, "out"),
+                        sources=[unify.SourceSpec(name="bad_ab", kind="ab_fast", src_dir=src_dir, meta_npz=meta_npz)],
+                        num_buckets=1,
+                    )
+                )
+
+    def test_p1_chunked_pass2_singleton_path_identical_across_chunk_boundaries(self):
+        """P1 regression: chunked Pass-2 singleton path (`SINGLETON_CHUNK_ROWS`) matches unchunked bit-for-bit."""
+        self.assertEqual(unify.SINGLETON_CHUNK_ROWS, 65536)
+
+        rng = np.random.default_rng(20261218)
+        n_single = 135  # non-multiple of chunk size 17 -> exercises 8 full + 1 partial chunk
+        boards = [_make_asym_board(800 + i, 4 + (i % 7), 4 + ((i + 2) % 6)) for i in range(n_single)]
+
+        # Include a symmetric board in the middle of a chunk and at a chunk boundary for stabilizer_avg=True
+        sym_own = np.zeros((15, 15), dtype=np.uint8)
+        sym_opp = np.zeros((15, 15), dtype=np.uint8)
+        sym_own[7, 7] = 1
+        sym_opp[6, 7] = 1
+        sym_opp[8, 7] = 1
+        boards[16] = (sym_own, sym_opp)
+
+        sym_own2 = sym_own.copy()
+        sym_opp2 = sym_opp.copy()
+        sym_own2[7, 6] = 1
+        sym_own2[7, 8] = 1
+        boards[34] = (sym_own2, sym_opp2)
+
+        # Also add 4 duplicate records (2 multi-member groups) to verify singleton+multi concatenation
+        rec_boards = list(boards) + [boards[0], boards[1], boards[0], boards[5]]
+        total_recs = len(rec_boards)
+        bins_all = np.stack([_pack_board(o, p) for o, p in rec_boards], axis=0)
+        pols_raw = np.zeros((total_recs, 225), dtype=np.float32)
+        for i, (o, p) in enumerate(rec_boards):
+            occ = (o | p).reshape(-1).astype(bool)
+            pf = rng.random(225).astype(np.float32)
+            pf[occ] = 0.0
+            pf /= pf.sum()
+            pols_raw[i] = pf
+
+        canon_b, canon_p, _, _ = unify.canonicalize_boards_and_policies(bins_all, pols_raw, self.inv_perms)
+        recs = np.empty(total_recs, dtype=unify.BUCKET_DTYPE)
+        recs["board"] = canon_b
+        recs["stm"] = np.array([1 if (i % 2 == 0) else -1 for i in range(total_recs)], dtype=np.int8)
+        recs["is_mate"] = np.array([1 if (i % 11 == 0) else 0 for i in range(total_recs)], dtype=np.uint8)
+        recs["mate_sign"] = np.where(recs["is_mate"] == 1, 1, 0).astype(np.int8)
+        recs["source_kind"] = np.array([i % 4 for i in range(total_recs)], dtype=np.uint8)
+        recs["source_id"] = np.array([i % 2 for i in range(total_recs)], dtype=np.uint16)
+        recs["priority"] = 10
+        recs["row_seq"] = np.arange(total_recs, dtype=np.uint64)
+        recs["weight"] = np.float32(1.0)
+        wlds = rng.dirichlet([2.0, 2.0, 1.0], size=total_recs).astype(np.float32)
+        recs["td0"] = wlds
+        recs["wld"] = wlds
+        recs["pol_u16"] = np.rint(np.clip(canon_p, 0.0, 1.0) * float(unify.BUCKET_POL_SCALE)).astype(np.uint16)
+
+        # Inject a couple of invalid rows (zero WLD) across chunk boundaries to exercise drop accounting
+        recs["wld"][17] = 0.0
+        recs["pol_u16"][51] = 0
+
+        orig_chunk = unify.SINGLETON_CHUNK_ROWS
+        try:
+            unify.SINGLETON_CHUNK_ROWS = 65536
+            arr_full, st_full = unify._dedup_bucket_records(
+                recs,
+                perms=self.perms,
+                stabilizer_avg=True,
+                policy_sum=30000,
+                drop_long_draw_min_stones=0,
+                drop_long_draw_max_margin=0.15,
+                seed=42,
+            )
+
+            unify.SINGLETON_CHUNK_ROWS = 17
+            arr_chunked, st_chunked = unify._dedup_bucket_records(
+                recs,
+                perms=self.perms,
+                stabilizer_avg=True,
+                policy_sum=30000,
+                drop_long_draw_min_stones=0,
+                drop_long_draw_max_margin=0.15,
+                seed=42,
+            )
+        finally:
+            unify.SINGLETON_CHUNK_ROWS = orig_chunk
+
+        for k in ("board", "stm", "td0", "wld", "qpol", "is_mate", "source_kind"):
+            np.testing.assert_array_equal(arr_chunked[k], arr_full[k], err_msg=f"Mismatch in {k}")
+
+        for sk in (
+            "bucket_in",
+            "unique_kept",
+            "merged_groups",
+            "intra_source_d4_merges",
+            "cross_source_d4_merges",
+            "exact_mate_kept",
+            "mate_sign_conflicts",
+            "post_merge_long_draw_dropped",
+            "post_merge_invalid_dropped",
+            "kind_counts",
+            "pol_nonzeros_sum",
+        ):
+            self.assertEqual(st_chunked[sk], st_full[sk], f"Mismatch in stats[{sk!r}]")
+        for hk in ("stones_hist", "pol_top1_hist", "pol_ent_hist"):
+            np.testing.assert_array_equal(st_chunked[hk], st_full[hk], err_msg=f"Mismatch in stats[{hk!r}]")
+        for fk in ("wld_td4_sum", "wld_td0_sum"):
+            np.testing.assert_allclose(st_chunked[fk], st_full[fk], atol=1e-12)
+        self.assertAlmostEqual(st_chunked["pol_top1_sum"], st_full["pol_top1_sum"], places=12)
+        self.assertAlmostEqual(st_chunked["pol_ent_sum"], st_full["pol_ent_sum"], places=12)
 
     @unittest.skipIf(torch is None, "PyTorch is required for GpuKatagoTensorDataset integration test")
     def test_end_to_end_load_with_gpu_katago_tensor_dataset(self):
