@@ -55,6 +55,7 @@ def validate_parity_stamp(
     stamp_path: Path,
     expected_batch_size: int | None = None,
     expected_code_sha256: str | None = None,
+    expected_batch_sizes: Sequence[int] | None = None,
 ) -> list[str]:
     """Return fatal errors if a GPU parity stamp is missing, failed, or stale."""
     errors: list[str] = []
@@ -75,10 +76,30 @@ def validate_parity_stamp(
             f"Stale GPU parity stamp {stamp_path}: code_sha256={data.get('code_sha256')!r} != "
             f"current {expected_sha!r}. Re-run verify-parity after editing Mix9 trainer or LineTable kernels."
         )
-    if expected_batch_size is not None and data.get("batch_size") != expected_batch_size:
-        errors.append(
-            f"GPU parity stamp batch_size={data.get('batch_size')!r} != configured {expected_batch_size}."
-        )
+    req_sizes: list[int] = []
+    if expected_batch_sizes is not None:
+        req_sizes.extend(dict.fromkeys(int(bs) for bs in expected_batch_sizes))
+    elif expected_batch_size is not None:
+        req_sizes.append(int(expected_batch_size))
+    if req_sizes:
+        recorded_list = data.get("batch_sizes")
+        if isinstance(recorded_list, list) and all(isinstance(x, int) for x in recorded_list):
+            covered = set(recorded_list)
+        elif isinstance(data.get("batch_size"), int):
+            covered = {int(data["batch_size"])}
+        else:
+            covered = set()
+        missing = [bs for bs in req_sizes if bs not in covered]
+        if missing:
+            if len(req_sizes) == 1:
+                errors.append(
+                    f"GPU parity stamp batch_size={data.get('batch_size')!r} != configured {req_sizes[0]}."
+                )
+            else:
+                errors.append(
+                    f"GPU parity stamp covers batch_sizes={sorted(covered)} which is missing "
+                    f"configured stage batch size(s) {missing}."
+                )
     return errors
 
 
@@ -533,7 +554,7 @@ def validate_training_plan(
         safety_errors.extend(
             validate_parity_stamp(
                 parity_stamp,
-                expected_batch_size=s1_bs if isinstance(s1_bs, int) else None,
+                expected_batch_sizes=active_bs_list if active_bs_list else None,
             )
         )
 

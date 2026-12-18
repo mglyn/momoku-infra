@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ast
+import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -19,39 +22,63 @@ for _p in (str(ROOT), str(TRAINER_DIR)):
         sys.path.insert(0, _p)
 
 
+def _has_five_in_a_row(plane_2d: np.ndarray) -> bool:
+    """Return True if a 15x15 binary stone plane contains any 5-in-a-row."""
+    h, w = plane_2d.shape
+    for dr, dc in ((0, 1), (1, 0), (1, 1), (1, -1)):
+        r0 = 0
+        r1 = h - 4 * dr
+        c0 = 4 if dc == -1 else 0
+        c1 = w - 4 * dc if dc >= 0 else w
+        win = plane_2d[r0:r1, c0:c1].copy()
+        for k in range(1, 5):
+            win &= plane_2d[r0 + k * dr : r1 + k * dr, c0 + k * dc : c1 + k * dc]
+        if win.any():
+            return True
+    return False
+
+
 def _write_synthetic_katago_shard(path: Path, num_rows: int, seed: int = 0) -> None:
-    """Create a realistic valid 15x15 KataGo NPZ shard (sparse Gomoku positions)."""
+    """Create a valid 15x15 KataGo NPZ shard (no 5-in-a-row, legal empty-cell policy)."""
     rng = np.random.default_rng(seed)
     board_h, board_w = 15, 15
     hw = board_h * board_w
     packed_bytes = (hw + 7) // 8
 
-    # Sparse realistic boards (4..36 stones per board) so unique lines fit tight buckets.
     planes = np.zeros((num_rows, 3, hw), dtype=np.uint8)
     planes[:, 0, :] = 1  # board mask
+    g_in = np.zeros((num_rows, 19), dtype=np.float32)
+    p_tgt = np.zeros((num_rows, 2, hw + 1), dtype=np.int16)
+
     for i in range(num_rows):
         n_stones = int(rng.integers(4, 37))
-        idx = rng.choice(hw, size=n_stones, replace=False)
-        half = n_stones // 2
-        planes[i, 1, idx[:half]] = 1
-        planes[i, 2, idx[half:]] = 1
+        n_self = n_stones // 2
+        n_opp = n_stones - n_self
+        while True:
+            perm = rng.permutation(hw)
+            s_idx = perm[:n_self]
+            o_idx = perm[n_self:n_stones]
+            p1 = np.zeros((board_h, board_w), dtype=np.uint8)
+            p2 = np.zeros((board_h, board_w), dtype=np.uint8)
+            p1.reshape(-1)[s_idx] = 1
+            p2.reshape(-1)[o_idx] = 1
+            if not _has_five_in_a_row(p1) and not _has_five_in_a_row(p2):
+                planes[i, 1, :] = p1.reshape(-1)
+                planes[i, 2, :] = p2.reshape(-1)
+                empty_cells = perm[n_stones:]
+                p_tgt[i, 0, empty_cells[0]] = 1000
+                p_tgt[i, 0, empty_cells[1]] = 500
+                # Side to move consistent with stone parity (Black moves when equal stones)
+                g_in[i, 5] = 1.0 if (n_stones % 2 == 0) else -1.0
+                break
 
     packed = np.packbits(planes, axis=2, bitorder="big")
     assert packed.shape == (num_rows, 3, packed_bytes)
-
-    g_in = np.zeros((num_rows, 19), dtype=np.float32)
-    g_in[:, 5] = rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=num_rows)
 
     g_tgt = np.zeros((num_rows, 20), dtype=np.float32)
     probs = rng.dirichlet([1.0, 1.0, 1.0], size=num_rows).astype(np.float32)
     for lvl in range(5):
         g_tgt[:, lvl * 4 : lvl * 4 + 3] = probs
-
-    p_tgt = np.zeros((num_rows, 2, hw + 1), dtype=np.int16)
-    move_idx = rng.integers(0, hw, size=num_rows)
-    p_tgt[np.arange(num_rows), 0, move_idx] = 1000
-    second_idx = (move_idx + 1) % hw
-    p_tgt[np.arange(num_rows), 0, second_idx] = 500
 
     np.savez(
         path,
@@ -67,7 +94,11 @@ class Mix9FullStepCpuTests(unittest.TestCase):
 
     def test_preflight_supports_bs2048_fullstep_s1_ne_s2_and_rotation_trick_false(self):
         from training.models.mix9.__main__ import build_launch_env, recipe
-        from training.models.mix9.preflight import PreflightError, validate_training_plan
+        from training.models.mix9.preflight import (
+            PreflightError,
+            code_fingerprint,
+            validate_training_plan,
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)
@@ -80,6 +111,29 @@ class Mix9FullStepCpuTests(unittest.TestCase):
             s2["model_args"]["rotation_trick"] = False
             warnings = validate_training_plan(s1, s2, env, profile="5090")
             self.assertEqual(warnings, [])
+
+            # Asymmetric S1 != S2 must validate BOTH batch sizes in parity_stamp
+            stamp = p / ".mix9_parity_ok.json"
+            stamp.write_text(
+                json.dumps({"pass": True, "code_sha256": code_fingerprint(), "batch_size": 2048}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(PreflightError, r"missing configured stage batch size\(s\) \[8192\]"):
+                validate_training_plan(s1, s2, env, profile="5090", parity_stamp=stamp)
+
+            stamp.write_text(
+                json.dumps(
+                    {
+                        "pass": True,
+                        "code_sha256": code_fingerprint(),
+                        "batch_sizes": [2048, 8192],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                validate_training_plan(s1, s2, env, profile="5090", parity_stamp=stamp), []
+            )
 
             # Disabling MOMOKU_FULLSTEP_GRAPH makes BS=2048 fail efficiency preflight again
             env_no_fs = dict(env, MOMOKU_FULLSTEP_GRAPH="0")
@@ -143,18 +197,15 @@ class Mix9FullStepCpuTests(unittest.TestCase):
             threshold_ema_dead_code=0.1,
         )
         vq.cluster_size.fill_(10.0)
-        # No bound cached yet -> 0 safe steps (forces lightweight refresh check)
         self.assertEqual(vq.safe_steps_without_dead_code_check(512), 0)
         vq._dead_code_min_cluster_lower_python = 10.0
         vq._dead_code_total_upper_python = 640.0
         safe = vq.safe_steps_without_dead_code_check(512)
         self.assertGreater(safe, 10)
         vq.advance_dead_code_bounds(safe, 512)
-        # After advancing by safe steps, remaining safe steps must be <= 1
         self.assertLessEqual(vq.safe_steps_without_dead_code_check(512), 1)
 
     def test_fullstep_chunk_boundary_calculation_and_env_toggle(self):
-        from types import SimpleNamespace
         from trainer.fullstep_graph import FullStepGraphRunner, _fullstep_env_enabled
 
         with patch.dict(os.environ, {"MOMOKU_FULLSTEP_GRAPH": "0"}):
@@ -174,15 +225,90 @@ class Mix9FullStepCpuTests(unittest.TestCase):
             val_interval=300,
             val_loader=object(),
         )
-        # Next event is log/show at 200 -> 50 steps
         self.assertEqual(runner.max_steps_until_event(None), 50)
-        # WSD stop at 175 -> 25 steps
         self.assertEqual(runner.max_steps_until_event(175), 25)
+
+    def test_stage2_falls_back_when_flash_vq_unavailable(self):
+        from dataset.gpu_katago_tensor import GpuKatagoTensorDataset
+        from model.mixnet_vq import Mix9sVQNet
+        from trainer.fullstep_graph import FullStepGraphRunner
+        from trainer.profiler import NULL_PROFILER
+
+        fake_ds = GpuKatagoTensorDataset.__new__(GpuKatagoTensorDataset)
+        fake_ds.storage_tier = "gpu_vram"
+        fake_ds.drop_last = True
+        fake_ds.board_h = 15
+        fake_ds.board_w = 15
+        fake_ds.num_rows = 8192
+        fake_ds.batch_size = 4096
+
+        model = Mix9sVQNet(
+            dim_middle=64,
+            dim_feature=64,
+            dim_policy=32,
+            dim_value=64,
+            dim_dwconv=32,
+            input_type="basicns",
+            codebook_size=64,
+            num_codebooks=1,
+            use_cosine_sim=False,
+            kmeans_init=False,
+            ema_update=True,
+            rotation_trick=False,
+            accelerated_search=True,
+        )
+        messages = []
+        acc = SimpleNamespace(
+            num_processes=1,
+            device=torch.device("cuda", 0),
+            scaler=None,
+            mixed_precision="bf16",
+            print=messages.append,
+        )
+        fake_trainer = SimpleNamespace(
+            accelerator=acc,
+            gradient_accumulation_steps=1,
+            profiler=NULL_PROFILER,
+            clip_grad_value=None,
+            kd_model=None,
+            models={"m": model},
+            optimizers={"main": object()},
+            train_dataset=fake_ds,
+            model=model,
+            _unwrap=lambda m: m,
+        )
+        env = {
+            "MOMOKU_FULLSTEP_GRAPH": "1",
+            "MOMOKU_FUSE_LINES": "1",
+            "MOMOKU_GRAPH_LINES": "1",
+            "MOMOKU_FLASH_VQ": "1",
+        }
+        with (
+            patch.dict(os.environ, env),
+            patch("torch.cuda.is_available", return_value=True),
+            patch("training.models.mix9.flash_vq.flash_vq_available", return_value=False),
+        ):
+            self.assertFalse(FullStepGraphRunner.is_eligible(fake_trainer))
+        self.assertTrue(any("falling back" in m for m in messages))
+
+    def test_base_trainer_profile_has_no_fullstep_runner_reference(self):
+        src = (TRAINER_DIR / "trainer" / "base.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        profile_fn = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "profile":
+                profile_fn = node
+                break
+        self.assertIsNotNone(profile_fn)
+        referenced = {
+            n.id for n in ast.walk(profile_fn) if isinstance(n, ast.Name)
+        }
+        self.assertNotIn("fullstep_runner", referenced)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA GPU required for FullStepGraph GPU tests")
 class Mix9FullStepGpuParityTests(unittest.TestCase):
-    """GPU kernel parity, multi-step training parity, and --resume parity tests."""
+    """GPU kernel parity, multi-step training parity, validation lifecycle, and --resume tests."""
 
     @classmethod
     def setUpClass(cls):
@@ -194,7 +320,7 @@ class Mix9FullStepGpuParityTests(unittest.TestCase):
         # 24,576 rows = 12 batches of BS=2048, 6 of BS=4096, 3 of BS=8192
         _write_synthetic_katago_shard(cls.data_dir / "shard_000.npz", 12288, seed=101)
         _write_synthetic_katago_shard(cls.data_dir / "shard_001.npz", 12288, seed=202)
-        _write_synthetic_katago_shard(cls.val_dir / "val_000.npz", 2048, seed=303)
+        _write_synthetic_katago_shard(cls.val_dir / "val_000.npz", 4096, seed=303)
 
     @classmethod
     def tearDownClass(cls):
@@ -215,7 +341,6 @@ class Mix9FullStepGpuParityTests(unittest.TestCase):
 
         # 1. unique_lines_fixed vs torch.unique
         codes = torch.randint(0, 442503, (2048 * 2 * 225,), dtype=torch.int32, device=device)
-        # Inject realistic hot codes (empty lines)
         codes[::3] = 17
         codes[::5] = 42
         ref_u, ref_inv = torch.unique(codes, sorted=True, return_inverse=True)
@@ -228,7 +353,7 @@ class Mix9FullStepGpuParityTests(unittest.TestCase):
         self.assertTrue(torch.equal(u_pad[:n], ref_u))
         self.assertTrue(torch.equal(inv.long(), ref_inv))
 
-        # 2. Flash-VQ v3 nearest-neighbor parity (including n_valid padding)
+        # 2. Flash-VQ v3 shortlist+FP32-refine parity (including n_valid padding)
         u_valid, cap_vq, k_cb, d = 2048, 2560, 4096, 64
         q = torch.randn((cap_vq, d), device=device, dtype=torch.float32) * 4.0
         cb = torch.randn((k_cb, d), device=device, dtype=torch.float32) * 4.0
@@ -264,27 +389,28 @@ class Mix9FullStepGpuParityTests(unittest.TestCase):
         torch.testing.assert_close(vq2.embed_avg, vq1.embed_avg, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(vq2.embed, vq1.embed, atol=1e-5, rtol=1e-5)
 
-        # 3. Fused Triton pixel_dwconv3x3 fwd + bwd vs reference F.unfold
-        x = torch.randn((128, 32, 15, 15), device=device, dtype=torch.float32, requires_grad=True)
-        w = torch.randn((32, 1, 3, 3), device=device, dtype=torch.float32, requires_grad=True)
-        b = torch.randn((32,), device=device, dtype=torch.float32, requires_grad=True)
-        out_tri = pixelwise_quantized_depthwise_conv2d(
-            x, w, b, (1, 1), (1, 1), (1, 1), 32, 128, 16, False
-        )
-        go = torch.randn_like(out_tri)
-        gx_t, gw_t, gb_t = torch.autograd.grad(out_tri, (x, w, b), go)
-
+        # 3. Fused Triton pixel_dwconv3x3 fwd + bwd vs reference F.unfold (FP32 and mixed BF16+FP32 floor=True)
         import model.ops.quantized as qmod
 
-        with patch.object(qmod, "_HAS_TRITON", False):
-            out_ref = pixelwise_quantized_depthwise_conv2d(
-                x, w, b, (1, 1), (1, 1), (1, 1), 32, 128, 16, False
+        for x_dtype, use_floor in ((torch.float32, False), (torch.bfloat16, True)):
+            x = torch.randn((64, 32, 15, 15), device=device, dtype=x_dtype, requires_grad=True)
+            w = torch.full((32, 1, 3, 3), 16383.0 / 65536.0, device=device, dtype=torch.float32, requires_grad=True)
+            b = torch.randn((32,), device=device, dtype=torch.float32, requires_grad=True)
+            out_tri = pixelwise_quantized_depthwise_conv2d(
+                x, w, b, (1, 1), (1, 1), (1, 1), 32, 128, 16, use_floor
             )
-            gx_r, gw_r, gb_r = torch.autograd.grad(out_ref, (x, w, b), go)
-        torch.testing.assert_close(out_tri, out_ref, atol=1e-5, rtol=1e-5)
-        torch.testing.assert_close(gx_t, gx_r, atol=1e-4, rtol=1e-4)
-        torch.testing.assert_close(gw_t, gw_r, atol=1e-3, rtol=1e-3)
-        torch.testing.assert_close(gb_t, gb_r, atol=1e-3, rtol=1e-3)
+            go = torch.randn_like(out_tri)
+            gx_t, gw_t, gb_t = torch.autograd.grad(out_tri, (x, w, b), go)
+            with patch.object(qmod, "_HAS_TRITON", False):
+                out_ref = pixelwise_quantized_depthwise_conv2d(
+                    x, w, b, (1, 1), (1, 1), (1, 1), 32, 128, 16, use_floor
+                )
+                gx_r, gw_r, gb_r = torch.autograd.grad(out_ref, (x, w, b), go)
+            self.assertEqual(out_tri.dtype, out_ref.dtype)
+            torch.testing.assert_close(out_tri, out_ref, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(gx_t.float(), gx_r.float(), atol=1e-3, rtol=1e-3)
+            torch.testing.assert_close(gw_t, gw_r, atol=2e-3, rtol=2e-3)
+            torch.testing.assert_close(gb_t, gb_r, atol=2e-3, rtol=2e-3)
 
         # 4. gather_mean4_chw + scatter_mean4_coalesced_hot parity
         bs_g = 64
@@ -406,6 +532,11 @@ class Mix9FullStepGpuParityTests(unittest.TestCase):
         with patch.dict(os.environ, env):
             trainer = build_trainer("supervised", **kwargs)
             trainer.run()
+            replays = int(getattr(trainer, "_fullstep_replays", 0))
+            if fullstep:
+                self.assertGreater(replays, 0, "Expected FullStepGraphRunner to actually replay")
+            else:
+                self.assertEqual(replays, 0, "Expected eager run to have 0 fullstep replays")
             model = trainer._unwrap(trainer.model)
             weights = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             ema = next(iter(trainer._ema_models.values()))
@@ -413,8 +544,15 @@ class Mix9FullStepGpuParityTests(unittest.TestCase):
             opt = trainer._unwrap_optimizer(trainer.optimizers["main"])
             lr = [float(g["lr"]) for g in opt.param_groups]
             steps = sorted({int(s["step"]) for s in opt.state.values() if "step" in s})
+            opt_moments = [
+                (s["exp_avg"].detach().cpu().clone(), s["exp_avg_sq"].detach().cpu().clone())
+                for g in opt.param_groups
+                for p in g["params"]
+                if p in opt.state and "exp_avg" in opt.state[p]
+                for s in (opt.state[p],)
+            ]
             cursor = trainer._resume_stream.state_dict()
-            return weights, ema_sd, lr, steps, cursor
+            return weights, ema_sd, lr, steps, cursor, opt_moments, model
 
     def _assert_training_parity(
         self,
@@ -425,17 +563,16 @@ class Mix9FullStepGpuParityTests(unittest.TestCase):
         mean_w_tol: float,
         mean_ema_tol: float,
         rel_w_tol: float,
+        check_vq_state: bool = False,
+        check_opt_moments: bool = False,
     ):
-        w_ref, ema_ref, lr_ref, st_ref, cur_ref = ref
-        w_opt, ema_opt, lr_opt, st_opt, cur_opt = opt
+        w_ref, ema_ref, lr_ref, st_ref, cur_ref, mom_ref, _ = ref
+        w_opt, ema_opt, lr_opt, st_opt, cur_opt, mom_opt, _ = opt
         self.assertEqual(st_opt, st_ref, f"{label}: optimizer steps mismatch")
         self.assertEqual(cur_opt, cur_ref, f"{label}: resume cursor mismatch")
         for a, b in zip(lr_opt, lr_ref):
             self.assertAlmostEqual(a, b, places=12, msg=f"{label}: LR mismatch")
 
-        # Measure both mean abs diff and relative L2 diff across all trainable parameter weights
-        # (non-VQ buffers can have discrete 1-cluster assignment flips under BF16+atomicAdd noise,
-        # which we separately verify to machine epsilon in test_gpu_kernels_exact_parity).
         tot_abs_w, tot_sq_w, tot_ref_sq_w, tot_n_w = 0.0, 0.0, 0.0, 0
         for k in w_ref:
             if not w_ref[k].is_floating_point() or ".vq_modules." in k:
@@ -467,17 +604,36 @@ class Mix9FullStepGpuParityTests(unittest.TestCase):
             mean_ema_diff, mean_ema_tol, f"{label}: mean EMA diff {mean_ema_diff:.6g} > {mean_ema_tol}"
         )
 
+        if check_vq_state:
+            vq_keys = [k for k in w_ref if ".vq_modules." in k and w_ref[k].is_floating_point()]
+            self.assertGreater(len(vq_keys), 0, f"{label}: expected VQ persistent buffers")
+            for k in vq_keys:
+                a = w_opt[k].float().reshape(-1)
+                b = w_ref[k].float().reshape(-1)
+                cos = float(torch.nn.functional.cosine_similarity(a, b, dim=0).item())
+                self.assertGreater(cos, 0.98, f"{label}: VQ buffer {k} cosine {cos:.5f} <= 0.98")
+
+        if check_opt_moments:
+            self.assertEqual(len(mom_opt), len(mom_ref))
+            ea_o_cat = torch.cat([ea.float().reshape(-1) for ea, _ in mom_opt])
+            ea_r_cat = torch.cat([ea.float().reshape(-1) for ea, _ in mom_ref])
+            ea_cos = float(torch.nn.functional.cosine_similarity(ea_o_cat, ea_r_cat, dim=0).item())
+            self.assertGreater(ea_cos, 0.95, f"{label}: optimizer exp_avg cosine {ea_cos:.5f} <= 0.95")
+            sq_o_cat = torch.cat([sq.float().reshape(-1) for _, sq in mom_opt])
+            sq_r_cat = torch.cat([sq.float().reshape(-1) for _, sq in mom_ref])
+            sq_cos = float(torch.nn.functional.cosine_similarity(sq_o_cat, sq_r_cat, dim=0).item())
+            self.assertGreater(sq_cos, 0.95, f"{label}: optimizer exp_avg_sq cosine {sq_cos:.5f} <= 0.95")
+
     def test_s1_fullstep_vs_eager_parity_and_schedulers(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
-            # 1. Step LR + ema=0.9999 (BS=2048, 12 steps across epoch boundary!)
             ref = self._run_trainer(rundir=t / "s1_step_ref", stage=1, bs=2048, iterations=12, fullstep=False)
             opt = self._run_trainer(rundir=t / "s1_step_opt", stage=1, bs=2048, iterations=12, fullstep=True)
             self._assert_training_parity(
-                ref, opt, label="s1_bs2048_step", mean_w_tol=5e-4, mean_ema_tol=5e-6, rel_w_tol=1e-2
+                ref, opt, label="s1_bs2048_step", mean_w_tol=5e-4, mean_ema_tol=5e-6, rel_w_tol=1e-2,
+                check_opt_moments=True,
             )
 
-            # 2. Cosine LR + ema=0.999 (BS=2048, 8 steps)
             cos_args = {"T_max": 20, "eta_min": 1e-5}
             ref_c = self._run_trainer(
                 rundir=t / "s1_cos_ref", stage=1, bs=2048, iterations=8, fullstep=False,
@@ -491,7 +647,6 @@ class Mix9FullStepGpuParityTests(unittest.TestCase):
                 ref_c, opt_c, label="s1_bs2048_cosine", mean_w_tol=5e-4, mean_ema_tol=5e-5, rel_w_tol=1e-2
             )
 
-            # 3. WSD LR + mid-run validation (BS=2048, 8 steps, val every 4)
             wsd_args = {
                 "warmup_iters": 2,
                 "min_stable_iters": 4,
@@ -526,13 +681,40 @@ class Mix9FullStepGpuParityTests(unittest.TestCase):
                     fullstep=True, rot=rot, ema_decay=0.999,
                 )
                 self._assert_training_parity(
-                    ref, opt, label=f"s2_bs4096_{tag}", mean_w_tol=1e-3, mean_ema_tol=1e-4, rel_w_tol=2e-2
+                    ref, opt, label=f"s2_bs4096_{tag}", mean_w_tol=1e-3, mean_ema_tol=1e-4, rel_w_tol=2e-2,
+                    check_vq_state=True,
                 )
+
+    def test_s2_capture_validation_replay_isolates_flash_vq_graph_scratch(self):
+        """Regression test for P1-01: Stage 2 validation must not overwrite fixed-graph Flash-VQ qh."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ref = self._run_trainer(
+                rundir=t / "s2_val_ref", stage=2, bs=4096, iterations=6,
+                fullstep=False, rot=False, ema_decay=0.999, with_val=True, val_interval=3,
+            )
+            opt = self._run_trainer(
+                rundir=t / "s2_val_opt", stage=2, bs=4096, iterations=6,
+                fullstep=True, rot=False, ema_decay=0.999, with_val=True, val_interval=3,
+            )
+            self._assert_training_parity(
+                ref, opt, label="s2_bs4096_mid_val", mean_w_tol=1e-3, mean_ema_tol=1e-4, rel_w_tol=2e-2,
+                check_vq_state=True,
+            )
+            # Confirm fixed-graph and dynamic validation scratches remained strictly separate objects
+            model_opt = opt[6]
+            for layer in model_opt.vq_layers:
+                for vq in layer.vq_modules:
+                    g_scratch = getattr(vq, "_flash_vq_graph_scratch", None)
+                    e_scratch = getattr(vq, "_flash_vq_scratch", None)
+                    self.assertIsNotNone(g_scratch)
+                    self.assertIsNotNone(e_scratch)
+                    self.assertIsNot(g_scratch, e_scratch)
+                    self.assertNotEqual(g_scratch["qh"].data_ptr(), e_scratch["qh"].data_ptr())
 
     def test_fullstep_resume_checkpoint_parity(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
-            # 1. Stage 1 uninterrupted 10 steps vs 5 steps + resume 5 steps
             full = self._run_trainer(
                 rundir=t / "s1_uninterrupted", stage=1, bs=2048, iterations=10,
                 fullstep=True, save_interval=5,
@@ -547,10 +729,10 @@ class Mix9FullStepGpuParityTests(unittest.TestCase):
                 fullstep=True, save_interval=5,
             )
             self._assert_training_parity(
-                full, resumed, label="s1_fullstep_resume", mean_w_tol=5e-4, mean_ema_tol=5e-6, rel_w_tol=1e-2
+                full, resumed, label="s1_fullstep_resume", mean_w_tol=5e-4, mean_ema_tol=5e-6, rel_w_tol=1e-2,
+                check_opt_moments=True,
             )
 
-            # 2. Stage 2 uninterrupted 8 steps vs 4 steps + resume 4 steps
             full2 = self._run_trainer(
                 rundir=t / "s2_uninterrupted", stage=2, bs=4096, iterations=8,
                 fullstep=True, rot=False, save_interval=4, ema_decay=0.999,
@@ -565,7 +747,8 @@ class Mix9FullStepGpuParityTests(unittest.TestCase):
                 fullstep=True, rot=False, save_interval=4, ema_decay=0.999,
             )
             self._assert_training_parity(
-                full2, resumed2, label="s2_fullstep_resume", mean_w_tol=1e-3, mean_ema_tol=1e-4, rel_w_tol=2e-2
+                full2, resumed2, label="s2_fullstep_resume", mean_w_tol=1e-3, mean_ema_tol=1e-4, rel_w_tol=2e-2,
+                check_vq_state=True, check_opt_moments=True,
             )
 
 

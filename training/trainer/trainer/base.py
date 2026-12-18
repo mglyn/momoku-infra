@@ -5268,6 +5268,7 @@ class BaseTrainer:
 
         primary_exception = None
         fullstep_runner = None
+        self._fullstep_replays = 0
         self._checkpoint_safe = False
         self._known_divergent = False
         # Defensive: checks queued by a previous aborted run() in this process
@@ -5333,6 +5334,7 @@ class BaseTrainer:
                             self._train_data_iter = iter(self.train_loader)
                         elif steps_done > 0:
                             used_fullstep = True
+                            self._fullstep_replays = fullstep_runner.total_replays
                             self._optimizer_state_mutated = True
                             st.iteration += steps_done
                             st.rows += steps_done * self.batch_size
@@ -5639,11 +5641,6 @@ class BaseTrainer:
             primary_exception = exc
             raise
         finally:
-            if fullstep_runner is not None:
-                try:
-                    fullstep_runner.pause_for_eager()
-                except BaseException:
-                    pass
             try:
                 self._shutdown_resources()
             except BaseException as shutdown_exc:

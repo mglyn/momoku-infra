@@ -247,11 +247,12 @@ def _pixel_dwconv3x3_fwd_op(
     floor: bool,
 ) -> Tensor:
     b, c, h, w = x.shape
-    out_dtype = torch.promote_types(x.dtype, weight.dtype)
+    prod_dtype = torch.promote_types(x.dtype, weight.dtype)
+    out_dtype = prod_dtype
     if bias is not None:
         out_dtype = torch.promote_types(out_dtype, bias.dtype)
     x_c = x.contiguous()
-    w_c = weight.to(x_c.dtype).contiguous()
+    w_c = weight.to(prod_dtype).contiguous()
     has_bias = bias is not None
     b_c = bias.to(out_dtype).contiguous() if has_bias else w_c
     out = torch.empty((b, c, h, w), dtype=out_dtype, device=x.device)
@@ -272,7 +273,7 @@ def _pixel_dwconv3x3_fwd_op(
                 QMIN=qmin,
                 QMAX=qmax,
                 FLOOR=bool(floor),
-                IS_BF16=(x_c.dtype == torch.bfloat16),
+                IS_BF16=(prod_dtype == torch.bfloat16),
                 BOARDS_PER_CTA=bpc,
                 num_warps=4,
             )

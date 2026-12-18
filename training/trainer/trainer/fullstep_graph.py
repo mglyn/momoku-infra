@@ -88,6 +88,8 @@ class FullStepGraphRunner:
         self._cap1: int = 0
         self._cap2: int = 0
         self._vq_modules: list[tuple[VectorQuantize, int]] = []
+        self._vq_graph_scratches: list[dict[str, torch.Tensor]] = []
+        self.total_replays: int = 0
 
     @classmethod
     def is_eligible(cls, trainer) -> bool:
@@ -128,6 +130,14 @@ class FullStepGraphRunner:
         if isinstance(unwrapped, Mix9sVQNet):
             # Stage 2 zero-sync VQ requires Flash-VQ (D=64, single codebook, L2, no entropy reg)
             if os.environ.get("MOMOKU_FLASH_VQ") != "1":
+                return False
+            from training.models.mix9.flash_vq import flash_vq_available
+
+            if not flash_vq_available(acc.device):
+                acc.print(
+                    "[FullStepGraph] Flash-VQ CUDA library unavailable on this host; "
+                    "falling back to eager + chunked Triton VQ for Stage 2."
+                )
                 return False
             for layer in unwrapped.vq_layers:
                 if layer.num_codebooks != 1:
@@ -479,6 +489,13 @@ class FullStepGraphRunner:
         torch.cuda.synchronize(self.device)
         self._graph = graph
         self._captured = True
+        if self.is_stage2:
+            # Pin strong references to every fixed-bucket Flash-VQ scratch dict/tensor
+            # referenced by the captured graph so eager/validation can never invalidate them.
+            self._vq_graph_scratches = [
+                dict(getattr(vq, "_flash_vq_graph_scratch", {}))
+                for vq, _ in self._vq_modules
+            ]
 
         # Restore exact pre-warmup state & set real starting data cursor!
         self._restore_mutable_state(snap)
@@ -507,6 +524,10 @@ class FullStepGraphRunner:
 
     def resume_from_eager(self) -> None:
         """Re-attach fullstep context and static grad buffers after validation or an eager step."""
+        # Ensure any asynchronous eager EMA update has completed before graph replay mutates weights.
+        self.trainer._wait_for_ema_before_optimizer()
+        if getattr(self.trainer, "_ema_update_done", None) is not None:
+            self.trainer._ema_update_done = None
         table = getattr(self.unwrapped_model, "_line_table", None)
         if table is not None and self._fullstep_ctx is not None:
             table._fullstep_ctx = self._fullstep_ctx
@@ -574,10 +595,16 @@ class FullStepGraphRunner:
         self._aux_sum_buf.zero_()
         self._all_finite_buf.fill_(True)
 
+        # Wait on any pending asynchronous eager EMA event before mutating live weights in-graph.
+        if getattr(self.trainer, "_ema_update_done", None) is not None:
+            self.trainer._wait_for_ema_before_optimizer()
+            self.trainer._ema_update_done = None
+
         # Tight zero-overhead replay loop!
         graph = self._graph
         for _ in range(k):
             graph.replay()
+        self.total_replays += k
 
         # Commit host counters
         self._opt_plan.commit_host_steps(k)

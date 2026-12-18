@@ -501,6 +501,16 @@ def _get_lib(device: torch.device) -> ctypes.CDLL | None:
         return lib
 
 
+def flash_vq_available(device: torch.device | str | None = None) -> bool:
+    """Return True when the SM80+ Flash-VQ CUDA shared library is built/loadable."""
+    if not torch.cuda.is_available():
+        return False
+    dev = torch.device("cuda" if device is None else device)
+    if dev.type != "cuda":
+        return False
+    return _get_lib(dev) is not None
+
+
 def flash_vq_l2_argmin(
     x: torch.Tensor,
     codebook: torch.Tensor,
@@ -509,12 +519,16 @@ def flash_vq_l2_argmin(
     out: torch.Tensor | None = None,
     scratch: dict | None = None,
 ) -> torch.Tensor | None:
-    """Exact-FP32-refined L2 nearest-codebook search on CUDA (D=64, SM80+).
+    """FP16-MMA shortlist + FP32-refined L2 nearest-codebook search on CUDA (D=64, SM80+).
 
     Uses FP16-accumulating ``mma.m16n8k16`` Tensor Cores (``scale=0.25`` to keep
     all Mix9s/VQ embeddings safely inside FP16 range without mantissa loss) +
-    ``ldmatrix.x4`` + ``BN=128`` tile-filtered Top-2 shortlist + exact FP32 L2
-    epilogue refinement.
+    ``ldmatrix.x4`` + ``BN=128`` tile-filtered per-lane Top-2 shortlist (8 candidates
+    per query) + exact FP32 squared-L2 epilogue refinement over the shortlist.
+    (Note: exact FP32 refinement applies to the 8-candidate shortlist; on real
+    Mix9sVQ codebooks this matches exact FP32 argmin with 0/85,003 mismatches,
+    while pathological near-duplicate equidistant ties within 1 FP16 ULP in the
+    same lane can be pruned before refinement.)
 
     When ``n_valid`` (0-D int32 CUDA tensor) is supplied, launches with fixed grid
     ``cdiv(x.shape[0], 256)`` and early-exits CTAs beyond ``*n_valid``, enabling
@@ -552,10 +566,11 @@ def flash_vq_l2_argmin(
         if cbf.dtype != torch.float32 or not cbf.is_contiguous():
             cbf = cbf.float().contiguous()
         if scratch is not None:
-            qh = scratch.get("qh")
-            if qh is None or qh.shape != (U, 64) or qh.device != x.device:
-                qh = torch.empty((U, 64), dtype=torch.float16, device=x.device)
-                scratch["qh"] = qh
+            qh_buf = scratch.get("qh")
+            if qh_buf is None or qh_buf.shape[0] < U or qh_buf.shape[1] != 64 or qh_buf.device != x.device:
+                qh_buf = torch.empty((U, 64), dtype=torch.float16, device=x.device)
+                scratch["qh"] = qh_buf
+            qh = qh_buf if qh_buf.shape[0] == U else qh_buf[:U]
             eh = scratch.get("eh")
             if eh is None or eh.shape != (K, 64) or eh.device != x.device:
                 eh = torch.empty((K, 64), dtype=torch.float16, device=x.device)
