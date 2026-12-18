@@ -5,7 +5,7 @@ Verifies on 15x15 Freestyle boards (real `.npz` shard + legal synthetic boards):
   1. Fused Residual+RMSNorm (`gemmGrpResRmsKernel` V3) activates and logs `[FC_AUTOTUNE]`
      `fRms=1` telemetry under `KATAGO_FASTCUDA_VERBOSE=1` (fails closed if unfused).
   2. Single-chunk (`B=85`) vs multi-chunk (`B=170`) determinism with `FORCE_FUSED_RMS=1`
-     is strictly bit-exact (`max_diff == 0.0`) across `v=3`/`v=4` tile variants.
+     is strictly bit-exact (`max_diff == 0.0`) and reports the autotuned tile variants covered.
   3. Fused (`FORCE_FUSED_RMS=1`) vs unfused (`FORCE_FUSED_RMS=0`) parity under pinned
      `FORCE_GRP32=1, FORCE_GRP64=1, MICROB=85` meets tight distributional bounds
      (`Top-1 >= 98.0%`, `Policy KL <= 5e-4`, `Value MeanP <= 2.5e-3`, finite & legal outputs).
@@ -74,6 +74,8 @@ def _check_valid_outputs(boards: np.ndarray, out: np.ndarray, label: str) -> Non
     _require(bool(np.isfinite(out).all()), f"{label}: non-finite values detected")
     vals = out[:, :3]
     pols = out[:, 3:]
+    _require(float(vals.min()) >= -1e-6 and float(vals.max()) <= 1.0 + 1e-4, f"{label}: value WLD out of [0, 1]")
+    _require(float(pols.min()) >= -1e-6 and float(pols.max()) <= 1.0 + 1e-4, f"{label}: policy out of [0, 1]")
     _require(float(np.abs(vals.sum(axis=1) - 1.0).max()) < 1e-4, f"{label}: value WLD does not sum to 1")
     _require(float(np.abs(pols.sum(axis=1) - 1.0).max()) < 1e-4, f"{label}: policy does not sum to 1")
     own = np.unpackbits(boards[:, 0, :], axis=1, count=HW, bitorder="big")
@@ -153,15 +155,19 @@ def main() -> int:
     ap.add_argument("--boards-npz", type=Path, default=None, help="Optional real 15x15 Freestyle .npz shard")
     ap.add_argument("--num-real", type=int, default=128)
     ap.add_argument("--streams", type=int, default=2)
-    ap.add_argument("--min-top1", type=float, default=0.97)
+    ap.add_argument("--min-top1", type=float, default=0.98)
+    ap.add_argument("--min-ref-top1", type=float, default=0.97)
     ap.add_argument("--max-kl", type=float, default=5e-4)
     ap.add_argument("--max-val-mean", type=float, default=2.5e-3)
     args = ap.parse_args()
 
     synth, _ = make_synthetic_test_boards(n_random=64, seed=20261219)
     synth_non_term = synth[1:]  # skip row-0 immediate 5-in-a-row synthetic win
-    if args.boards_npz is not None and args.boards_npz.is_file():
+    num_real = 0
+    if args.boards_npz is not None:
+        _require(args.boards_npz.is_file(), f"Explicitly requested --boards-npz does not exist: {args.boards_npz}")
         real_b = _load_real_boards(args.boards_npz, args.num_real)
+        num_real = int(len(real_b))
         boards = np.concatenate([real_b, synth_non_term], axis=0)
     else:
         boards = synth_non_term
@@ -212,25 +218,35 @@ def main() -> int:
     sub_n = int(len(sel_idx))
     sub_b = boards[sel_idx]
     rot_stack = np.concatenate([rotate_packed_boards(sub_b, s) for s in range(8)], axis=0)
-    rot_out, _ = _run_evalraw(
+    rot_out, rot_tel = _run_evalraw(
         args.katago, args.model, rot_stack, batch_size=85, streams=args.streams, symmetries=8, force_fused_rms=1
     )
+    _check_valid_outputs(rot_stack, rot_out, "d4_rot")
+    _require(rot_tel["out_frms"] == 1 and rot_tel["dn_frms"] == 1, f"D4 rot fRms=1 not active: {rot_tel}")
     d4_val_max = 0.0
     d4_pol_max = 0.0
     for s in range(8):
         seg = rot_out[s * sub_n : (s + 1) * sub_n]
         exp_v = out_f1_b85[sel_idx, :3]
         exp_p = rotate_policy(out_f1_b85[sel_idx, 3:], s)
-        d4_val_max = max(d4_val_max, float(np.abs(seg[:, :3] - exp_v).max()))
-        d4_pol_max = max(d4_pol_max, float(np.abs(seg[:, 3:] - exp_p).max()))
+        dv = float(np.abs(seg[:, :3] - exp_v).max())
+        dp = float(np.abs(seg[:, 3:] - exp_p).max())
+        _require(np.isfinite(dv) and np.isfinite(dp), f"Non-finite D4 diff at sym={s}")
+        d4_val_max = max(d4_val_max, dv)
+        d4_pol_max = max(d4_pol_max, dp)
     _require(d4_val_max < 1e-4, f"D4 equivariance value drift {d4_val_max} >= 1e-4")
     _require(d4_pol_max < 1e-4, f"D4 equivariance policy drift {d4_pol_max} >= 1e-4")
 
     report: dict[str, object] = {
         "boards": int(len(boards)),
+        "num_real_boards": num_real,
+        "num_synth_boards": int(len(synth_non_term)),
         "auto_b170_telemetry": tel_auto,
         "f1_b85_telemetry": tel_f1_b85,
         "f1_b170_telemetry": tel_f1_b170,
+        "distinct_tile_variants_covered": (
+            tel_f1_b85["out_var"] != tel_f1_b170["out_var"] or tel_f1_b85["dn_var"] != tel_f1_b170["dn_var"]
+        ),
         "b85_vs_b170_val_max_diff": b85_vs_b170["value_max_diff"],
         "b85_vs_b170_pol_max_diff": b85_vs_b170["policy_max_diff"],
         "f1_vs_f0": f1_vs_f0,
@@ -243,8 +259,12 @@ def main() -> int:
         out_ref, tel_ref = _run_evalraw(
             args.ref_katago, args.model, boards, batch_size=85, streams=args.streams, symmetries=8, force_fused_rms=0
         )
+        _check_valid_outputs(boards, out_ref, "ref_B85")
         vs_ref = compute_accuracy_metrics(out_ref, out_f1_b85)
-        _require(vs_ref["top1_agreement"] >= args.min_top1, f"vs ref Top-1 {vs_ref['top1_agreement']} < {args.min_top1}")
+        _require(
+            vs_ref["top1_agreement"] >= args.min_ref_top1,
+            f"vs ref Top-1 {vs_ref['top1_agreement']} < {args.min_ref_top1}",
+        )
         _require(vs_ref["policy_kl"] <= args.max_kl, f"vs ref KL {vs_ref['policy_kl']} > {args.max_kl}")
         _require(
             vs_ref["value_mean_diff"] <= args.max_val_mean,
