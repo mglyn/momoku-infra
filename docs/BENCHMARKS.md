@@ -52,3 +52,17 @@ End-to-end accuracy & deadlock guard (`tests/verify_mcts_nneval_parity.py`, 37 F
 - Multi-visit (32 visits) root policy parity & tactical soundness: `mv_coalesce_fastserve_pol_diff = 0.0`, `mv_all_pol_diff = 0.0`, `short_circuit_hits_multi = 13`
 - Low-concurrency deadlock guard (`numAnalysisThreads = 1, B = 85, S = 2`): `single_thread_wr_diff = 0.0`
 - Zero regression on `evalraw` (`tests/verify_evalraw_accuracy.py`, 65 boards): `pass = true`, all parity diffs `0.0` (`d4_pol = 2.98e-8`)
+
+## 5. Bitpacked `uint8_t[225]` V101 Spatial H2D + GPU-Side D4 Symmetry (SM 12.0 RTX 5090 D v2, CUDA 13.5, `b24c256h8tflrs`, `int8`)
+
+Replaces 19.8 KB/board `float32[225×22]` spatial CPU encoding + AVX2 D4 symmetry copy + 1.68 MB PCIe H2D with a 384-byte/board (`BoardInputU8`) bitpacked input (`uint8_t[225]` + `uint8_t sym` + `float[39]`, **88× smaller spatial buffer**, **52× smaller single-DMA H2D**) unpacked with GPU-side D4 symmetry in `stemPackSmemU8SymKernel<15, SPLITS>`:
+
+| Workload | Legacy `float32` + CPU Symmetry (`NO_U8_SPATIAL=1`) | **Bitpacked U8 + GPU Symmetry (default)** | Net Gain |
+|---|---:|---:|---:|
+| **`evalraw` 8-sym** (`30,000` real boards = `240,000` evals, `B=170, S=2`, ABBA) | `29,187.9 evals/s` (`27,733.4` NN/s) | **`30,573.3 evals/s`** (`29,049.7` NN/s) | **`+4.75%`** |
+| **MCTS `selfplay`** (`selfplay_f15_5090dv2_gold.cfg`, `G=340, B=85, S=2`, 75 s + drain ABBA, stacked on MCTS `NNEvaluator` opt) | `27,047.7 logical/s` (`25,233.8` GPU/s) | **`27,602.6 logical/s`** (`25,744.9` GPU/s) | **`+2.05%`** |
+
+Bit-exact accuracy guard (`tests/verify_u8_spatial_parity.py`, `python3 -O`, 89 boards × 8 symmetries + 5 analysis queries covering Freestyle/Standard/Renju/VCF/move-history):
+- `evalraw` `B=85` (`graphExecU8`) 8-symmetry parity: `val_max_diff = 0.0`, `pol_max_diff = 0.0`
+- `evalraw` `B=170` (`chunkGraphExecsU8`) 8-symmetry parity: `val_max_diff = 0.0`, `pol_max_diff = 0.0`
+- `analysis` `NNEvaluator` parity (all 7 binary bits `0..6`): `wr_max_diff = 0.0`, `pol_max_diff = 0.0`
