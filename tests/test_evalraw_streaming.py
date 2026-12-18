@@ -119,7 +119,7 @@ class EvalrawStreamingTests(unittest.TestCase):
 
         setup_text = (ROOT / "katagomo" / "setup_katagomo.sh").read_text(encoding="utf-8")
         self.assertIn("katagomo-evalraw-streaming.patch", setup_text)
-        self.assertIn("git apply --reverse --check", setup_text)
+        self.assertIn("matched_prefix", setup_text)
 
     def test_synthetic_boards_have_legal_turn_parity_and_no_terminal_five(self):
         boards, win_cell = make_synthetic_test_boards(n_random=64, seed=20261218)
@@ -341,7 +341,7 @@ class EvalrawStreamingTests(unittest.TestCase):
         self.assertIn("sm_120a", setup_text)
         self.assertNotIn("sm_80", setup_text)
         self.assertNotIn("smCount == 108", setup_text)
-        self.assertIn("git apply --reverse --check", setup_text)
+        self.assertIn("matched_prefix", setup_text)
 
         # Verify gencode regex replacement is idempotent on repeat sm_120a builds
         import re

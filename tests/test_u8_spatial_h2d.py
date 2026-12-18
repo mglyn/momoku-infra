@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 import struct
+import subprocess
 import sys
+import tempfile
 import unittest
 
 import numpy as np
@@ -108,6 +110,114 @@ class U8SpatialH2DTests(unittest.TestCase):
 
         setup_text = (ROOT / "katagomo" / "setup_katagomo.sh").read_text(encoding="utf-8")
         self.assertIn("katagomo-u8-spatial-h2d.patch", setup_text)
+        self.assertIn("matched_prefix", setup_text)
+        self.assertIn("prefix_snaps", setup_text)
+
+    def test_an_free_vcf_query_has_active_forced_defense_at_h10(self):
+        qs = {q["id"]: q for q in _build_analysis_queries()}
+        q = qs["an_free_vcf"]
+        stones = {(c, coord) for c, coord in q["initialStones"] + q["moves"]}
+        for coord in ("D10", "E10", "F10", "G10"):
+            self.assertIn(("B", coord), stones)
+        self.assertIn(("W", "C10"), stones)
+        self.assertNotIn(("B", "H10"), stones)
+        self.assertNotIn(("W", "H10"), stones)
+        self.assertEqual(q["moves"][-1][0], "B", "Black must play the 4th stone so White faces the forced defense")
+
+    def test_verify_u8_spatial_parity_direct_cli_import_without_pythonpath(self):
+        env = {k: v for k, v in __import__("os").environ.items() if k != "PYTHONPATH"}
+        res = subprocess.run(
+            [sys.executable, str(ROOT / "tests" / "verify_u8_spatial_parity.py"), "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, f"Direct script invocation failed:\n{res.stderr}")
+
+    def test_setup_patch_stack_helper_is_idempotent_across_newfile_plus_modify_and_gencode(self):
+        """Regression test for P1-01: runs the exact Python patch-stack block from setup_katagomo.sh twice
+        (plus incremental upgrade & conflict fail-closed) on a real git repo where Patch 2 modifies a new file
+        created by Patch 1 and CMakeLists.txt has gencode rewritten between runs."""
+        setup_text = (ROOT / "katagomo" / "setup_katagomo.sh").read_text(encoding="utf-8")
+        py_block = setup_text.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            repo = tdp / "repo"
+            (repo / "cpp").mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "ci@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "CI"], check=True)
+            (repo / "cpp" / "CMakeLists.txt").write_bytes(
+                b"set(FLAGS -gencode=arch=compute_89,code=sm_89;-gencode=arch=compute_120a,code=sm_120a)\n"
+                b"set(SRCS main.cpp)\n"
+            )
+            subprocess.run(["git", "-C", str(repo), "add", "cpp/CMakeLists.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+            commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+            p1 = tdp / "p1_newfile.patch"
+            p1.write_bytes(
+                b"diff --git a/cpp/CMakeLists.txt b/cpp/CMakeLists.txt\n"
+                b"--- a/cpp/CMakeLists.txt\n"
+                b"+++ b/cpp/CMakeLists.txt\n"
+                b"@@ -1,2 +1,3 @@\n"
+                b" set(FLAGS -gencode=arch=compute_89,code=sm_89;-gencode=arch=compute_120a,code=sm_120a)\n"
+                b" set(SRCS main.cpp)\n"
+                b"+# evalraw\n"
+                b"diff --git a/cpp/newf.cpp b/cpp/newf.cpp\n"
+                b"new file mode 100644\n"
+                b"--- /dev/null\n"
+                b"+++ b/cpp/newf.cpp\n"
+                b"@@ -0,0 +1,2 @@\n"
+                b"+hello\n"
+                b"+world\n"
+            )
+            p2 = tdp / "p2_modify.patch"
+            p2.write_bytes(
+                b"diff --git a/cpp/newf.cpp b/cpp/newf.cpp\n"
+                b"--- a/cpp/newf.cpp\n"
+                b"+++ b/cpp/newf.cpp\n"
+                b"@@ -1,2 +1,3 @@\n"
+                b" hello\n"
+                b"+u8_opt\n"
+                b" world\n"
+            )
+            helper = tdp / "apply_stack.py"
+            helper.write_text(py_block, encoding="utf-8")
+
+            # 1. Incremental upgrade test: start with only p1 applied, then run helper with [p1, p2]
+            subprocess.run(["git", "-C", str(repo), "apply", str(p1)], check=True)
+            r_upg = subprocess.run(
+                [sys.executable, str(helper), commit, "sm_120a", "compute_120a", str(p1), str(p2)],
+                cwd=repo, capture_output=True, text=True,
+            )
+            self.assertEqual(r_upg.returncode, 0, f"Incremental upgrade failed: {r_upg.stderr}")
+            self.assertIn("Applied p2_modify.patch", r_upg.stdout)
+
+            # Simulate setup_katagomo.sh rewriting gencode in CMakeLists.txt after first run
+            cm = (repo / "cpp" / "CMakeLists.txt").read_text(encoding="utf-8")
+            (repo / "cpp" / "CMakeLists.txt").write_text(
+                cm.replace("-gencode=arch=compute_89,code=sm_89;-gencode=arch=compute_120a,code=sm_120a",
+                           "-gencode=arch=compute_120a,code=sm_120a"),
+                encoding="utf-8",
+            )
+
+            # 2. Repeat run on already-patched tree with rewritten gencode must succeed idempotently
+            r_rep = subprocess.run(
+                [sys.executable, str(helper), commit, "sm_120a", "compute_120a", str(p1), str(p2)],
+                cwd=repo, capture_output=True, text=True,
+            )
+            self.assertEqual(r_rep.returncode, 0, f"Repeat idempotent run failed: {r_rep.stderr}")
+            self.assertIn("already applied", r_rep.stdout)
+
+            # 3. Corrupted local edit must fail closed
+            (repo / "cpp" / "newf.cpp").write_text("dirty\n", encoding="utf-8")
+            r_bad = subprocess.run(
+                [sys.executable, str(helper), commit, "sm_120a", "compute_120a", str(p1), str(p2)],
+                cwd=repo, capture_output=True, text=True,
+            )
+            self.assertNotEqual(r_bad.returncode, 0, "Corrupted tree must fail closed")
 
 
 if __name__ == "__main__":
