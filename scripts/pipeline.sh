@@ -52,6 +52,9 @@ Stage 2 — KataGomo Selfplay Datagen & Cleaning
   clean <raw_npz_dir> <clean_out_dir> [--source-stage raw_mcts|already_blended|kd_blended]
       Run D4 canonical dedup, draw cap, and policy quantization via clean_npz.py,
       then print dataset stats via audit_npz.py.
+  unify --config <manifest.yaml|json> [extra unify_dataset.py args...]
+      Run the two-pass unified dataset cleaning, harmonization, D4 dedup,
+      holdout leakage exclusion, and audit pipeline via datagen/unify_dataset.py.
 
 Stage 3 — Mix9s -> Mix9sVQ Training & Export (RTX 5090 / RTX 5090 D v2)
   parity <5090|5090dv2> [extra verify-parity args...]
@@ -161,6 +164,11 @@ PY
     fi
     "$PY" "$REPO_ROOT/katagomo/scripts/clean_npz.py" "$RAW_DIR" -o "$OUT_DIR" "${STAGE_ARGS[@]}" "$@"
     "$PY" "$REPO_ROOT/katagomo/scripts/audit_npz.py" "$OUT_DIR"
+    ;;
+
+  unify)
+    PY="$(resolve_python)"
+    exec "$PY" "$REPO_ROOT/datagen/unify_dataset.py" "$@"
     ;;
 
   parity)

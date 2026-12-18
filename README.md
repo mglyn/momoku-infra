@@ -74,6 +74,7 @@ runs are historical references. Current release decisions use real clocks.
 - `datagen/`
   - `momoku_ab_datagen.py`: Multi-worker persistent-UCI Momoku Alpha-Beta selfplay generator with KataGomo SGF openings, top-K perturbation, and tightened early-draw cutoffs.
   - `relabel_ab_to_npz.py`: Multi-GPU KataGomo `analysis` relabeler with D4 dedup, held-out opening exclusion, calibrated AB+MCTS value fusion, and adaptive MCTS+raw-NN policy fusion.
+  - `unify_dataset.py`: Two-pass hash-partitioned unified dataset cleaning & harmonization pipeline (`mcts`, `ab_fast`, `ab_legacy_relabel`, `preblended`) with symmetry-aligned D4 dedup, exact-mate priority merging, held-out opening book leakage exclusion, long-draw tail filtering, and `manifest.json` audit reporting.
 - `patches/`
   - `katagomo-sm120-fastcuda.patch`: FlashKataGomo SM 12.0 `int8` + 170-SM `microB=85` wave-alignment + kernel optimizations (base: `hzyhhzy/KataGomo@4f4b7dad`). All Mix9/Mix9sVQ trainer changes live directly in `training/trainer/` with zero trainer patches.
 - `katagomo/`
