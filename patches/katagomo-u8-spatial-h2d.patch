@@ -618,10 +618,21 @@ index 08f264b..f83d45f 100644
    int chunkIdx,
    float* hostPolicy, float* hostValue, float* hostScoreValue, float* hostOwnership
 diff --git a/cpp/neuralnet/fastcudabackend.cpp b/cpp/neuralnet/fastcudabackend.cpp
-index 5d86c60..d1db1a7 100644
+index 5d86c60..7bbee97 100644
 --- a/cpp/neuralnet/fastcudabackend.cpp
 +++ b/cpp/neuralnet/fastcudabackend.cpp
-@@ -404,6 +404,7 @@ struct InputBuffers {
+@@ -386,6 +386,10 @@ struct ComputeHandle {
+   }
+ };
+ 
++static std::atomic<uint64_t> g_fcU8FullCalls{0};
++static std::atomic<uint64_t> g_fcU8ChunkCalls{0};
++static std::atomic<uint64_t> g_fcF32Calls{0};
++
+ struct InputBuffers {
+   int maxBatchSize;
+ 
+@@ -404,6 +408,7 @@ struct InputBuffers {
  
    float* userInputBuffer;
    float* userInputGlobalBuffer;
@@ -629,7 +640,7 @@ index 5d86c60..d1db1a7 100644
    float* outputBlob;
    size_t outputBlobBytes;
    float* policyResults;
-@@ -432,6 +433,7 @@ struct InputBuffers {
+@@ -432,6 +437,7 @@ struct InputBuffers {
  
      userInputBuffer = nullptr;
      userInputGlobalBuffer = nullptr;
@@ -637,7 +648,7 @@ index 5d86c60..d1db1a7 100644
      outputBlob = nullptr;
      outputBlobBytes = 0;
      policyResults = nullptr;
-@@ -440,10 +442,13 @@ struct InputBuffers {
+@@ -440,10 +446,13 @@ struct InputBuffers {
      ownershipResults = nullptr;
  
      try {
@@ -653,7 +664,27 @@ index 5d86c60..d1db1a7 100644
        const size_t polElts  = singlePolicyResultElts * (size_t)maxBatchSize;
        const size_t valElts  = singleValueResultElts * (size_t)maxBatchSize;
        const size_t svElts   = singleScoreValueResultElts * (size_t)maxBatchSize;
-@@ -838,8 +843,73 @@ void NeuralNet::getOutput(
+@@ -539,7 +548,18 @@ ComputeHandle* NeuralNet::createComputeHandle(
+   (void)serverThreadIdx;
+   return new ComputeHandle(context, loadedModel, logger, maxBatchSize, requireExactNNLen, inputsUseNHWC, gpuIdxForThisThread, backendNumThreads);
+ }
+-void NeuralNet::freeComputeHandle(ComputeHandle* computeHandle) { delete computeHandle; }
++void NeuralNet::freeComputeHandle(ComputeHandle* computeHandle) {
++  if(const char* envV = std::getenv("KATAGO_FASTCUDA_VERBOSE")) {
++    if(envV[0] == '1') {
++      std::fprintf(stderr, "[FC_U8_STATS] u8Full=%llu u8Chunk=%llu f32=%llu\n",
++        (unsigned long long)g_fcU8FullCalls.load(std::memory_order_relaxed),
++        (unsigned long long)g_fcU8ChunkCalls.load(std::memory_order_relaxed),
++        (unsigned long long)g_fcF32Calls.load(std::memory_order_relaxed));
++      std::fflush(stderr);
++    }
++  }
++  delete computeHandle;
++}
+ bool NeuralNet::isUsingFP16(const ComputeHandle* computeHandle) { (void)computeHandle; return true; }
+ 
+ InputBuffers* NeuralNet::createInputBuffers(const LoadedModel* loadedModel, int maxBatchSize, int nnXLen, int nnYLen) {
+@@ -838,8 +858,89 @@ void NeuralNet::getOutput(
    const bool fullBatch = (batchSize == inputBuffers->maxBatchSize &&
                            inputBuffers->outputBlobBytes == gpuHandle->engine->getOutputBlobBytes());
  
@@ -669,8 +700,20 @@ index 5d86c60..d1db1a7 100644
 +    if(!isFastCudaU8SpatialEnabled()) {
 +      useU8 = false;
 +    } else {
++      bool anyU8 = false;
++      bool allU8 = true;
 +      for(int i = 0; i < batchSize; i++) {
-+        if(!inputBufs[i]->hasSpatialU8) { useU8 = false; break; }
++        if(inputBufs[i]->hasSpatialU8) anyU8 = true;
++        else allU8 = false;
++      }
++      if(!allU8) {
++        if(anyU8) {
++          for(int i = 0; i < batchSize; i++) {
++            if(inputBufs[i]->rowSpatial == nullptr)
++              throw StringError("FastCUDA: mixed U8/F32 batch has null rowSpatial on U8 row");
++          }
++        }
++        useU8 = false;
 +      }
 +    }
 +  }
@@ -688,6 +731,7 @@ index 5d86c60..d1db1a7 100644
    bool unpacked = false;
 -  if(nChunks >= 2 && fullBatch) {
 +  if(useU8 && nChunks >= 2 && fullBatch) {
++    g_fcU8ChunkCalls.fetch_add(1, std::memory_order_relaxed);
 +    for(int c = 0; c < nChunks; c++) {
 +      const int bOff = c * microB;
 +      packU8Range(bOff, bOff + microB);
@@ -709,6 +753,7 @@ index 5d86c60..d1db1a7 100644
 +    unpackOutputRange((nChunks - 1) * microB, batchSize);
 +    unpacked = true;
 +  } else if(useU8) {
++    g_fcU8FullCalls.fetch_add(1, std::memory_order_relaxed);
 +    packU8Range(0, batchSize);
 +    gpuHandle->engine->uploadInputsU8Async(batchSize, inputBuffers->userInputU8Buffer);
 +    gpuHandle->engine->launchGraphU8Async();
@@ -724,10 +769,20 @@ index 5d86c60..d1db1a7 100644
 +      );
 +    }
 +    gpuHandle->engine->synchronizeStream();
-+  } else if(nChunks >= 2 && fullBatch) {
++  } else {
++    g_fcF32Calls.fetch_add(1, std::memory_order_relaxed);
++    if(nChunks >= 2 && fullBatch) {
      // v6.1 Full 3-stage Chunk Pipeline: pack+H2D(c) on h2dStream + compute(c) on stream + D2H(c-1)+CPU-unpack(c-1) overlapped!
      for(int c = 0; c < nChunks; c++) {
        const int bOff = c * microB;
+@@ -915,6 +1016,7 @@ void NeuralNet::getOutput(
+       );
+     }
+     gpuHandle->engine->synchronizeStream();
++    }
+   }
+ 
+ #ifdef KATAGO_BUILD_BENCHMARKNN
 diff --git a/cpp/command/evalraw.cpp b/cpp/command/evalraw.cpp
 index 46ea5b3..ffa77f4 100644
 --- a/cpp/command/evalraw.cpp
