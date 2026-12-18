@@ -11,13 +11,17 @@ Key guarantees:
      - `mcts`: exact mate (`|W-L| >= 0.985`) -> `0.15*b24 + 0.85*search`,
        normal -> `0.60*b24 + 0.40*search`; policy -> `0.70*b24 + 0.30*search`.
      - `ab_fast`: exact AB mate (`exact==1 & |ab_sc|>=20000`) -> `0.85*AB_one_hot + 0.15*b24`
-       AND policy injection `(1-w)*b24 + w*one_hot(ab_pt)` when `ab_pt` is legal/empty;
+       AND winning-mate-only policy injection `(1-w)*b24 + w*one_hot(ab_move)` when
+       `ab_sc >= +20000` and explicit `ab_move`/`ab_best_move` is legal/empty (never
+       reading `ab_pt`, which is the boolean perturbed flag, and never injecting on
+       losing mates);
        exact AB non-mate -> `0.65*b24 + 0.25*AB_cp_wld(T=260) + 0.10*game_outcome`;
        non-exact/perturbed -> `0.85*b24 + 0.15*game_outcome`.
      - `ab_legacy_relabel`: recovers legacy AB forced mates via `raw_ab_dir` exact lookup
-       with optional calibrated heuristic fallback (`legacy_heuristic_fallback=True`) to
-       `0.85*sign_mate + 0.15*b24` instead of double-blend dilution, and applies single-stage
-       `legacy_val_kd_alpha` (default 0.40) on non-mates.
+       with optional calibrated heuristic fallback (`legacy_heuristic_fallback=True`,
+       defaults `legacy_mate_margin=0.95`, `legacy_mate_min_wl=0.95`,
+       `legacy_mate_max_draw=0.05`) to `0.85*sign_mate + 0.15*b24` instead of double-blend
+       dilution, and applies single-stage `legacy_val_kd_alpha` (default 0.40) on non-mates.
      - `preblended`: preserves harmonized targets for pure dedup/filter/audit passes.
      - Streaming `teacher_mode="paired_shard"` (default) pairs `(src_shard, teacher_shard)`
        in O(shard_size) RAM supporting `teacher_val`/`teacher_wld`, `float16`/`float32`
@@ -26,14 +30,17 @@ Key guarantees:
   2. Memory-bounded two-pass hash-partitioned global D4 canonical deduplication:
      - Compact 552 B/row `BUCKET_DTYPE` (`uint16` policy scaled to `60000`).
      - Pass 1 parallelizes across shards via `ProcessPoolExecutor`, harmonizes targets,
-       excludes held-out opening books across all 8 D4 symmetries, filters long-draw
-       endgame tails, canonicalizes D4 board+policy frames, and routes records by
-       vectorized 64-bit mixing of the exact 58-byte canonical board `(canon_own, canon_opp)`.
+       excludes held-out opening books across all 8 D4 symmetries, optionally filters
+       long-draw endgame tails (`drop_long_draw_min_stones=0` disabled by default because
+       conditional target filtering introduces `P(Draw | stones > N) -> 0` draw-prior shift;
+       enable `> 0` only for intentional ablations), canonicalizes D4 board+policy frames,
+       and routes records by vectorized 64-bit mixing of the exact 58-byte canonical board
+       `(canon_own, canon_opp)`.
      - Pass 2 deduplicates each bucket in bounded RAM by exact 58-byte canonical board key,
-       with vectorized singleton fast-path + exact-mate priority merging (never letting
-       non-mates dilute proven mates), mate-sign conflict accounting, optional stabilizer
-       orbit averaging, deterministic shuffling, and largest-remainder `int16` quantization
-       summing to `policy_sum` (default `30000`).
+       with chunked (`SINGLETON_CHUNK_ROWS=65536`) vectorized singleton fast-path + exact-mate
+       priority merging (never letting non-mates dilute proven mates), mate-sign conflict
+       accounting, optional stabilizer orbit averaging, deterministic shuffling, and
+       largest-remainder `int16` quantization summing to `policy_sum` (default `30000`).
   3. Single-pass pre-write validation (including zero-leakage check inside workers) &
      comprehensive `manifest.json` audit report.
 """
@@ -98,6 +105,7 @@ PACKED_BYTES = (HW + 7) // 8  # 29
 BOARD_KEY_BYTES = 2 * PACKED_BYTES  # 58
 ON_BOARD_PACKED = np.packbits(np.ones(HW, dtype=np.uint8), bitorder="big")
 BUCKET_POL_SCALE = 60000  # uint16 [0, 60000], 2x finer than final int16 sum=30000
+SINGLETON_CHUNK_ROWS = 65536  # Pass-2 singleton chunk size to keep peak RAM < 600 MB/worker
 
 _POPCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint16)
 _ROW_COORDS = (np.arange(HW, dtype=np.int32) // BOARD_SIZE).astype(np.float32)
@@ -194,7 +202,9 @@ class UnifyConfig:
     workers: int = 1
     policy_sum: int = 30000
     stabilizer_avg: bool = True
-    drop_long_draw_min_stones: int = 80
+    # Disabled (0) by default: conditional filtering (> 0) induces P(Draw | stones > N) -> 0
+    # draw-prior shift and should only be enabled intentionally for ablations.
+    drop_long_draw_min_stones: int = 0
     drop_long_draw_max_margin: float = 0.15
     overwrite: bool = False
     # Global harmonization defaults
@@ -205,9 +215,9 @@ class UnifyConfig:
     ab_cp_temp: float = 260.0
     ab_mate_score_thresh: int = 20000
     mate_pol_ab_weight: float = 0.50
-    legacy_mate_margin: float = 0.68
-    legacy_mate_min_wl: float = 0.70
-    legacy_mate_max_draw: float = 0.15
+    legacy_mate_margin: float = 0.95
+    legacy_mate_min_wl: float = 0.95
+    legacy_mate_max_draw: float = 0.05
     legacy_val_kd_alpha: float = 0.40
     legacy_pol_kd_alpha: float = 0.70
     legacy_heuristic_fallback: bool = True
@@ -694,6 +704,26 @@ def harmonize_mcts_arrays(
     )
 
 
+def _validate_ab_move_array(ab_move: np.ndarray, mate_idx: np.ndarray, label: str = "") -> None:
+    """Reject boolean/perturbed 0/1 flags accidentally supplied as 0..224 board move indices."""
+    prefix = f"{label}: " if label else ""
+    if ab_move.dtype == np.bool_:
+        raise ValueError(
+            f"{prefix}AB move column has boolean dtype; expected 0..224 board move index, "
+            f"not a boolean/perturbed flag"
+        )
+    if len(mate_idx) < 100:
+        return
+    pts = ab_move[mate_idx].astype(np.int64, copy=False)
+    nonneg = pts[pts >= 0]
+    if len(nonneg) >= 100 and int(nonneg.max()) <= 1:
+        raise ValueError(
+            f"{prefix}AB move column has {len(nonneg)} mate rows all in {{0, 1}} "
+            f"(max={int(nonneg.max())}); this appears to be a boolean flag (e.g. perturbed `ab_pt`) "
+            f"rather than a 0..224 board move index"
+        )
+
+
 def harmonize_ab_fast_arrays(
     bin_arr: np.ndarray,
     b24_wld_arr: np.ndarray,
@@ -701,7 +731,7 @@ def harmonize_ab_fast_arrays(
     game_outcome_arr: np.ndarray,
     ab_sc: np.ndarray,
     ab_exact: np.ndarray,
-    ab_pt: np.ndarray | None,
+    ab_move: np.ndarray | None,
     *,
     mate_val_kd_alpha: float = 0.15,
     ab_cp_temp: float = 260.0,
@@ -756,14 +786,17 @@ def harmonize_ab_fast_arrays(
         bv[m_idx] = (1.0 - mate_val_kd_alpha) * ab_oh + mate_val_kd_alpha * b24_v[m_idx]
         diag["ab_exact_mate_rows"] = len(m_idx)
 
-        if ab_pt is not None:
-            pts = ab_pt[m_idx].astype(np.int64, copy=False)
-            in_range = (pts >= 0) & (pts < HW)
+        if ab_move is not None:
+            _validate_ab_move_array(ab_move, m_idx, label="ab_fast")
+            pts = ab_move[m_idx].astype(np.int64, copy=False)
+            # Inject AB mate move ONLY on winning mates (sign > 0, ab_sc >= +ab_mate_score_thresh).
+            # Losing mates (sign < 0) play arbitrary stall moves and must keep b24 policy intact.
+            cand_win = (signs > 0) & (pts >= 0) & (pts < HW)
             legal_pt = np.zeros(len(m_idx), dtype=bool)
-            if np.any(in_range):
-                ir_rows = m_idx[in_range]
-                ir_pts = pts[in_range]
-                legal_pt[in_range] = ~occ[ir_rows, ir_pts]
+            if np.any(cand_win):
+                ir_rows = m_idx[cand_win]
+                ir_pts = pts[cand_win]
+                legal_pt[cand_win] = ~occ[ir_rows, ir_pts]
             if np.any(legal_pt):
                 inj_rows = m_idx[legal_pt]
                 inj_pts = pts[legal_pt]
@@ -817,7 +850,7 @@ def load_raw_ab_mate_lookup(
     perms: list[np.ndarray],
     ab_mate_score_thresh: int = 20000,
 ) -> dict[bytes, tuple[int, int]]:
-    """Build exact canonical-board -> (mate_sign, canon_ab_pt) lookup from raw AB files."""
+    """Build exact canonical-board -> (mate_sign, canon_ab_move) lookup from raw AB files."""
     lookup: dict[bytes, tuple[int, int]] = {}
     if not raw_ab_dir:
         return lookup
@@ -840,10 +873,18 @@ def load_raw_ab_mate_lookup(
                 bn = d["binaryInputNCHWPacked"][:, :3, :]
                 sc = d["ab_sc"]
                 ex = d["ab_exact"]
-                pt = d["ab_pt"] if "ab_pt" in d else None
+                # NEVER read `ab_pt` (boolean perturbed flag); read ONLY explicit move columns.
+                if "ab_move" in d:
+                    mv_arr = d["ab_move"]
+                elif "ab_best_move" in d:
+                    mv_arr = d["ab_best_move"]
+                else:
+                    mv_arr = None
                 mate_idx = np.flatnonzero((ex == 1) & (np.abs(sc) >= ab_mate_score_thresh))
                 if len(mate_idx) == 0:
                     continue
+                if mv_arr is not None:
+                    _validate_ab_move_array(np.asarray(mv_arr), mate_idx, label=path)
                 sub_bn = bn[mate_idx]
                 _, _, syms = d4_canonical_key_and_sym_from_packed(sub_bn)
                 for j, orig_i in enumerate(mate_idx):
@@ -856,10 +897,10 @@ def load_raw_ab_mate_lookup(
                     )
                     sign = 1 if int(sc[orig_i]) > 0 else -1
                     c_pt = -1
-                    if pt is not None:
-                        raw_pt = int(pt[orig_i])
-                        if 0 <= raw_pt < HW:
-                            c_pt = int(perms[s][raw_pt])
+                    if sign > 0 and mv_arr is not None:
+                        raw_mv = int(mv_arr[orig_i])
+                        if 0 <= raw_mv < HW:
+                            c_pt = int(perms[s][raw_mv])
                     lookup[k58] = (sign, c_pt)
         else:
             opener = gzip.open if path.endswith(".gz") else open
@@ -898,7 +939,7 @@ def load_raw_ab_mate_lookup(
                             + np.packbits(opp_u[inv_p], bitorder="big").tobytes()
                         )
                         sign = 1 if int(scs[t]) > 0 else -1
-                        c_pt = int(perms[s][mv_cells[ply]]) if ply < len(mv_cells) else -1
+                        c_pt = int(perms[s][mv_cells[ply]]) if (sign > 0 and ply < len(mv_cells)) else -1
                         lookup[k58] = (sign, c_pt)
 
     return lookup
@@ -913,9 +954,9 @@ def harmonize_ab_legacy_arrays(
     *,
     inv_perms: list[np.ndarray],
     mate_val_kd_alpha: float = 0.15,
-    legacy_mate_margin: float = 0.68,
-    legacy_mate_min_wl: float = 0.70,
-    legacy_mate_max_draw: float = 0.15,
+    legacy_mate_margin: float = 0.95,
+    legacy_mate_min_wl: float = 0.95,
+    legacy_mate_max_draw: float = 0.05,
     legacy_val_kd_alpha: float = 0.40,
     legacy_pol_kd_alpha: float = 0.70,
     mate_pol_ab_weight: float = 0.50,
@@ -1005,14 +1046,14 @@ def harmonize_ab_legacy_arrays(
         sign_mate[signs < 0, 1] = 1.0
         bv[m_idx] = (1.0 - mate_val_kd_alpha) * sign_mate + mate_val_kd_alpha * tv[m_idx]
 
-        # Inject AB winning move where raw_ab_dir provided a legal move
+        # Inject AB winning move ONLY on winning mates (sign > 0) where raw_ab_dir provided a legal move
         pts = raw_pt_orig[m_idx]
-        in_range = (pts >= 0) & (pts < HW)
+        cand_win = (signs > 0) & (pts >= 0) & (pts < HW)
         legal_pt = np.zeros(len(m_idx), dtype=bool)
-        if np.any(in_range):
-            ir_rows = m_idx[in_range]
-            ir_pts = pts[in_range]
-            legal_pt[in_range] = ~occ[ir_rows, ir_pts]
+        if np.any(cand_win):
+            ir_rows = m_idx[cand_win]
+            ir_pts = pts[cand_win]
+            legal_pt[cand_win] = ~occ[ir_rows, ir_pts]
         if np.any(legal_pt):
             inj_rows = m_idx[legal_pt]
             inj_pts = pts[legal_pt]
@@ -1383,7 +1424,7 @@ def _extract_ab_fast_shard_inputs(
                     raise ValueError(f"Meta shard {meta_shard_path} key {k!r} length {len(md[k])} != shard rows {n}")
                 meta_slice[k] = md[k].copy()
     else:
-        for k in ("ab_sc", "ab_exact", "ab_pt", "ply", "out_wld", "game_outcome"):
+        for k in ("ab_sc", "ab_exact", "ab_move", "ab_best_move", "ply", "out_wld", "game_outcome"):
             if k in sd:
                 meta_slice[k] = sd[k].copy()
 
@@ -1391,7 +1432,13 @@ def _extract_ab_fast_shard_inputs(
         raise ValueError(f"ab_fast shard {sf} missing required metadata keys 'ab_sc' / 'ab_exact'")
     ab_sc = np.asarray(meta_slice["ab_sc"])
     ab_exact = np.asarray(meta_slice["ab_exact"])
-    ab_pt = np.asarray(meta_slice["ab_pt"]) if "ab_pt" in meta_slice else None
+    # NEVER read `ab_pt` (boolean perturbed flag in production meta); read ONLY explicit move columns.
+    if "ab_move" in meta_slice:
+        ab_move: np.ndarray | None = np.asarray(meta_slice["ab_move"])
+    elif "ab_best_move" in meta_slice:
+        ab_move = np.asarray(meta_slice["ab_best_move"])
+    else:
+        ab_move = None
 
     if "out_wld" in meta_slice:
         game_outcome = meta_slice["out_wld"].astype(np.float32, copy=True)
@@ -1404,7 +1451,7 @@ def _extract_ab_fast_shard_inputs(
             f"ab_fast shard {sf} has neither globalTargetsNC[:, 0:3] nor meta out_wld/game_outcome"
         )
 
-    return bn, stm, b24_wld, b24_pol, game_outcome, ab_sc, ab_exact, ab_pt
+    return bn, stm, b24_wld, b24_pol, game_outcome, ab_sc, ab_exact, ab_move
 
 
 def validate_output_shard(
@@ -1546,8 +1593,14 @@ def _quantize_policy_batch_vectorized(
         return q_out, ok_out
 
     v_idx = np.flatnonzero(row_ok)
-    pv = p[v_idx] / p_sum[v_idx, None]
-    occ_v = occ[v_idx]
+    if len(v_idx) == m:
+        pv = p
+        pv /= p_sum[:, None]
+        occ_v = occ
+    else:
+        pv = p[v_idx] / p_sum[v_idx, None]
+        occ_v = occ[v_idx]
+    del p
     legal_pos = (~occ_v) & (pv > 0.0)
     n_legal = legal_pos.sum(axis=1)
 
@@ -1557,6 +1610,9 @@ def _quantize_policy_batch_vectorized(
     rem = policy_sum - floored.sum(axis=1)
 
     fast_ok = (n_legal > 0) & (rem >= 0) & (rem <= n_legal)
+    fallback_idx = np.flatnonzero(~fast_ok)
+    fallback_pv = pv[fallback_idx].copy() if len(fallback_idx) > 0 else None
+    del pv
     if np.any(fast_ok):
         fi = np.flatnonzero(fast_ok)
         f_rem = rem[fi]
@@ -1565,10 +1621,12 @@ def _quantize_policy_batch_vectorized(
             need = np.flatnonzero(f_rem > 0)
             rem_n = f_rem[need]
             frac = np.where(legal_pos[fi[need]], scaled[fi[need]] - f_fl[need], -1.0)
+            del scaled
             max_rem = int(rem_n.max())
             if max_rem < HW // 2:
                 # Deterministic sub-ULP tie-break matches mergesort ascending column preference
                 key = -frac + (np.arange(HW, dtype=np.float64)[None, :] * 1e-13)
+                del frac
                 top = np.argpartition(key, kth=max_rem - 1, axis=1)[:, :max_rem]
                 top_k = np.take_along_axis(key, top, axis=1)
                 sub_ord = np.argsort(top_k, axis=1)
@@ -1579,6 +1637,7 @@ def _quantize_policy_batch_vectorized(
                 f_fl[rows_b[add_m], ord_idx[add_m]] += 1
             else:
                 ord_idx = np.argsort(-frac, axis=1, kind="mergesort")
+                del frac
                 col_ar = np.arange(HW, dtype=np.int32)[None, :]
                 add_m = col_ar < rem_n[:, None]
                 rows_b = np.broadcast_to(need[:, None], (len(need), HW))
@@ -1588,9 +1647,9 @@ def _quantize_policy_batch_vectorized(
         q_out[v_idx[fi[chk]]] = q_fast[chk]
         ok_out[v_idx[fi[chk]]] = True
 
-    if np.any(~fast_ok):
-        for loc_j in np.flatnonzero(~fast_ok):
-            q_j, ok_j = quantize_policy_largest_remainder(pv[loc_j], occ_v[loc_j], target_sum=policy_sum)
+    if fallback_pv is not None:
+        for fb_k, loc_j in enumerate(fallback_idx):
+            q_j, ok_j = quantize_policy_largest_remainder(fallback_pv[fb_k], occ_v[loc_j], target_sum=policy_sum)
             if ok_j:
                 q_out[v_idx[loc_j]] = q_j
                 ok_out[v_idx[loc_j]] = True
@@ -1623,7 +1682,7 @@ def _process_one_shard_into_recs(
     src_kind_id = SOURCE_KIND_TO_ID[src_kind]
     with np.load(sf, allow_pickle=False) as sd:
         if src_kind == "ab_fast":
-            bn, stm, b24_wld, b24_pol, game_out, ab_sc, ab_exact, ab_pt = _extract_ab_fast_shard_inputs(
+            bn, stm, b24_wld, b24_pol, game_out, ab_sc, ab_exact, ab_move = _extract_ab_fast_shard_inputs(
                 sf, sd, meta_slice_in, meta_shard_path
             )
             n_raw = len(bn)
@@ -1635,7 +1694,7 @@ def _process_one_shard_into_recs(
                 game_out,
                 ab_sc,
                 ab_exact,
-                ab_pt,
+                ab_move,
                 mate_val_kd_alpha=params["mate_val_kd_alpha"],
                 ab_cp_temp=params["ab_cp_temp"],
                 ab_mate_score_thresh=params["ab_mate_score_thresh"],
@@ -1944,6 +2003,7 @@ def _dedup_bucket_records(
     is_new[1:] = k_sorted[1:] != k_sorted[:-1]
     group_starts = np.flatnonzero(is_new)
     group_counts = np.diff(np.append(group_starts, n))
+    del keys_s59, k_sorted, is_new
 
     out_board_parts: list[np.ndarray] = []
     out_stm_parts: list[np.ndarray] = []
@@ -1988,33 +2048,38 @@ def _dedup_bucket_records(
         stats["pol_top1_hist"] += np.bincount(t_bins, minlength=_HIST_BINS)
         stats["pol_ent_hist"] += np.bincount(e_bins, minlength=_HIST_BINS)
 
-    # ---- Fast Vectorized Path for Singleton Groups ----
+    # ---- Fast Vectorized Path for Singleton Groups (chunked to bound Pass-2 RAM) ----
     single_groups = np.flatnonzero(group_counts == 1)
     if len(single_groups) > 0:
-        s_idx = order[group_starts[single_groups]]
-        s_board = recs["board"][s_idx]
-        s_stm = recs["stm"][s_idx]
-        s_mate = recs["is_mate"][s_idx].astype(bool)
-        s_kind = recs["source_kind"][s_idx]
-        s_td0, td0_ok = _clip_renorm_wld_f64(recs["td0"][s_idx])
-        s_wld, wld_ok = _clip_renorm_wld_f64(recs["wld"][s_idx])
+        s_all_idx = order[group_starts[single_groups]]
+        chunk_rows = max(1, int(SINGLETON_CHUNK_ROWS))
+        for c_lo in range(0, len(s_all_idx), chunk_rows):
+            s_idx = s_all_idx[c_lo : c_lo + chunk_rows]
+            s_board = recs["board"][s_idx]
+            s_stm = recs["stm"][s_idx]
+            s_mate = recs["is_mate"][s_idx].astype(bool)
+            s_kind = recs["source_kind"][s_idx]
+            s_td0, td0_ok = _clip_renorm_wld_f64(recs["td0"][s_idx])
+            s_wld, wld_ok = _clip_renorm_wld_f64(recs["wld"][s_idx])
 
-        s_ok = td0_ok & wld_ok
-        stats["post_merge_invalid_dropped"] += int((~s_ok).sum())
+            s_ok = td0_ok & wld_ok
+            stats["post_merge_invalid_dropped"] += int((~s_ok).sum())
 
-        if drop_long_draw_min_stones > 0:
-            own_cnt, opp_cnt = _packed_own_opp_counts(s_board)
-            stones_s = own_cnt + opp_cnt
-            is_ld = (
-                s_ok
-                & (~s_mate)
-                & (stones_s > drop_long_draw_min_stones)
-                & (np.abs(s_wld[:, 0] - s_wld[:, 1]) < drop_long_draw_max_margin)
-            )
-            stats["post_merge_long_draw_dropped"] += int(is_ld.sum())
-            s_ok &= ~is_ld
+            if drop_long_draw_min_stones > 0:
+                own_cnt, opp_cnt = _packed_own_opp_counts(s_board)
+                stones_s = own_cnt + opp_cnt
+                is_ld = (
+                    s_ok
+                    & (~s_mate)
+                    & (stones_s > drop_long_draw_min_stones)
+                    & (np.abs(s_wld[:, 0] - s_wld[:, 1]) < drop_long_draw_max_margin)
+                )
+                stats["post_merge_long_draw_dropped"] += int(is_ld.sum())
+                s_ok &= ~is_ld
 
-        if np.any(s_ok):
+            if not np.any(s_ok):
+                continue
+
             s_idx_ok = s_idx[s_ok]
             b_ok = s_board[s_ok]
             stm_ok = s_stm[s_ok]
@@ -2040,6 +2105,7 @@ def _dedup_bucket_records(
                 sc_o = own_f @ _COL_COORDS
                 sr_p = opp_f @ _ROW_COORDS
                 sc_p = opp_f @ _COL_COORDS
+                del own_f, opp_f
                 c_fliplr = (sc_o == 7.0 * n_o) & (sc_p == 7.0 * n_p)
                 c_flipud = (sr_o == 7.0 * n_o) & (sr_p == 7.0 * n_p)
                 c_transp = (sr_o == sc_o) & (sr_p == sc_p)
@@ -2062,6 +2128,7 @@ def _dedup_bucket_records(
                             p_ok[ri] = False
 
             q_s, q_ok = _quantize_policy_batch_vectorized(pol_b, occ_b, policy_sum)
+            del pol_b, unp, own_b, opp_b, occ_b
             keep_s = p_ok & q_ok
             stats["post_merge_invalid_dropped"] += int((~keep_s).sum())
 
@@ -2235,12 +2302,19 @@ def _dedup_bucket_records(
         return empty_arrays, stats
 
     all_board = np.concatenate(out_board_parts, axis=0) if len(out_board_parts) > 1 else out_board_parts[0]
+    out_board_parts.clear()
     all_stm = np.concatenate(out_stm_parts, axis=0) if len(out_stm_parts) > 1 else out_stm_parts[0]
+    out_stm_parts.clear()
     all_td0 = np.concatenate(out_td0_parts, axis=0) if len(out_td0_parts) > 1 else out_td0_parts[0]
+    out_td0_parts.clear()
     all_wld = np.concatenate(out_wld_parts, axis=0) if len(out_wld_parts) > 1 else out_wld_parts[0]
+    out_wld_parts.clear()
     all_qpol = np.concatenate(out_qpol_parts, axis=0) if len(out_qpol_parts) > 1 else out_qpol_parts[0]
+    out_qpol_parts.clear()
     all_mate = np.concatenate(out_mate_parts, axis=0) if len(out_mate_parts) > 1 else out_mate_parts[0]
+    out_mate_parts.clear()
     all_kind = np.concatenate(out_kind_parts, axis=0) if len(out_kind_parts) > 1 else out_kind_parts[0]
+    out_kind_parts.clear()
 
     total_kept = len(all_board)
     stats["unique_kept"] = total_kept
@@ -2452,6 +2526,14 @@ def unify_dataset(cfg: UnifyConfig) -> dict[str, Any]:
             meta_offset = 0
             if src.kind == "ab_fast":
                 meta_all, meta_per_shard = _load_ab_fast_meta_for_shards(src_shards, src.meta_npz)
+                if meta_all is not None:
+                    mv_all = meta_all.get("ab_move", meta_all.get("ab_best_move"))
+                    if mv_all is not None:
+                        m_idx_all = np.flatnonzero(
+                            (meta_all["ab_exact"].astype(np.int64, copy=False) == 1)
+                            & (np.abs(meta_all["ab_sc"].astype(np.int64, copy=False)) >= params["ab_mate_score_thresh"])
+                        )
+                        _validate_ab_move_array(np.asarray(mv_all), m_idx_all, label=src.meta_npz)
 
             for shard_idx, sf in enumerate(src_shards):
                 meta_slice_in = None
@@ -2859,7 +2941,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--seed", type=int, default=None, help="Override deterministic shuffle seed (default 42)")
     ap.add_argument("--workers", type=int, default=None, help="Override Pass-1/Pass-2 worker process count")
     ap.add_argument("--policy-sum", type=int, default=None, help="Override int16 policy quantization sum (default 30000)")
-    ap.add_argument("--drop-long-draw-min-stones", type=int, default=None, help="Min stones for long-draw filter (0=disable)")
+    ap.add_argument(
+        "--drop-long-draw-min-stones",
+        type=int,
+        default=None,
+        help=(
+            "Min stones for conditional long-draw filter (default 0=disabled; setting >0 "
+            "introduces P(Draw|stones>N)->0 draw-prior shift and should only be used "
+            "intentionally for ablations)"
+        ),
+    )
     ap.add_argument("--drop-long-draw-max-margin", type=float, default=None, help="Max |W-L| for long-draw filter")
     ap.add_argument("--stabilizer-avg", dest="stabilizer_avg", action="store_true", default=None)
     ap.add_argument("--no-stabilizer-avg", dest="stabilizer_avg", action="store_false")
