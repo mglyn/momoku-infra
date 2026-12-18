@@ -27,6 +27,9 @@ jobs:
       - name: Run Mix9 unit & accuracy regression tests
         run: |
           python -m unittest discover -s tests -p "test_mix9_*.py" -v
+      - name: Run Unified Dataset Cleaning & Harmonization tests
+        run: |
+          CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD:$PWD/training/trainer" python -m unittest tests/test_unify_dataset.py -v
       - name: Run LineTable exactness check vs dense 2D Mapping
         run: |
           CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD:$PWD/training/trainer" python tests/verify_line_table.py
