@@ -15,14 +15,9 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
 - **Symptom**: Upstream default `nnMaxBatchSize` leaves large SM tail waves under-utilized.
 - **Root cause**: `FASTCUDA` schedules one or two CTAs per position-group across SMs; misaligned batch sizes waste the last wave.
 - **Solution**:
-  - **RTX 5090D v2 (170 SMs)**: `microB = 85` (`170 / 2`), `numNNServerThreadsPerModel = 2`, `numGameThreads = 340`. Pure inference reaches **`37,818 pos/s`** (+51.5% over upstream default `24,962`); steady selfplay hits the `575 W` TDP wall at **`27,183+ pos/s`** (`avgB = 82.3/85`).
-  - **2× A100 80GB PCIe (108 SMs/card)**: `microB = 54` (`108 / 2`), `numNNServerThreadsPerModel = 4` (2 streams/GPU), `numGameThreads = 432`. Hits `300 W/card` TDP wall at **`21,089–23,399 pos/s`** (`1.92×` dual-GPU scaling, `avgB = 53.99/54`).
+  - **RTX 5090 / RTX 5090 D v2 (SM 12.0, 170 SMs)**: `microB = 85` (`170 / 2`), `numNNServerThreadsPerModel = 2`, `numGameThreads = 340`. Pure inference reaches **`37,818 pos/s`** (+51.5% over upstream default `24,962`); steady selfplay hits the `575 W` TDP wall at **`27,183+ pos/s`** (`avgB = 82.3/85`).
 
-### 1.3 Porting `FASTCUDA` to A100 (SM 8.0)
-- **Symptom**: Compile error on `sm_80` due to FP8 MMA PTX instruction `mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16`.
-- **Solution**: Guard `mma_fp8_f16_16832` with `#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890` and compile with `-gencode=arch=compute_80,code=sm_80`. The `INT8` (`s8/s32`) path runs natively on SM 8.0 Tensor Cores.
-
-### 1.4 `#pragma unroll 1` Register-Spill Trap in `gemmGrpResRmsKernel`
+### 1.3 `#pragma unroll 1` Register-Spill Trap in `gemmGrpResRmsKernel`
 - **Symptom**: Forcing `#pragma unroll 1` to cut register pressure caused a 256-byte local-memory stack frame spill and slowed down the kernel.
 - **Solution**: Keep `#pragma unroll` and let the autotuner select the faster split `128×128` path for `C=256`.
 

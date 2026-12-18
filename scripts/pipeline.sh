@@ -41,8 +41,8 @@ Stage 1 — Environment (Python 3.12 + torch==2.14.0+cu132 + triton 3.8.0, no py
       Print Python/PyTorch/CUDA/Triton/GPU/MemFree/extension health check.
 
 Stage 2 — KataGomo Selfplay Datagen & Cleaning
-  katagomo-build [sm_120a|sm_80]
-      Clone pinned KataGomo, apply SM120 FASTCUDA patch, and compile katago binary.
+  katagomo-build [sm_120a]
+      Clone pinned KataGomo, apply SM 12.0 FASTCUDA & streaming evalraw patches, and compile katago binary.
       Env: KATAGOMO_DIR (default: $PWD/KataGomo), CUDA_HOME (default: /usr/local/cuda).
   selfplay
       Launch FlashKataGomo MCTS selfplay (400v/100v Freestyle 15x15).

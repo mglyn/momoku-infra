@@ -69,7 +69,7 @@ runs are historical references. Current release decisions use real clocks.
 - `docs/`
   - [`GPU_OPT_PLAYBOOK.md`](docs/GPU_OPT_PLAYBOOK.md): Reusable RTX 5090 / 5090 D v2 `nsys` profiling, CUDA Graph, Triton fusion, and numerical parity playbook for Mix9/Mix10/future architectures.
   - [`PITFALLS.md`](docs/PITFALLS.md): Verified hardware, CUDA, PyKeOps, VQ trainer, cross-paradigm data-label, and ops pitfalls.
-  - [`BENCHMARKS.md`](docs/BENCHMARKS.md): FlashKataGomo SM 12.0 (RTX 5090D v2) & SM 8.0 (2× A100) throughput and quantization accuracy records.
+  - [`BENCHMARKS.md`](docs/BENCHMARKS.md): FlashKataGomo SM 12.0 (RTX 5090 / RTX 5090 D v2) throughput and quantization accuracy records.
   - [`EXPERIMENTS.md`](docs/EXPERIMENTS.md): NNUE recipes, historical experiments, Oracle scores and audited STC/LTC decisions.
 - `datagen/`
   - `momoku_ab_datagen.py`: Multi-worker persistent-UCI Momoku Alpha-Beta selfplay generator with KataGomo SGF openings, top-K perturbation, and tightened early-draw cutoffs.
@@ -78,8 +78,8 @@ runs are historical references. Current release decisions use real clocks.
 - `patches/`
   - `katagomo-sm120-fastcuda.patch`: FlashKataGomo SM 12.0 `int8` + 170-SM `microB=85` wave-alignment + kernel optimizations (base: `hzyhhzy/KataGomo@4f4b7dad`). All Mix9/Mix9sVQ trainer changes live directly in `training/trainer/` with zero trainer patches.
 - `katagomo/`
-  - `setup_katagomo.sh`: Clone pinned `KataGomo`, apply patches, build `FASTCUDA` for `sm_120a` or `sm_80`.
-  - `configs/`: Tuned Freestyle 15×15 selfplay configs for 5090D v2 and 2× A100 (both baseline and low-draw high-diversity v2).
+  - `setup_katagomo.sh`: Clone pinned `KataGomo`, apply SM 12.0 FASTCUDA & streaming `evalraw` patches, and build for `sm_120a`.
+  - `configs/`: Tuned Freestyle 15×15 selfplay configs for SM 12.0 (RTX 5090 / 5090 D v2; both baseline and low-draw high-diversity v2).
   - `scripts/`: `run_selfplay.sh`, `run_selfplay_canhazgpu.sh`, `audit_npz.py`, `clean_npz.py`, `calibrate_gptq_nvfp4.py`.
 - `training/`
   - `trainer/`: Native maintained Mix9/Mix9sVQ trainer (forked from `dotb1ue/pytorch-nnue-trainer@3aaf991`, with LineTable unique-line VQ/rotate, chunked Triton VQ `>65k`, `gather_mean4_chw`, and VQ `kmeans_init` metric schema promotion integrated directly).
