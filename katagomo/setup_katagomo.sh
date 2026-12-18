@@ -21,9 +21,10 @@ cd "$KATAGOMO_DIR"
 git fetch origin || true
 git checkout "$KATAGOMO_COMMIT"
 
-# Apply SM 12.0 FASTCUDA & streaming evalraw patches (fail closed on missing patch or conflict)
+# Apply SM 12.0 FASTCUDA, MCTS NNEvaluator opt, & streaming evalraw patches (fail closed on missing patch or conflict)
 for pfile in \
   "$REPO_ROOT/patches/katagomo-sm120-fastcuda.patch" \
+  "$REPO_ROOT/patches/katagomo-mcts-nneval-opt.patch" \
   "$REPO_ROOT/patches/katagomo-evalraw-streaming.patch"
 do
   if [ ! -f "$pfile" ]; then

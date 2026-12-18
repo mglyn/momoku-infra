@@ -30,9 +30,9 @@ jobs:
       - name: Run Unified Dataset Cleaning & Harmonization tests
         run: |
           CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD:$PWD/training/trainer" python -m unittest tests/test_unify_dataset.py -v
-      - name: Run KataGomo streaming evalraw & accuracy guard tests
+      - name: Run KataGomo streaming evalraw & MCTS NNEvaluator opt tests
         run: |
-          CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD" python -m unittest tests/test_evalraw_streaming.py -v
+          CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD" python -m unittest tests/test_evalraw_streaming.py tests/test_mcts_nneval_opt.py -v
       - name: Run LineTable exactness check vs dense 2D Mapping
         run: |
           CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD:$PWD/training/trainer" python tests/verify_line_table.py
