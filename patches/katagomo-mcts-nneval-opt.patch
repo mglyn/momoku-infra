@@ -1,0 +1,210 @@
+diff --git a/cpp/neuralnet/nneval.cpp b/cpp/neuralnet/nneval.cpp
+index bfce815..ebd60b9 100644
+--- a/cpp/neuralnet/nneval.cpp
++++ b/cpp/neuralnet/nneval.cpp
+@@ -1,4 +1,33 @@
+ #include "../neuralnet/nneval.h"
++#include <cstdlib>
++#include <cstring>
++namespace {
++struct NNEvalOptConfig {
++  bool enableShortCircuit = true;
++  bool enableCoalesce = true;
++  bool enableFastServe = true;
++  bool verboseStats = false;
++  NNEvalOptConfig() {
++    if(const char* e = std::getenv("KATAGO_NNEVAL_NO_SHORTCIRCUIT"))
++      enableShortCircuit = (e[0] != '1');
++    if(const char* e = std::getenv("KATAGO_NNEVAL_NO_COALESCE"))
++      enableCoalesce = (e[0] != '1');
++    if(const char* e = std::getenv("KATAGO_NNEVAL_NO_FASTSERVE"))
++      enableFastServe = (e[0] != '1');
++    if(const char* e = std::getenv("KATAGO_NNEVAL_VERBOSE"))
++      verboseStats = (e[0] == '1');
++  }
++};
++static const NNEvalOptConfig& getNNEvalOptCfg() {
++  static const NNEvalOptConfig cfg;
++  return cfg;
++}
++static std::atomic<uint64_t> g_nnNonCacheEvals{0};
++static std::atomic<uint64_t> g_nnShortCircuits{0};
++static std::atomic<uint64_t> g_nnFullBatches{0};
++static std::atomic<uint64_t> g_nnPartBatches{0};
++}  // namespace
++
+ #include "../neuralnet/modelversion.h"
+ #include "../game/gamelogic.h"
+ 
+@@ -1193,7 +1222,10 @@ void NNEvaluator::serve(
+ 
+   unique_lock<std::mutex> lock(bufferMutex);
+   while(true) {
+-    while(m_currentResultBufsLen <= 0 && m_currentResultBufsIdx == m_oldestResultBufsIdx && !isKilled)
++    while(!isKilled && (
++      (m_currentResultBufsLen <= 0 && m_currentResultBufsIdx == m_oldestResultBufsIdx) ||
++      (getNNEvalOptCfg().enableCoalesce && m_currentResultBufsIdx == m_oldestResultBufsIdx && m_currentResultBufsLen < maxNumRows && numOngoingEvals > 0)
++    ))
+       serverWaitingForBatchStart.wait(lock);
+ 
+     if(isKilled)
+@@ -1267,10 +1299,18 @@ void NNEvaluator::serve(
+       }
+     }
+     else {
++      if(numRows == maxNumRows) g_nnFullBatches.fetch_add(1, std::memory_order_relaxed);
++      else g_nnPartBatches.fetch_add(1, std::memory_order_relaxed);
+       outputBuf.clear();
++      const bool fastServe = getNNEvalOptCfg().enableFastServe;
+       for(int row = 0; row<numRows; row++) {
+-        NNOutput* emptyOutput = new NNOutput();
+         assert(buf.resultBufs[row] != NULL);
++        NNOutput* emptyOutput = nullptr;
++        if(fastServe && buf.resultBufs[row]->result != nullptr) {
++          emptyOutput = buf.resultBufs[row]->result.get();
++        } else {
++          emptyOutput = new NNOutput();
++        }
+         emptyOutput->nnXLen = nnXLen;
+         emptyOutput->nnYLen = nnYLen;
+         outputBuf.push_back(emptyOutput);
+@@ -1296,28 +1336,45 @@ void NNEvaluator::serve(
+       numRowsHandledThisThread += numRows;
+       numBatchesHandledThisThread += 1;
+ 
++      const bool fastServePost = getNNEvalOptCfg().enableFastServe;
++      const size_t copyPolicyFloats = (size_t)policySize;
+       for(int row = 0; row < numRows; row++) {
+         assert(buf.resultBufs[row] != NULL);
+         NNResultBuf* resultBuf = buf.resultBufs[row];
+         buf.resultBufs[row] = NULL;
+ 
+-        unique_lock<std::mutex> resultLock(resultBuf->resultMutex);
+-        assert(resultBuf->hasResult == false);
+-        resultBuf->result = std::shared_ptr<NNOutput>(outputBuf[row]);
+-        //resultBuf->policyResult = policyBuf[row];
+-        std::copy(
+-          policyBuf.data() + row * NNPos::MAX_NN_POLICY_SIZE,
+-          policyBuf.data() + (row + 1) * NNPos::MAX_NN_POLICY_SIZE,
+-          resultBuf->policyResult);
+-        resultBuf->hasResult = true;
+-        resultBuf->clientWaitingForResult.notify_all();
+-        resultLock.unlock();
++        if(fastServePost) {
++          std::memcpy(
++            resultBuf->policyResult,
++            policyBuf.data() + (size_t)row * (size_t)NNPos::MAX_NN_POLICY_SIZE,
++            copyPolicyFloats * sizeof(float)
++          );
++          unique_lock<std::mutex> resultLock(resultBuf->resultMutex);
++          assert(resultBuf->hasResult == false);
++          if(resultBuf->result.get() != outputBuf[row])
++            resultBuf->result = std::shared_ptr<NNOutput>(outputBuf[row]);
++          resultBuf->hasResult = true;
++          resultBuf->clientWaitingForResult.notify_one();
++        } else {
++          unique_lock<std::mutex> resultLock(resultBuf->resultMutex);
++          assert(resultBuf->hasResult == false);
++          resultBuf->result = std::shared_ptr<NNOutput>(outputBuf[row]);
++          std::copy(
++            policyBuf.data() + row * NNPos::MAX_NN_POLICY_SIZE,
++            policyBuf.data() + (row + 1) * NNPos::MAX_NN_POLICY_SIZE,
++            resultBuf->policyResult);
++          resultBuf->hasResult = true;
++          resultBuf->clientWaitingForResult.notify_all();
++          resultLock.unlock();
++        }
+       }
+     }
+ 
+     //Lock and update stats before looping again
+     lock.lock();
+     numOngoingEvals -= 1;
++    if(getNNEvalOptCfg().enableCoalesce && numOngoingEvals == 0 && (m_currentResultBufsLen > 0 || m_currentResultBufsIdx != m_oldestResultBufsIdx))
++      serverWaitingForBatchStart.notify_one();
+ 
+     if(numWaitingEvals > 0) {
+       numEvalsToAwaken += numWaitingEvals;
+@@ -1334,6 +1391,12 @@ void NNEvaluator::serve(
+       Global::int64ToString(numRowsHandledThisThread) + " rows " +
+       Global::int64ToString(numBatchesHandledThisThread) + " batches"
+     );
++    if(serverThreadIdx == 0 && getNNEvalOptCfg().verboseStats) {
++      std::fprintf(stderr, "[NNEVAL_OPT] nonCache=%llu shortCircuit=%llu fullBatches=%llu partBatches=%llu\n",
++        (unsigned long long)g_nnNonCacheEvals.load(), (unsigned long long)g_nnShortCircuits.load(),
++        (unsigned long long)g_nnFullBatches.load(), (unsigned long long)g_nnPartBatches.load());
++      std::fflush(stderr);
++    }
+   }
+ }
+ 
+@@ -1393,6 +1456,48 @@ void NNEvaluator::evaluate(
+ 
+   MiscNNInputParams nnInputParamsWithResultsBeforeNN = nnInputParams;
+   nnInputParamsWithResultsBeforeNN.resultsBeforeNN.init(board, history, nextPlayer, nnInputParams.useVCFInput);
++  g_nnNonCacheEvals.fetch_add(1, std::memory_order_relaxed);
++  if(getNNEvalOptCfg().enableShortCircuit && !debugSkipNeuralNet && modelVersion >= 4 && modelVersion <= 106 && modelVersion != 104) {
++    const GameLogic::ResultsBeforeNN& rbn = nnInputParamsWithResultsBeforeNN.resultsBeforeNN;
++    const bool hasWinner = (rbn.winner == nextPlayer || rbn.winner == getOpp(nextPlayer));
++    const bool extraPass = (
++      rbn.winner != nextPlayer &&
++      (rbn.myOnlyLoc == Board::PASS_LOC || history.rules.firstPassWin || history.rules.VCNRule != Rules::VCNRULE_NOVC)
++    );
++    if(hasWinner && rbn.myOnlyLoc != Board::NULL_LOC && rbn.myOnlyLoc != Board::PASS_LOC && !extraPass) {
++      const int onlyPos = NNPos::locToPos(rbn.myOnlyLoc, board.x_size, nnXLen, nnYLen);
++      if(onlyPos >= 0 && onlyPos < policySize) {
++        auto res = std::make_shared<NNOutput>();
++        res->nnXLen = nnXLen;
++        res->nnYLen = nnYLen;
++        res->nnHash = nnHash;
++        const bool whiteWins = (rbn.winner == P_WHITE);
++        res->whiteWinProb = whiteWins ? 1.0f : 0.0f;
++        res->whiteLossProb = whiteWins ? 0.0f : 1.0f;
++        res->whiteNoResultProb = 0.0f;
++        if(modelVersion >= 9) {
++          res->varTimeLeft = 0.0f;
++          res->shorttermWinlossError = 0.0f;
++        } else {
++          res->varTimeLeft = -1.0f;
++          res->shorttermWinlossError = -1.0f;
++        }
++        std::memset(res->policyProbsQuantized, 0, sizeof(res->policyProbsQuantized));
++        res->policyProbsQuantized[onlyPos] = NNOutput::policyQuant(1.0f);
++        buf.result = std::move(res);
++        if(nnCacheTable != NULL)
++          nnCacheTable->set(buf.result);
++        buf.hasResult = true;
++        g_nnShortCircuits.fetch_add(1, std::memory_order_relaxed);
++        return;
++      }
++    }
++  }
++  if(getNNEvalOptCfg().enableFastServe && !debugSkipNeuralNet) {
++    buf.result = std::make_shared<NNOutput>();
++    buf.result->nnXLen = nnXLen;
++    buf.result->nnYLen = nnYLen;
++  }
+ 
+   if(!debugSkipNeuralNet) {
+     int rowSpatialLen = NNModelVersion::getNumSpatialFeatures(modelVersion) * nnXLen * nnYLen;
+@@ -1432,14 +1537,18 @@ void NNEvaluator::evaluate(
+ 
+   m_resultBufss[m_currentResultBufsIdx][m_currentResultBufsLen] = &buf;
+   m_currentResultBufsLen += 1;
+-  if(m_currentResultBufsLen == 1 && m_currentResultBufsIdx == m_oldestResultBufsIdx)
+-    serverWaitingForBatchStart.notify_one();
++  if(m_currentResultBufsLen == 1 && m_currentResultBufsIdx == m_oldestResultBufsIdx) {
++    if(!getNNEvalOptCfg().enableCoalesce || numOngoingEvals == 0 || maxNumRows <= 1)
++      serverWaitingForBatchStart.notify_one();
++  }
+ 
+   bool overlooped = false;
+   if(m_currentResultBufsLen >= maxNumRows) {
+     m_currentResultBufsLen = 0;
+     m_currentResultBufsIdx = (m_currentResultBufsIdx + 1) & numResultBufssMask;
+     overlooped = m_currentResultBufsIdx == m_oldestResultBufsIdx;
++    if(getNNEvalOptCfg().enableCoalesce)
++      serverWaitingForBatchStart.notify_one();
+   }
+   lock.unlock();
+ 

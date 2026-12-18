@@ -37,3 +37,18 @@ Accuracy guard (`tests/verify_evalraw_accuracy.py`, 256 real Freestyle positions
 - Tactical short-circuit vs full NN: `max_diff = 0.0`
 - `-stdio` pipe & `-manifest` vs file mode: `max_diff = 0.0`
 - 8-way D4 symmetry equivariance: `val_max_diff = 0.0`, `pol_max_diff = 2.98e-8`
+
+## 4. MCTS Selfplay `NNEvaluator` Acceleration (SM 12.0 RTX 5090 D v2, CUDA 13.5, `b24c256h8tflrs`, `int8`)
+
+Paired ABBA (`A1_base`, `B1_opt`, `B2_opt`, `A2_base`, 75 s SIGINT + graceful drain, `selfplay_f15_5090dv2_gold.cfg`, `G=340, B=85, S=2`):
+
+| Mode | Logical Non-Cache Evals/s (end-to-end incl. startup/drain) | GPU NN Rows/s | Tactical Short-Circuit | `avgB` | Partial Batches |
+|---|---:|---:|---:|---:|---:|
+| Baseline (`NO_SHORTCIRCUIT/COALESCE/FASTSERVE=1`) | `24,443 /s` (`24,061`, `24,825`) | `24,443 /s` | `0.00%` | `82.35 / 85` | `1,042.5 (4.3%)` |
+| **Optimized `NNEvaluator` (PR #11 default ON)** | **`27,229 /s` (`+11.40%`)** (`27,092`, `27,366`) | **`25,436 /s` (`+4.06%`)** | **`6.59%`** | **`83.58 / 85`** | **`579.5 (2.4%)`** |
+
+End-to-end accuracy & deadlock guard (`tests/verify_mcts_nneval_parity.py`, 37 Freestyle positions = 5 tactical/midgame + 32 real `.npz` boards):
+- 1-visit exact parity (all optimizations ON vs legacy): `v1_max_wr_diff = 0.0`, `v1_max_pol_diff = 0.0`, `short_circuit_hits_v1 = 4`
+- Multi-visit (32 visits) root policy parity & tactical soundness: `mv_coalesce_fastserve_pol_diff = 0.0`, `mv_all_pol_diff = 0.0`, `short_circuit_hits_multi = 13`
+- Low-concurrency deadlock guard (`numAnalysisThreads = 1, B = 85, S = 2`): `single_thread_wr_diff = 0.0`
+- Zero regression on `evalraw` (`tests/verify_evalraw_accuracy.py`, 65 boards): `pass = true`, all parity diffs `0.0` (`d4_pol = 2.98e-8`)
