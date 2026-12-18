@@ -336,65 +336,21 @@ class EvalrawStreamingTests(unittest.TestCase):
             # Explicit overwrite=True schedules all 3 shards cleanly
             self.assertEqual(len(discover_shards([in_dir], out_dir, overwrite=True, expected_meta=meta_a)), 3)
 
-    def test_setup_katagomo_sm80_inline_edits_roundtrip_for_idempotent_rebuilds(self):
-        # Extract the two inline Python blocks from katagomo/setup_katagomo.sh (pre-patch normalize & sm_80 apply)
-        # and verify applying sm_80 edits then normalizing restores byte-exact post-SM120 source so
-        # `git apply --reverse --check katagomo-sm120-fastcuda.patch` succeeds on repeat sm_80 builds.
+    def test_setup_katagomo_targets_sm120_only_and_gencode_is_idempotent(self):
         setup_text = (ROOT / "katagomo" / "setup_katagomo.sh").read_text(encoding="utf-8")
-        blocks: list[str] = []
-        pos = 0
-        while True:
-            start = setup_text.find("python3 - <<'PY'\n", pos)
-            if start == -1:
-                break
-            body_start = start + len("python3 - <<'PY'\n")
-            end = setup_text.find("\nPY\n", body_start)
-            self.assertNotEqual(end, -1)
-            blocks.append(setup_text[body_start:end])
-            pos = end + 4
-        self.assertGreaterEqual(len(blocks), 2, "Expected normalize and sm_80 inline python blocks in setup_katagomo.sh")
-        normalize_code, apply_sm80_code = blocks[0], blocks[1]
+        self.assertIn("sm_120a", setup_text)
+        self.assertNotIn("sm_80", setup_text)
+        self.assertNotIn("smCount == 108", setup_text)
+        self.assertIn("git apply --reverse --check", setup_text)
 
-        sample_cu = (
-            "__device__ __forceinline__ void mma_fp8_f16_16832(uint32_t d[2], const uint32_t a[4], const uint32_t b[2]) {\n"
-            "  asm volatile(\n"
-            '    "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\\n"\n'
-            '    : "+r"(d[0]), "+r"(d[1])\n'
-            '    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1])\n'
-            "  );\n"
-            "}\n"
-            "void chooseMicroB() {\n"
-            "    } else if (isSm120 && smCount == 170 && boardLen == 15 && totalB > 85 && (totalB % 85) == 0) {\n"
-            "      microB = 85;\n"
-            "      nChunks = totalB / 85;\n"
-            "    }\n"
-            "}\n"
-        )
-        with tempfile.TemporaryDirectory() as td:
-            cu_path = Path(td) / "cpp" / "neuralnet" / "fastcuda_kernels.cu"
-            cu_path.parent.mkdir(parents=True)
-            cu_path.write_text(sample_cu, encoding="utf-8", newline="\n")
-
-            import os
-            old_cwd = os.getcwd()
-            try:
-                os.chdir(td)
-                # 1st sm_80 apply mutates both sites
-                exec(compile(apply_sm80_code, "<sm80_apply>", "exec"), {})
-                mutated = cu_path.read_text(encoding="utf-8")
-                self.assertIn("__CUDA_ARCH__ >= 890", mutated)
-                self.assertIn("smCount == 108", mutated)
-
-                # Pre-patch normalize on 2nd run must restore byte-exact post-SM120 text
-                exec(compile(normalize_code, "<sm80_normalize>", "exec"), {})
-                restored = cu_path.read_text(encoding="utf-8")
-                self.assertEqual(restored, sample_cu)
-
-                # 2nd sm_80 apply succeeds cleanly and matches 1st sm_80 output identically
-                exec(compile(apply_sm80_code, "<sm80_apply_2>", "exec"), {})
-                self.assertEqual(cu_path.read_text(encoding="utf-8"), mutated)
-            finally:
-                os.chdir(old_cwd)
+        # Verify gencode regex replacement is idempotent on repeat sm_120a builds
+        import re
+        pat = r'-gencode=arch=compute_[0-9a-zA-Z_]+,code=sm_[0-9a-zA-Z_]+(?:;-gencode=arch=compute_[0-9a-zA-Z_]+,code=sm_[0-9a-zA-Z_]+)*'
+        sample = 'set(CUDA_FLAGS "-gencode=arch=compute_89,code=sm_89;-gencode=arch=compute_120a,code=sm_120a")'
+        once = re.sub(pat, "-gencode=arch=compute_120a,code=sm_120a", sample)
+        twice = re.sub(pat, "-gencode=arch=compute_120a,code=sm_120a", once)
+        self.assertEqual(once, 'set(CUDA_FLAGS "-gencode=arch=compute_120a,code=sm_120a")')
+        self.assertEqual(twice, once)
 
     def test_verify_evalraw_stdio_timeout_bounds_blocking_read(self):
         # Verify _run_evalraw_stdio kills a hung subprocess and raises TimeoutError promptly

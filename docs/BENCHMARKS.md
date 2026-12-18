@@ -21,20 +21,12 @@ All numbers below were measured on `katagomo_b24c256h8tflrs.bin.gz` (Gom2026 Fre
 | **Patched `FASTCUDA INT8` (Pinned + NHWC)** | `microB=85, S=2` | **`37,818 pos/s`** (+51.5%) | peak synthetic |
 | **Steady-state Selfplay (`400v/100v`, `cheapSearchProb=0.75`)** | `S=2, B=85, G=340` | **`27,183+ pos/s` (~400 games/min)** | `575 W / 575 W` TDP wall, `avgB=82.3/85` |
 
-## 2. 2× NVIDIA A100 80GB PCIe (SM 8.0, 108 SMs/card, 300 W/card TDP)
-
-| Benchmark | Config | Throughput | GPU Util / Power |
-|---|---|---:|---|
-| `1× A100` (`FASTCUDA INT8`, `sm_80`) | `S=2, B=54` | `10,980 pos/s` | 100%, `295 W` |
-| **`2× A100` steady-state Selfplay (`400v/100v`)** | `S=4, B=54, G=432` | **`21,089–23,399 pos/s`** (`1.92×` scaling) | 99–100%, `300 W/card` TDP wall, `avgB=53.99/54` |
-
-## 3. Data Yield Calibration (`400v / 100v`, `cheapSearchProb = 0.75`)
+## 2. Data Yield Calibration (`400v / 100v`, `cheapSearchProb = 0.75`)
 
 - Observed yield: **`327.6` NN evaluations per `.npz` training row** (`~145 bytes/row` compressed without SGFs).
-- Verified 6-hour overnight run on `2× A100`: `119,400` games, `501.2M` NN evals → **`1,529,761` rows** (`211.7 MB`).
-- Combined `1× 5090D v2 + 2× A100` sustained production rate: **~12–13M rows/day** (~2.4 days for Rapfi paper's 30.8M baseline).
+- Sustained single-card SM 12.0 (RTX 5090 / RTX 5090 D v2) selfplay rate (`27,183+ pos/s`): **~7.1M rows/day** (`~400 games/min`).
 
-## 4. Offline 8-Symmetry Teacher Labeling (`evalraw`, SM 12.0 RTX 5090, `b24c256h8tflrs`, `int8`, `vcf=1`)
+## 3. Offline 8-Symmetry Teacher Labeling (`evalraw`, SM 12.0 RTX 5090, `b24c256h8tflrs`, `int8`, `vcf=1`)
 
 | Pipeline | Config | `avgB` | GPU Active / Bubble (`nsys`) | Steady-State Throughput | Notes |
 |---|---|---:|---:|---:|---|

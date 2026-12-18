@@ -203,7 +203,7 @@ def main():
     ap.add_argument("--positions", required=True, help="Input positions JSONL (id, bucket, moves)")
     ap.add_argument("--output", required=True, help="Output Oracle JSONL path")
     ap.add_argument("--visits", type=int, default=1600, help="Oracle MCTS visits per position (default 1600)")
-    ap.add_argument("--batch-size", type=int, default=85, help="GPU NN batch size (85 for 5090Dv2, 54 for A100)")
+    ap.add_argument("--batch-size", type=int, default=85, help="GPU NN batch size (85 for SM 12.0 170-SM GPUs)")
     ap.add_argument("--analysis-threads", type=int, default=170, help="Parallel analysis threads")
     ap.add_argument("--nn-threads", type=int, default=2, help="NN server threads")
     ap.add_argument("--top-k-policy", type=int, default=24, help="Keep top-K policy moves per position")
