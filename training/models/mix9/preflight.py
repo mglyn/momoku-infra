@@ -225,6 +225,8 @@ def _validate_stage_config(
     safety_errors: list[str],
     efficiency_errors: list[str],
     check_shards_exist: bool,
+    *,
+    fullstep_enabled: bool = True,
 ) -> float:
     """Validate one stage YAML config and return parsed decoded_cache_bytes in GiB (or 0)."""
     label = f"stage{stage}"
@@ -236,14 +238,20 @@ def _validate_stage_config(
 
     _check_paths_safety(cfg, label, safety_errors, check_shards_exist)
 
+    dataset_type_early = cfg.get("dataset_type")
     batch_size = cfg.get("batch_size")
+    bs2048_fullstep_ok = (
+        batch_size == 2048
+        and dataset_type_early == "gpu_katago_tensor"
+        and fullstep_enabled
+    )
     if not isinstance(batch_size, int) or batch_size <= 0:
         safety_errors.append(f"[{label}] Invalid batch_size={batch_size!r}.")
-    elif batch_size < MIN_BATCH_SIZE:
+    elif batch_size < MIN_BATCH_SIZE and not bs2048_fullstep_ok:
         efficiency_errors.append(
             f"[{label}] batch_size={batch_size} < {MIN_BATCH_SIZE}. On RTX 5090 / 5090 D v2, "
-            f"BS<4096 causes severe CUDA kernel launch bubbles (82% idle at BS=1024 vs 3.13x "
-            f"throughput at BS=4096). Use BS>=4096."
+            f"BS<4096 causes severe CUDA kernel launch bubbles without Full-Step CUDA Graph "
+            f"(gpu_katago_tensor + MOMOKU_FULLSTEP_GRAPH=1 enables BS=2048; otherwise use BS>=4096)."
         )
 
     iterations = cfg.get("iterations")
@@ -386,9 +394,13 @@ def _validate_stage_config(
             safety_errors.append(
                 f"[{label}] Mix9sVQ codebook_size must be 65536, got {margs.get('codebook_size')!r}."
             )
-        for flag in ("rotation_trick", "kmeans_init", "ema_update"):
+        for flag in ("kmeans_init", "ema_update"):
             if margs.get(flag) is not True:
                 safety_errors.append(f"[{label}] Mix9sVQ model_args.{flag} must be true.")
+        if not isinstance(margs.get("rotation_trick"), bool):
+            safety_errors.append(
+                f"[{label}] Mix9sVQ model_args.rotation_trick must be a bool, got {margs.get('rotation_trick')!r}."
+            )
 
     return cache_gib
 
@@ -461,20 +473,33 @@ def validate_training_plan(
             f"MOMOKU_FUSE_LINES={fuse_lines!r} must be '1' (Triton fused gather/scatter gives +9% free throughput)."
         )
 
-    cache_gib = _validate_stage_config(stage1_cfg, 1, safety_errors, efficiency_errors, check_shards_exist)
+    fullstep_env = str(env.get("MOMOKU_FULLSTEP_GRAPH", "1")).strip().lower()
+    fullstep_enabled = fullstep_env not in ("0", "false", "no", "off")
+    cache_gib = _validate_stage_config(
+        stage1_cfg,
+        1,
+        safety_errors,
+        efficiency_errors,
+        check_shards_exist,
+        fullstep_enabled=fullstep_enabled,
+    )
     s1_bs = stage1_cfg.get("batch_size")
+    s2_bs = None
 
     if not stage1_only:
         if stage2_cfg is None:
             safety_errors.append("Stage 2 config is required unless STAGE1_ONLY=1.")
         else:
-            c2 = _validate_stage_config(stage2_cfg, 2, safety_errors, efficiency_errors, check_shards_exist)
+            c2 = _validate_stage_config(
+                stage2_cfg,
+                2,
+                safety_errors,
+                efficiency_errors,
+                check_shards_exist,
+                fullstep_enabled=fullstep_enabled,
+            )
             cache_gib = max(cache_gib, c2)
             s2_bs = stage2_cfg.get("batch_size")
-            if isinstance(s1_bs, int) and isinstance(s2_bs, int) and s1_bs != s2_bs:
-                safety_errors.append(
-                    f"Stage 1 batch_size ({s1_bs}) != Stage 2 batch_size ({s2_bs})."
-                )
 
     graph_lines = str(env.get("MOMOKU_GRAPH_LINES", "0"))
     torch_ver = _parse_torch_major_minor(str(gpu_info.get("torch_version", ""))) if gpu_info else None
@@ -483,23 +508,26 @@ def validate_training_plan(
     # make_graphed_callables (MOMOKU_FUSE_LINES=0 + MOMOKU_GRAPH_LINES=1) conflicts with
     # CUDAGraphTrees on PyTorch >= 2.10.
     is_legacy_nested_unsafe = ((torch_ver is None) or (torch_ver >= (2, 10))) and (fuse_lines != "1")
-    if isinstance(s1_bs, int):
+    active_bs_list = [bs for bs in (s1_bs, s2_bs) if isinstance(bs, int)]
+    if active_bs_list:
         if is_legacy_nested_unsafe and graph_lines == "1" and s1_mode == "reduce-overhead":
             safety_errors.append(
                 f"MOMOKU_GRAPH_LINES=1 with MOMOKU_FUSE_LINES=0 combined with reduce-overhead causes "
                 f"CUDA_ERROR_ILLEGAL_ADDRESS on PyTorch >= 2.10 (legacy make_graphed_callables + CUDAGraphTrees). "
                 f"Enable MOMOKU_FUSE_LINES=1 (graph-fused) or set MOMOKU_GRAPH_LINES=0."
             )
-        elif s1_bs in SUPPORTED_GRAPH_BATCH_SIZES and graph_lines != "1":
-            efficiency_errors.append(
-                f"MOMOKU_GRAPH_LINES={graph_lines!r} must be '1' at batch_size={s1_bs} "
-                f"(Inductor dual-tower CUDAGraphTrees cuts ~500 eager kernels/step to 1)."
-            )
-        elif s1_bs not in SUPPORTED_GRAPH_BATCH_SIZES and graph_lines == "1":
-            efficiency_errors.append(
-                f"MOMOKU_GRAPH_LINES=1 has no bucket ladder for batch_size={s1_bs} "
-                f"(supported: {list(SUPPORTED_GRAPH_BATCH_SIZES)})."
-            )
+        else:
+            for bs in dict.fromkeys(active_bs_list):
+                if bs in SUPPORTED_GRAPH_BATCH_SIZES and graph_lines != "1":
+                    efficiency_errors.append(
+                        f"MOMOKU_GRAPH_LINES={graph_lines!r} must be '1' at batch_size={bs} "
+                        f"(Inductor dual-tower CUDAGraphTrees / Full-Step CUDA Graph cuts ~500 eager kernels/step to 1)."
+                    )
+                elif bs not in SUPPORTED_GRAPH_BATCH_SIZES and graph_lines == "1":
+                    efficiency_errors.append(
+                        f"MOMOKU_GRAPH_LINES=1 has no bucket ladder for batch_size={bs} "
+                        f"(supported: {list(SUPPORTED_GRAPH_BATCH_SIZES)})."
+                    )
 
     if parity_stamp is not None:
         safety_errors.extend(

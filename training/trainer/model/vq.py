@@ -27,7 +27,7 @@ from .ops import (
     accelerated_l2_argmin,
     accelerated_perplexity_stats,
 )
-from .ops.vector_quantization import _update_ema_codebook_, fast_bincount
+from .ops.vector_quantization import _update_ema_codebook_, fast_bincount, masked_embed_avg_ema_update_
 
 
 _DEAD_CODE_BOUND_EPS = 1e-6
@@ -512,6 +512,46 @@ class VectorQuantize(nn.Module):
         self._dead_code_min_cluster_lower_python = None
         self._dead_code_total_upper_python = None
 
+    def safe_steps_without_dead_code_check(self, max_n_per_step: int) -> int:
+        """Conservative upper bound on consecutive steps guaranteed not to expire any code."""
+        if self.threshold_ema_dead_code == 0:
+            return 10**9
+        if PartialState().num_processes != 1:
+            return 0
+        min_c = self._dead_code_min_cluster_lower_python
+        tot_u = self._dead_code_total_upper_python
+        if min_c is None or tot_u is None:
+            return 0
+        limit = _DEAD_CODE_SAFE_THRESHOLD_MULTIPLIER * self.threshold_ema_dead_code
+        decay = self.ema_decay
+        steps = 0
+        # Simulate up to 1024 steps ahead using the exact conservative recurrence.
+        while steps < 1024:
+            if tot_u <= 0.0 or (min_c * self.codebook_size / tot_u) < limit:
+                break
+            min_c = min_c * decay * (1.0 - _DEAD_CODE_BOUND_EPS)
+            tot_u = (tot_u * decay + max_n_per_step * (1.0 - decay)) * (1.0 + _DEAD_CODE_BOUND_EPS)
+            steps += 1
+        return steps
+
+    def advance_dead_code_bounds(self, num_steps: int, max_n_per_step: int) -> None:
+        """Advance conservative host bounds after ``num_steps`` replayed CUDA Graph steps."""
+        if (
+            self.threshold_ema_dead_code == 0
+            or PartialState().num_processes != 1
+            or self._dead_code_min_cluster_lower_python is None
+            or self._dead_code_total_upper_python is None
+        ):
+            return
+        decay = self.ema_decay
+        min_c = self._dead_code_min_cluster_lower_python
+        tot_u = self._dead_code_total_upper_python
+        for _ in range(num_steps):
+            min_c = min_c * decay * (1.0 - _DEAD_CODE_BOUND_EPS)
+            tot_u = (tot_u * decay + max_n_per_step * (1.0 - decay)) * (1.0 + _DEAD_CODE_BOUND_EPS)
+        self._dead_code_min_cluster_lower_python = min_c
+        self._dead_code_total_upper_python = tot_u
+
     def is_initialized(self) -> bool:
         """Return the initialization state through its lazy host-side cache."""
         if self._inited_python is None:
@@ -835,11 +875,12 @@ class VectorQuantize(nn.Module):
         return num_expired_codes
 
     @torch.no_grad()
-    def _update_ema(self, x, embed_indices, cluster_size):
+    def _update_ema(self, x, embed_indices, cluster_size, *, n_valid: Tensor | None = None):
         cluster_size = cluster_size.float()
         ema_inplace(self.cluster_size, cluster_size, self.ema_decay)
         if (
-            PartialState().num_processes == 1
+            n_valid is None
+            and PartialState().num_processes == 1
             and self._dead_code_min_cluster_lower_python is not None
         ):
             decay = self.ema_decay
@@ -853,17 +894,23 @@ class VectorQuantize(nn.Module):
 
         if self.ema_update:
             if PartialState().num_processes == 1:
-                # On one rank, update the persistent accumulator directly.
-                # This avoids zeroing and then rereading a codebook-sized
-                # embed_sum buffer. Scaling each contribution before the
-                # atomic reduction changes only FP32 accumulation order.
-                self.embed_avg.mul_(self.ema_decay)
-                self.embed_avg.index_add_(
-                    0,
-                    embed_indices,
-                    x,
-                    alpha=1 - self.ema_decay,
-                )
+                if n_valid is not None:
+                    if not masked_embed_avg_ema_update_(
+                        self.embed_avg, embed_indices, x, self.ema_decay, n_valid
+                    ):
+                        raise RuntimeError("masked_embed_avg_ema_update_ unsupported for this VQ shape")
+                else:
+                    # On one rank, update the persistent accumulator directly.
+                    # This avoids zeroing and then rereading a codebook-sized
+                    # embed_sum buffer. Scaling each contribution before the
+                    # atomic reduction changes only FP32 accumulation order.
+                    self.embed_avg.mul_(self.ema_decay)
+                    self.embed_avg.index_add_(
+                        0,
+                        embed_indices,
+                        x,
+                        alpha=1 - self.ema_decay,
+                    )
             else:
                 embed_sum = torch.zeros_like(self.embed_avg)  # (codebook_size, dim_feature)
                 embed_sum.scatter_add_(0, embed_indices[:, None].expand(-1, self.dim_feature), x)
@@ -890,11 +937,24 @@ class VectorQuantize(nn.Module):
                 self.embed.data.copy_(embed_normalized)
 
     def _loss(
-        self, x, quantized, dists, entropy_probability_sum_value=None
+        self, x, quantized, dists, entropy_probability_sum_value=None, *, n_valid: Tensor | None = None
     ):
         # compute VQ-VAE loss
-        loss_embed = (quantized - x.detach()).square().mean()
-        loss_commitment = (quantized.detach() - x).square().mean()
+        if n_valid is not None:
+            row_idx = getattr(self, "_cached_row_idx", None)
+            if row_idx is None or row_idx.shape[0] != x.shape[0] or row_idx.device != x.device:
+                row_idx = torch.arange(x.shape[0], device=x.device, dtype=torch.int32)
+                self._cached_row_idx = row_idx
+            mask = (row_idx < n_valid).to(x.dtype).unsqueeze(1)
+            denom = n_valid.to(x.dtype).clamp(min=1.0) * float(x.shape[1])
+            loss_commitment = ((quantized.detach() - x).square() * mask).sum() / denom
+            if self.learnable_codebook:
+                loss_embed = ((quantized - x.detach()).square() * mask).sum() / denom
+            else:
+                loss_embed = loss_commitment.detach()
+        else:
+            loss_embed = (quantized - x.detach()).square().mean()
+            loss_commitment = (quantized.detach() - x).square().mean()
         loss = loss_embed + self.commitment_weight * loss_commitment
         loss_terms = {
             "loss_embed": loss_embed,
@@ -950,7 +1010,7 @@ class VectorQuantize(nn.Module):
         """
         return F.embedding(indices, self.codebook)  # (..., dim_feature)
 
-    def _search_codebook(self, x: Tensor, codebook: Tensor, *, training: bool):
+    def _search_codebook(self, x: Tensor, codebook: Tensor, *, training: bool, n_valid: Tensor | None = None):
         """Select codes without changing initialization, EMA, or evaluation state."""
         stochastic_search = training and self.stochastic_sampling and self.sampling_temp > 0
         fallback = False
@@ -967,8 +1027,14 @@ class VectorQuantize(nn.Module):
         if flash_requested:
             from training.models.mix9.flash_vq import flash_vq_l2_argmin
 
-            embed_indices = flash_vq_l2_argmin(x, codebook)
+            scratch = getattr(self, "_flash_vq_scratch", None)
+            if scratch is None:
+                scratch = {}
+                self._flash_vq_scratch = scratch
+            embed_indices = flash_vq_l2_argmin(x, codebook, n_valid=n_valid, scratch=scratch)
         if embed_indices is None and accelerated_search_requested:
+            if n_valid is not None:
+                raise RuntimeError("Zero-sync fixed-bucket VQ requires Flash-VQ (D=64, SM80+)")
             if self.use_cosine_sim:
                 embed_indices = accelerated_cosine_argmin(x, codebook)
             else:
@@ -1007,7 +1073,14 @@ class VectorQuantize(nn.Module):
         return indices
 
     @torch.compiler.disable
-    def forward(self, x: Tensor, input_normalized: bool = False, *, apply_ste: bool = True):
+    def forward(
+        self,
+        x: Tensor,
+        input_normalized: bool = False,
+        *,
+        apply_ste: bool = True,
+        n_valid: Tensor | None = None,
+    ):
         """
         Get the quantized version x_q of the continuous input x.
         Args:
@@ -1039,9 +1112,10 @@ class VectorQuantize(nn.Module):
                 self._accumulate_input_batch(x)
             return ddp_preinit_identity(x, self.parameters()), None
 
-        # expire codes if we are in training mode
+        # expire codes if we are in training mode (skipped during fixed-bucket
+        # CUDA Graph capture where the outer runner guards conservative bounds)
         num_expired_codes = None
-        if self.training:
+        if self.training and n_valid is None:
             num_expired_codes = self._expire_codes(x)
         if num_expired_codes is None:
             num_expired_codes = torch.zeros((), device=x.device)
@@ -1052,7 +1126,9 @@ class VectorQuantize(nn.Module):
             self.parameters(),
         )  # (codebook_size, dim_feature)
 
-        embed_indices, dists, fallback = self._search_codebook(x, codebook, training=self.training)
+        embed_indices, dists, fallback = self._search_codebook(
+            x, codebook, training=self.training, n_valid=n_valid
+        )
         if fallback:
             self.accelerated_search_fallback_count += 1
 
@@ -1093,7 +1169,7 @@ class VectorQuantize(nn.Module):
         stats_indices = (
             embed_indices[eval_mask] if eval_mask is not None else embed_indices
         )
-        cluster_size = fast_bincount(stats_indices, minlength=self.codebook_size)
+        cluster_size = fast_bincount(stats_indices, minlength=self.codebook_size, n_valid=n_valid)
         if self.training:
             cluster_size = reduce(cluster_size, reduction="sum")
         elif self._collect_eval_stats:
@@ -1102,11 +1178,11 @@ class VectorQuantize(nn.Module):
             self._eval_cluster_size.add_(cluster_size)
         stats_count = len(stats_indices)
         perplexity_stats = (
-            accelerated_perplexity_stats(cluster_size, stats_count)
-            if stats_count > 0 and PartialState().num_processes == 1
+            accelerated_perplexity_stats(cluster_size, stats_count, n_valid=n_valid)
+            if (stats_count > 0 or n_valid is not None) and PartialState().num_processes == 1
             else None
         )
-        if stats_count == 0:
+        if stats_count == 0 and n_valid is None:
             perplexity = cluster_size.new_zeros((), dtype=x.dtype)
             normalized_perplexity = perplexity
         elif perplexity_stats is None:
@@ -1152,7 +1228,7 @@ class VectorQuantize(nn.Module):
                     -selected_loss_dists, self.entropy_reg_temp
                 )
             total_loss, loss_terms = self._loss(
-                x, quantized, dists, selected_probability_sum
+                x, quantized, dists, selected_probability_sum, n_valid=n_valid
             )
 
         loss_stats = None
@@ -1190,7 +1266,7 @@ class VectorQuantize(nn.Module):
 
         # perform training EMA update and loss computation
         if self.training:
-            self._update_ema(x, embed_indices, cluster_size)
+            self._update_ema(x, embed_indices, cluster_size, n_valid=n_valid)
 
         return x_q, info
 
@@ -1258,7 +1334,7 @@ class ProductVectorQuantize(nn.Module):
 
     _supports_apply_ste = True
 
-    def forward(self, x: Tensor, *, apply_ste: bool = True):
+    def forward(self, x: Tensor, *, apply_ste: bool = True, n_valid: Tensor | None = None):
         assert x.ndim == 2, f"Wrong input ndim {x.ndim} != 2"
         assert x.shape[1] == self.dim_feature, f"Wrong input dim {x.shape[-1]} != {self.dim_feature}"
         x_groups = x.view(-1, self.num_codebooks, self.dim_feature_per_group)
@@ -1267,7 +1343,7 @@ class ProductVectorQuantize(nn.Module):
         x_q_groups = []
         info_groups = []
         for i, vq in enumerate(self.vq_modules):
-            x_q, info = vq(x_groups[i].contiguous(), apply_ste=apply_ste)
+            x_q, info = vq(x_groups[i].contiguous(), apply_ste=apply_ste, n_valid=n_valid)
             x_q_groups.append(x_q)
             info_groups.append(info)
 

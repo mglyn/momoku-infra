@@ -5267,6 +5267,7 @@ class BaseTrainer:
         accelerator = self.accelerator
 
         primary_exception = None
+        fullstep_runner = None
         self._checkpoint_safe = False
         self._known_divergent = False
         # Defensive: checks queued by a previous aborted run() in this process
@@ -5292,41 +5293,91 @@ class BaseTrainer:
                 m.train()
             self._checkpoint_safe = True
 
+            from trainer.fullstep_graph import FullStepGraphRunner
+
+            if FullStepGraphRunner.is_eligible(self):
+                fullstep_runner = FullStepGraphRunner(self)
+
             while st.iteration < self.iterations:
                 if wsd_stop_iter is not None and st.iteration >= wsd_stop_iter:
                     wsd_stopped_cleanly = True
                     break
                 self._checkpoint_safe = False
                 self._optimizer_state_mutated = False
-                torch.compiler.cudagraph_mark_step_begin()
 
-                with self.profiler.region("data"):
-                    data = self._fetch_batch()
-                st.iteration += 1
-                st.rows += self.batch_size * self.gradient_accumulation_steps
-                try:
-                    loss_dict, aux_dict = self._run_train_step(data)
-                    if not self._first_replica_check_done:
-                        self._first_replica_check_done = (
-                            self._check_replicated_parameters(
-                                require_update=True
+                used_fullstep = False
+                if fullstep_runner is not None and fullstep_runner.is_ready():
+                    max_chunk = fullstep_runner.max_steps_until_event(wsd_stop_iter)
+                    if max_chunk > 0:
+                        self._drain_pending_step_validity(include_current=True)
+                        # Release any eager generator frame (perm/sym buffers) before graph burst.
+                        self._train_data_iter = None
+                        cur_epoch = self._resume_stream.committed_epoch
+                        cur_offset = self._resume_stream.committed_batch_offset
+                        (
+                            steps_done,
+                            next_epoch,
+                            next_offset,
+                            chunk_loss_sum,
+                            chunk_aux_sum,
+                            needs_eager,
+                        ) = fullstep_runner.run_chunk(max_chunk, cur_epoch, cur_offset)
+                        if needs_eager:
+                            self._resume_stream.load_state_dict(
+                                {
+                                    "version": 1,
+                                    "epoch": cur_epoch,
+                                    "batch_offset": cur_offset,
+                                }
                             )
-                        )
-                except BaseException:
-                    self._release_pending_batch_memory()
-                    st.iteration -= 1
-                    st.rows -= self.batch_size * self.gradient_accumulation_steps
-                    if self._resume_sampler is not None:
-                        self._resume_sampler.rollback_uncommitted()
-                        self._pending_sampler_tokens = []
-                    if self._optimizer_state_mutated:
-                        self._known_divergent = True
-                    raise
+                            self._train_data_iter = iter(self.train_loader)
+                        elif steps_done > 0:
+                            used_fullstep = True
+                            self._optimizer_state_mutated = True
+                            st.iteration += steps_done
+                            st.rows += steps_done * self.batch_size
+                            self._resume_stream.commit_prepared((next_epoch, next_offset))
+                            st.epoch = self._resume_stream.committed_epoch
+                            self._first_replica_check_done = True
+                            add_dict_to(gpu_loss_sum, chunk_loss_sum)
+                            add_dict_to(gpu_aux_sum, chunk_aux_sum)
+                            gpu_metric_count += steps_done
 
-                add_dict_to(gpu_loss_sum, loss_dict)
-                add_dict_to(gpu_aux_sum, aux_dict)
-                gpu_metric_count += 1
-                self.profiler.mark_iteration()
+                if not used_fullstep:
+                    if self._train_data_iter is None:
+                        self._resume_stream.load_state_dict(self._resume_stream.state_dict())
+                        self._train_data_iter = iter(self.train_loader)
+                    torch.compiler.cudagraph_mark_step_begin()
+
+                    with self.profiler.region("data"):
+                        data = self._fetch_batch()
+                    st.iteration += 1
+                    st.rows += self.batch_size * self.gradient_accumulation_steps
+                    try:
+                        loss_dict, aux_dict = self._run_train_step(data)
+                        if not self._first_replica_check_done:
+                            self._first_replica_check_done = (
+                                self._check_replicated_parameters(
+                                    require_update=True
+                                )
+                            )
+                    except BaseException:
+                        self._release_pending_batch_memory()
+                        st.iteration -= 1
+                        st.rows -= self.batch_size * self.gradient_accumulation_steps
+                        if self._resume_sampler is not None:
+                            self._resume_sampler.rollback_uncommitted()
+                            self._pending_sampler_tokens = []
+                        if self._optimizer_state_mutated:
+                            self._known_divergent = True
+                        raise
+
+                    add_dict_to(gpu_loss_sum, loss_dict)
+                    add_dict_to(gpu_aux_sum, aux_dict)
+                    gpu_metric_count += 1
+                    self.profiler.mark_iteration()
+                    if fullstep_runner is not None and fullstep_runner._captured:
+                        fullstep_runner.resume_from_eager()
 
                 if (
                     st.iteration % self.log_interval == 0
@@ -5368,7 +5419,13 @@ class BaseTrainer:
                 )
 
                 if val_due or (wsd_final_step and self.val_loader is not None):
+                    if fullstep_runner is not None:
+                        fullstep_runner.pause_for_eager()
                     last_val_loss_dict = self._validate()
+                    if fullstep_runner is not None and fullstep_runner._captured:
+                        for m in self.models.values():
+                            m.train()
+                        fullstep_runner.resume_from_eager()
                     if wsd_schedulers:
                         val_total = (
                             float(last_val_loss_dict["total_loss"])
@@ -5449,6 +5506,11 @@ class BaseTrainer:
                     )
             raise
         finally:
+            if fullstep_runner is not None:
+                try:
+                    fullstep_runner.pause_for_eager()
+                except BaseException:
+                    pass
             try:
                 self._shutdown_resources()
             except BaseException as shutdown_exc:
@@ -5577,6 +5639,11 @@ class BaseTrainer:
             primary_exception = exc
             raise
         finally:
+            if fullstep_runner is not None:
+                try:
+                    fullstep_runner.pause_for_eager()
+                except BaseException:
+                    pass
             try:
                 self._shutdown_resources()
             except BaseException as shutdown_exc:
