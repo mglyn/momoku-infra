@@ -19,7 +19,8 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
-import glob
+import hashlib
+import json
 import os
 from pathlib import Path
 import queue
@@ -29,7 +30,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Iterable
+from typing import Any, Iterable
 
 import numpy as np
 
@@ -37,6 +38,7 @@ BOARD_SIZE = 15
 HW = BOARD_SIZE * BOARD_SIZE
 PACKED_BYTES = (HW + 7) // 8  # 29
 OUT_FLOATS = 3 + HW  # 228
+TEACHER_CACHE_SCHEMA_VERSION = 1
 
 
 def _read_exact(stream, nbytes: int) -> bytes:
@@ -95,35 +97,200 @@ def validate_teacher_shard(
             raise ValueError(f"{label}: teacher_pol sum drift > 5e-3 on non-full boards (max={max_err:.6f})")
 
 
-def _is_valid_cached_shard(out_path: Path) -> bool:
-    if not out_path.is_file() or out_path.stat().st_size == 0:
+def compute_file_sha256(path: Path) -> str:
+    """Compute SHA-256 hex digest of a file in streaming chunks."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _boards_sha256(full_packed_3ch: np.ndarray) -> str:
+    arr = np.ascontiguousarray(full_packed_3ch, dtype=np.uint8)
+    return hashlib.sha256(arr.tobytes()).hexdigest()
+
+
+def build_teacher_meta(
+    *,
+    model_path: Path,
+    symmetries: int,
+    use_vcf: int,
+    shortcircuit: bool = True,
+) -> dict[str, Any]:
+    """Build provenance metadata binding cached teacher labels to model & inference settings."""
+    return {
+        "schema_version": TEACHER_CACHE_SCHEMA_VERSION,
+        "model_sha256": compute_file_sha256(Path(model_path)),
+        "symmetries": int(symmetries),
+        "vcf": int(use_vcf),
+        "shortcircuit": bool(shortcircuit),
+    }
+
+
+def _check_no_dir_overlap(input_dirs: list[Path], output_dir: Path) -> None:
+    out_real = os.path.realpath(output_dir)
+    for d in input_dirs:
+        in_real = os.path.realpath(d)
+        try:
+            common = os.path.commonpath([in_real, out_real])
+        except ValueError:
+            continue
+        if common in (in_real, out_real):
+            raise ValueError(
+                f"Input path {str(d)!r} and output directory {str(output_dir)!r} overlap. "
+                "Always write teacher cache shards to a separate directory."
+            )
+
+
+def _list_npz_files(in_dir: Path) -> list[Path]:
+    if not in_dir.is_dir():
+        raise FileNotFoundError(f"Input directory does not exist: {in_dir}")
+    return sorted(
+        p
+        for p in in_dir.iterdir()
+        if p.is_file() and p.name.endswith(".npz") and not p.name.endswith(".tmp.npz")
+    )
+
+
+def _check_cached_shard(
+    src_path: Path,
+    out_path: Path,
+    expected_meta: dict[str, Any] | None = None,
+) -> bool:
+    """Return True if `out_path` is a verified, provenance-matching cached shard for `src_path`.
+
+    Returns False if `out_path` does not exist. Raises ValueError if `out_path` exists
+    but fails provenance, input-board content, shape/dtype, or teacher invariant checks
+    (preventing silent mixing of stale/corrupt/different-model teacher labels).
+    """
+    if not out_path.exists():
         return False
+    if not out_path.is_file() or out_path.stat().st_size == 0:
+        raise ValueError(
+            f"Existing cached shard {out_path} is empty or not a regular file. "
+            "Pass --overwrite or use a separate --out-dir."
+        )
+
     try:
         with np.load(out_path, allow_pickle=False) as d:
-            return (
-                "teacher_wld" in d
-                and "teacher_pol" in d
-                and "binaryInputNCHWPacked" in d
-                and d["teacher_wld"].shape[0] > 0
-                and d["teacher_wld"].shape[0] == d["teacher_pol"].shape[0]
-                and d["teacher_wld"].shape[0] == d["binaryInputNCHWPacked"].shape[0]
-            )
-    except Exception:
-        return False
+            for key in ("binaryInputNCHWPacked", "teacher_wld", "teacher_pol", "teacher_meta_json"):
+                if key not in d:
+                    raise ValueError(f"missing required key {key!r}")
+            raw_meta = d["teacher_meta_json"]
+            meta_str = str(raw_meta.item()) if raw_meta.ndim == 0 else str(raw_meta)
+            meta = json.loads(meta_str)
+            if not isinstance(meta, dict):
+                raise ValueError("teacher_meta_json is not a JSON object")
+            if meta.get("schema_version") != TEACHER_CACHE_SCHEMA_VERSION:
+                raise ValueError(
+                    f"schema_version mismatch: cached={meta.get('schema_version')!r}, "
+                    f"expected={TEACHER_CACHE_SCHEMA_VERSION!r}"
+                )
+            if expected_meta is not None:
+                for field in ("model_sha256", "symmetries", "vcf", "shortcircuit"):
+                    if field in expected_meta and meta.get(field) != expected_meta[field]:
+                        raise ValueError(
+                            f"provenance mismatch on {field!r}: "
+                            f"cached={meta.get(field)!r}, expected={expected_meta[field]!r}"
+                        )
+
+            dst_packed = np.ascontiguousarray(d["binaryInputNCHWPacked"], dtype=np.uint8)
+            teacher_wld = d["teacher_wld"]
+            teacher_pol = d["teacher_pol"]
+            if dst_packed.ndim != 3 or dst_packed.shape[1] != 3 or dst_packed.shape[2] != PACKED_BYTES:
+                raise ValueError(f"unexpected cached binaryInputNCHWPacked shape {dst_packed.shape}")
+            if dst_packed.shape[0] <= 0:
+                raise ValueError("cached shard has 0 rows")
+            if teacher_wld.dtype != np.float32:
+                raise ValueError(f"unexpected teacher_wld dtype {teacher_wld.dtype}, expected float32")
+            if teacher_pol.dtype not in (np.float16, np.float32):
+                raise ValueError(f"unexpected teacher_pol dtype {teacher_pol.dtype}, expected float16/float32")
+
+            with np.load(src_path, allow_pickle=False) as sd:
+                if "binaryInputNCHWPacked" not in sd:
+                    raise ValueError(f"input shard {src_path} missing binaryInputNCHWPacked")
+                src_full = np.ascontiguousarray(sd["binaryInputNCHWPacked"], dtype=np.uint8)
+            if src_full.ndim != 3 or src_full.shape[1] < 3 or src_full.shape[2] != PACKED_BYTES:
+                raise ValueError(f"unexpected input binaryInputNCHWPacked shape {src_full.shape}")
+            src_packed = np.ascontiguousarray(src_full[:, :3, :], dtype=np.uint8)
+
+            if dst_packed.shape != src_packed.shape or not np.array_equal(dst_packed, src_packed):
+                raise ValueError(f"cached boards do not match current input shard {src_path.name}")
+            src_sha = _boards_sha256(src_packed)
+            if meta.get("input_boards_sha256") != src_sha:
+                raise ValueError(
+                    f"input_boards_sha256 mismatch: cached={meta.get('input_boards_sha256')!r}, "
+                    f"expected={src_sha!r}"
+                )
+
+            validate_teacher_shard(dst_packed[:, 1:3, :], teacher_wld, teacher_pol, label=str(out_path))
+    except ValueError as exc:
+        raise ValueError(
+            f"Existing cached shard {out_path} is incompatible or invalid ({exc}). "
+            "Pass --overwrite or use a separate --out-dir."
+        ) from exc
+    except Exception as exc:
+        raise ValueError(
+            f"Existing cached shard {out_path} could not be read or validated ({exc}). "
+            "Pass --overwrite or use a separate --out-dir."
+        ) from exc
+    return True
 
 
-def discover_shards(in_dirs: Iterable[Path], out_root: Path, *, overwrite: bool = False) -> list[tuple[Path, Path]]:
-    tasks: list[tuple[Path, Path]] = []
-    for in_dir in in_dirs:
-        in_dir = Path(in_dir)
-        group_out = out_root / in_dir.name if len(list(in_dirs)) > 1 else out_root
-        group_out.mkdir(parents=True, exist_ok=True)
-        for fp in sorted(glob.glob(str(in_dir / "*.npz"))):
-            src = Path(fp)
+def discover_shards(
+    in_dirs: Iterable[Path],
+    out_root: Path,
+    *,
+    overwrite: bool = False,
+    expected_meta: dict[str, Any] | None = None,
+) -> list[tuple[Path, Path]]:
+    in_dirs_list = [Path(d) for d in in_dirs]
+    out_root = Path(out_root)
+    if not in_dirs_list:
+        raise ValueError("At least one input directory must be provided.")
+    _check_no_dir_overlap(in_dirs_list, out_root)
+
+    multi_dir = len(in_dirs_list) > 1
+    if multi_dir:
+        seen_names: dict[str, Path] = {}
+        for d in in_dirs_list:
+            key = d.name
+            if key in seen_names:
+                raise ValueError(
+                    f"Multiple input directories share the same basename {key!r} "
+                    f"({seen_names[key]} and {d}), which would collide under {out_root / key}. "
+                    "Run them into distinct --out-dir paths or rename parent directories."
+                )
+            seen_names[key] = d
+
+    # Phase 1: discover all (src, dst) pairs and check full path uniqueness before touching disk
+    all_pairs: list[tuple[Path, Path]] = []
+    seen_dsts: dict[str, Path] = {}
+    for in_dir in in_dirs_list:
+        group_out = out_root / in_dir.name if multi_dir else out_root
+        for src in _list_npz_files(in_dir):
             dst = group_out / src.name
-            if not overwrite and _is_valid_cached_shard(dst):
-                continue
-            tasks.append((src, dst))
+            src_real = os.path.realpath(src)
+            dst_real = os.path.realpath(dst)
+            if src_real == dst_real:
+                raise ValueError(f"Refusing to overwrite input shard in place: {src}")
+            if dst_real in seen_dsts:
+                raise ValueError(
+                    f"Output path collision at {dst}: both {seen_dsts[dst_real]} and {src} map to it."
+                )
+            seen_dsts[dst_real] = src
+            all_pairs.append((src, dst))
+
+    # Phase 2: filter verified cached shards on resume (fail closed on mismatched/corrupt cache)
+    tasks: list[tuple[Path, Path]] = []
+    for src, dst in all_pairs:
+        if not overwrite and _check_cached_shard(src, dst, expected_meta=expected_meta):
+            continue
+        tasks.append((src, dst))
     return tasks
 
 
@@ -133,9 +300,16 @@ def _write_shard_atomic(
     teacher_wld: np.ndarray,
     teacher_pol: np.ndarray,
     *,
+    teacher_meta: dict[str, Any] | None = None,
     compress: bool = True,
 ) -> int:
     validate_teacher_shard(full_packed[:, 1:3, :], teacher_wld, teacher_pol, label=dst.name)
+    shard_meta = {
+        **(teacher_meta or {}),
+        "schema_version": TEACHER_CACHE_SCHEMA_VERSION,
+        "num_rows": int(full_packed.shape[0]),
+        "input_boards_sha256": _boards_sha256(full_packed[:, :3, :]),
+    }
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.name + ".tmp.npz")
     save_fn = np.savez_compressed if compress else np.savez
@@ -144,6 +318,7 @@ def _write_shard_atomic(
         binaryInputNCHWPacked=full_packed,
         teacher_wld=teacher_wld,
         teacher_pol=teacher_pol,
+        teacher_meta_json=np.asarray(json.dumps(shard_meta, sort_keys=True)),
     )
     os.replace(tmp, dst)
     return int(teacher_wld.shape[0])
@@ -163,10 +338,31 @@ def run_streaming_label(
     writer_workers: int = 4,
     prefetch_shards: int = 3,
     compress: bool = True,
+    no_shortcircuit: bool = False,
+    teacher_meta: dict[str, Any] | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> dict:
     if not tasks:
         return {"shards": 0, "rows": 0, "evals": 0, "elapsed": 0.0, "rows_per_sec": 0.0, "evals_per_sec": 0.0}
+
+    # Defensive destination uniqueness & non-in-place guard for direct API callers
+    seen_dsts: set[str] = set()
+    for src, dst in tasks:
+        src_r = os.path.realpath(src)
+        dst_r = os.path.realpath(dst)
+        if src_r == dst_r:
+            raise ValueError(f"Refusing to overwrite input shard in place: {src}")
+        if dst_r in seen_dsts:
+            raise ValueError(f"Duplicate output shard destination in task list: {dst}")
+        seen_dsts.add(dst_r)
+
+    if teacher_meta is None:
+        teacher_meta = build_teacher_meta(
+            model_path=model_path,
+            symmetries=symmetries,
+            use_vcf=use_vcf,
+            shortcircuit=not no_shortcircuit,
+        )
 
     with tempfile.NamedTemporaryFile("w", suffix=".cfg", delete=False, encoding="utf-8") as cf:
         cf.write(
@@ -193,6 +389,8 @@ def run_streaming_label(
         "-batch-size", str(batch_size),
         "-streams", str(streams),
     ]
+    if no_shortcircuit:
+        cmd.append("-no-shortcircuit")
     env = dict(os.environ)
     if extra_env:
         env.update(extra_env)
@@ -293,7 +491,15 @@ def run_streaming_label(
                 t_wld = np.ascontiguousarray(arr[:, :3], dtype=np.float32)
                 t_pol = np.ascontiguousarray(arr[:, 3:], dtype=np.float16)
 
-                fut = pool.submit(_write_shard_atomic, dst, full_packed, t_wld, t_pol, compress=compress)
+                fut = pool.submit(
+                    _write_shard_atomic,
+                    dst,
+                    full_packed,
+                    t_wld,
+                    t_pol,
+                    teacher_meta=teacher_meta,
+                    compress=compress,
+                )
                 write_futures.append(fut)
                 # Bound outstanding compressed writes to cap RAM usage
                 while len(write_futures) >= max(2, writer_workers * 2):
@@ -360,10 +566,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--writers", type=int, default=4, help="Async .npz writer threads")
     ap.add_argument("--prefetch", type=int, default=3, help="Prefetched input shards in RAM")
     ap.add_argument("--no-compress", action="store_true", help="Write uncompressed .npz for maximum disk throughput")
+    ap.add_argument("--no-shortcircuit", action="store_true", help="Disable exact tactical 1-move short-circuit")
     ap.add_argument("--overwrite", action="store_true", help="Re-label existing valid output shards")
     args = ap.parse_args(argv)
 
-    tasks = discover_shards(args.in_dir, args.out_dir, overwrite=args.overwrite)
+    expected_meta = build_teacher_meta(
+        model_path=args.model,
+        symmetries=args.symmetries,
+        use_vcf=args.vcf,
+        shortcircuit=not args.no_shortcircuit,
+    )
+    tasks = discover_shards(
+        args.in_dir,
+        args.out_dir,
+        overwrite=args.overwrite,
+        expected_meta=expected_meta,
+    )
     print(f"[label_teacher_stream] Found {len(tasks)} pending shard(s) across {len(args.in_dir)} dir(s)", flush=True)
     if not tasks:
         return 0
@@ -381,6 +599,8 @@ def main(argv: list[str] | None = None) -> int:
         writer_workers=args.writers,
         prefetch_shards=args.prefetch,
         compress=not args.no_compress,
+        no_shortcircuit=args.no_shortcircuit,
+        teacher_meta=expected_meta,
     )
     print(
         f"[label_teacher_stream] DONE: shards={stats['shards']} rows={stats['rows']:,} "
