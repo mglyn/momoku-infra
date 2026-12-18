@@ -21,13 +21,20 @@ cd "$KATAGOMO_DIR"
 git fetch origin || true
 git checkout "$KATAGOMO_COMMIT"
 
-# Apply SM120 FASTCUDA patch if not already applied
-if git apply --check "$REPO_ROOT/patches/katagomo-sm120-fastcuda.patch" 2>/dev/null; then
-  git apply "$REPO_ROOT/patches/katagomo-sm120-fastcuda.patch"
-  echo "Applied patches/katagomo-sm120-fastcuda.patch"
-else
-  echo "SM120 patch already applied or skipped."
-fi
+# Apply SM120 FASTCUDA & streaming evalraw patches if not already applied
+for pfile in \
+  "$REPO_ROOT/patches/katagomo-sm120-fastcuda.patch" \
+  "$REPO_ROOT/patches/katagomo-evalraw-streaming.patch"
+do
+  if [ -f "$pfile" ]; then
+    if git apply --check "$pfile" 2>/dev/null; then
+      git apply "$pfile"
+      echo "Applied $(basename "$pfile")"
+    else
+      echo "Patch $(basename "$pfile") already applied or skipped."
+    fi
+  fi
+done
 
 # For SM 8.0 (A100), guard FP8 MMA PTX instruction and add 108-SM microB=54 heuristic
 if [ "$GPU_ARCH" = "sm_80" ]; then
