@@ -87,7 +87,7 @@ class FusedRmsNormOptTests(unittest.TestCase):
             gamma_zero = np.zeros((1, c_dim), dtype=np.float16)
             q_z, sc_z = _algebraic_one_pass_rmsnorm_int8(x[:4], gamma_zero)
             self.assertTrue(np.all(q_z == 0))
-            self.assertTrue(np.allclose(sc_z, 1e-12 / 127.0, rtol=1e-6))
+            self.assertTrue(np.allclose(sc_z, 1e-12 / 127.0, rtol=1e-6, atol=0.0))
 
     def test_patch_and_setup_script_register_fused_rmsnorm_opt(self):
         patch_path = ROOT / "patches" / "katagomo-fused-rmsnorm-opt.patch"
@@ -105,7 +105,16 @@ class FusedRmsNormOptTests(unittest.TestCase):
             "dnRmsCredit",
         ):
             self.assertIn(token, patch_txt)
-        self.assertNotIn("smem.red.h[", patch_txt.split("@@ -4915")[1] if "@@ -4915" in patch_txt else "")
+        added_code_lines = [
+            ln[1:]
+            for ln in patch_txt.splitlines()
+            if ln.startswith("+") and not ln.startswith("+++") and not ln[1:].lstrip().startswith("//")
+        ]
+        self.assertGreater(len(added_code_lines), 50)
+        self.assertFalse(
+            any("smem.red.h" in ln for ln in added_code_lines),
+            "New fused Residual+RMSNorm patch must not add smem.red.h staging",
+        )
 
         setup_txt = setup_path.read_text(encoding="utf-8")
         self.assertIn("katagomo-fused-rmsnorm-opt.patch", setup_txt)
