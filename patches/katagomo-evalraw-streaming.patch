@@ -36,7 +36,7 @@ diff --git a/cpp/command/evalraw.cpp b/cpp/command/evalraw.cpp
 new file mode 100644
 --- /dev/null
 +++ b/cpp/command/evalraw.cpp
-@@ -0,0 +1,921 @@
+@@ -0,0 +1,1105 @@
 +#include "../core/global.h"
 +#include "../core/config_parser.h"
 +#include "../core/logger.h"
@@ -54,6 +54,7 @@ new file mode 100644
 +
 +#include <algorithm>
 +#include <atomic>
++#include <cerrno>
 +#include <cmath>
 +#include <condition_variable>
 +#include <cstdint>
@@ -70,6 +71,12 @@ new file mode 100644
 +#include <thread>
 +#include <utility>
 +#include <vector>
++
++#ifndef _WIN32
++#include <fcntl.h>
++#include <poll.h>
++#include <unistd.h>
++#endif
 +
 +using namespace std;
 +
@@ -175,6 +182,45 @@ new file mode 100644
 +  mutex mu_;
 +  condition_variable cv_;
 +};
++
++struct BorrowedRowGuard {
++  vector<unique_ptr<NNResultBuf>>& bufs;
++  int count = 0;
++  ~BorrowedRowGuard() noexcept {
++    for(int i = 0; i < count; i++) {
++      bufs[i]->rowSpatial = nullptr;
++      bufs[i]->rowGlobal = nullptr;
++    }
++  }
++};
++
++#ifndef _WIN32
++struct SelfPipe {
++  int fds[2] = {-1, -1};
++  bool init() {
++    if(pipe(fds) != 0) {
++      fds[0] = fds[1] = -1;
++      return false;
++    }
++    for(int i = 0; i < 2; i++) {
++      int fl = fcntl(fds[i], F_GETFL, 0);
++      if(fl >= 0) fcntl(fds[i], F_SETFL, fl | O_NONBLOCK);
++    }
++    return true;
++  }
++  void wake() noexcept {
++    if(fds[1] >= 0) {
++      char b = 1;
++      ssize_t ignored = write(fds[1], &b, 1);
++      (void)ignored;
++    }
++  }
++  ~SelfPipe() {
++    if(fds[0] >= 0) close(fds[0]);
++    if(fds[1] >= 0) close(fds[1]);
++  }
++};
++#endif
 +
 +static inline void finalizeBoardOutput(PreparedBoard* pb) {
 +  float* dst = pb->job->outBuf.data() + pb->rowIdx * kOutFloatsPerBoard;
@@ -394,10 +440,13 @@ new file mode 100644
 +  }
 +
 +  const Rules rules(Rules::BASICRULE_FREESTYLE, 0, false, 0);
-+  const size_t poolCapacity = (size_t)max(1024, (batchSize * numStreams * 4) / max(1, numSyms) + 256);
++  const size_t poolCapacity = (size_t)max(
++    1024,
++    (batchSize * numStreams * 4) / max(1, numSyms) + producerThreads * 16 + 256
++  );
 +  BoardPool boardPool(poolCapacity, spatialLen, numGlobalFeatures);
 +
-+  // Shared pipeline queues
++  // Shared pipeline queues (strict lock hierarchy: writeMu -> jobMu -> slotMu)
 +  constexpr size_t kMaxInflightJobs = 3;
 +  mutex jobMu;
 +  condition_variable jobCv;
@@ -409,6 +458,8 @@ new file mode 100644
 +  condition_variable slotNotFullCv;
 +  deque<EvalSlot> slotQueue;
 +  const size_t maxSlotQueue = (size_t)batchSize * (size_t)numStreams * 6;
++  size_t pendingCpuRows = 0;
++  bool readerWaiting = false;
 +  bool producersDone = false;
 +
 +  mutex writeMu;
@@ -416,6 +467,21 @@ new file mode 100644
 +  deque<shared_ptr<EvalJob>> completedQueue;
 +  size_t nextWriteJobId = 0;
 +  vector<shared_ptr<EvalJob>> pendingWriteReorder;
++
++#ifndef _WIN32
++  SelfPipe abortPipe;
++  if(stdioMode && !abortPipe.init()) {
++    cerr << "Error: failed to create abort notification pipe" << endl;
++    for(int s = 0; s < numStreams; s++) {
++      if(inputBufsList[s]) NeuralNet::freeInputBuffers(inputBufsList[s]);
++      if(handles[s]) NeuralNet::freeComputeHandle(handles[s]);
++    }
++    NeuralNet::freeComputeContext(computeCtx);
++    NeuralNet::freeLoadedModel(loadedModel);
++    NeuralNet::globalCleanup();
++    return 1;
++  }
++#endif
 +
 +  atomic<bool> aborted{false};
 +  mutex errMu;
@@ -426,11 +492,110 @@ new file mode 100644
 +      if(!firstError) firstError = ep;
 +    }
 +    aborted.store(true, memory_order_release);
++#ifndef _WIN32
++    abortPipe.wake();
++#endif
 +    boardPool.notifyAll();
 +    jobCv.notify_all();
 +    slotNotEmptyCv.notify_all();
 +    slotNotFullCv.notify_all();
 +    writeCv.notify_all();
++  };
++
++  auto setReaderWaiting = [&](bool waiting) {
++    {
++      lock_guard<mutex> slk(slotMu);
++      readerWaiting = waiting;
++    }
++    if(waiting) slotNotEmptyCv.notify_all();
++  };
++
++  auto enqueueJob = [&](shared_ptr<EvalJob> job) -> bool {
++    unique_lock<mutex> lk(jobMu);
++    while(activeJobs.size() >= kMaxInflightJobs && !aborted.load(memory_order_acquire)) {
++      {
++        lock_guard<mutex> slk(slotMu);
++        readerWaiting = true;
++      }
++      slotNotEmptyCv.notify_all();
++      jobCv.wait(lk, [&]() {
++        return activeJobs.size() < kMaxInflightJobs || aborted.load(memory_order_acquire);
++      });
++    }
++    if(aborted.load(memory_order_acquire)) return false;
++    {
++      lock_guard<mutex> slk(slotMu);
++      pendingCpuRows += job->numRows;
++      readerWaiting = false;
++    }
++    activeJobs.push_back(std::move(job));
++    lk.unlock();
++    jobCv.notify_all();
++    return true;
++  };
++
++  auto readStdinCancelable = [&](void* dst, size_t bytes, bool allowCleanEofAtZero, bool& outCleanEof) -> bool {
++    outCleanEof = false;
++    size_t got = 0;
++#ifndef _WIN32
++    while(got < bytes) {
++      if(aborted.load(memory_order_acquire)) return false;
++      struct pollfd fds[2];
++      fds[0].fd = STDIN_FILENO;
++      fds[0].events = POLLIN;
++      fds[0].revents = 0;
++      fds[1].fd = abortPipe.fds[0];
++      fds[1].events = POLLIN;
++      fds[1].revents = 0;
++
++      // Fast non-blocking check: when frames are pipelined back-to-back, readerWaiting stays false
++      // so GPU keeps strict full B/B batches. When waiting on an interactive client, set readerWaiting=true
++      // so any queued partial batch flushes immediately without deadlock.
++      int pr = poll(fds, 2, 0);
++      if(pr == 0) {
++        if(got == 0 && allowCleanEofAtZero) setReaderWaiting(true);
++        pr = poll(fds, 2, -1);
++      }
++      if(pr < 0) {
++        if(errno == EINTR) continue;
++        throw runtime_error("poll() failed on stdin in --stdio mode");
++      }
++      if((fds[1].revents & (POLLIN | POLLERR | POLLHUP)) || aborted.load(memory_order_acquire)) {
++        return false;
++      }
++      if(fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
++        ssize_t r = read(STDIN_FILENO, reinterpret_cast<char*>(dst) + got, bytes - got);
++        if(r < 0) {
++          if(errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
++          throw runtime_error("read() failed on stdin in --stdio mode");
++        }
++        if(r == 0) {
++          if(got == 0 && allowCleanEofAtZero) {
++            outCleanEof = true;
++            return false;
++          }
++          throw runtime_error(
++            "Truncated stdin frame in --stdio mode (got " + to_string(got) + "/" + to_string(bytes) + " bytes)"
++          );
++        }
++        got += (size_t)r;
++      }
++    }
++    return true;
++#else
++    if(allowCleanEofAtZero) setReaderWaiting(true);
++    cin.read(reinterpret_cast<char*>(dst), (streamsize)bytes);
++    got = (size_t)cin.gcount();
++    if(aborted.load(memory_order_acquire)) return false;
++    if(got == bytes) return true;
++    if(got == 0 && allowCleanEofAtZero && cin.eof()) {
++      outCleanEof = true;
++      return false;
++    }
++    throw runtime_error(
++      "Truncated stdin frame in --stdio mode (got " + to_string(got) + "/" + to_string(bytes) + " bytes)"
++    );
++#endif
 +  };
 +
 +  ClockTimer totalTimer;
@@ -479,24 +644,29 @@ new file mode 100644
 +      if(stdioMode) {
 +        while(!aborted.load(memory_order_acquire)) {
 +          uint64_t nRows64 = 0;
-+          if(!readExact(cin, &nRows64, sizeof(nRows64))) break;
++          bool cleanEof = false;
++          if(!readStdinCancelable(&nRows64, sizeof(nRows64), true, cleanEof)) {
++            if(cleanEof || aborted.load(memory_order_acquire)) break;
++            throw runtime_error("Failed reading stdin frame header in --stdio mode");
++          }
 +          if(nRows64 == 0) break;
++          if(nRows64 > (uint64_t(1) << 28)) {
++            throw runtime_error("Invalid stdin frame row count: " + to_string(nRows64));
++          }
 +          auto job = make_shared<EvalJob>();
 +          job->jobId = jid++;
 +          job->numRows = (size_t)nRows64;
 +          job->inBuf.resize(job->numRows * kInBytesPerBoard);
-+          if(!readExact(cin, job->inBuf.data(), job->inBuf.size()))
-+            throw runtime_error("Truncated stdin frame in --stdio mode");
++          bool payloadEof = false;
++          if(!readStdinCancelable(job->inBuf.data(), job->inBuf.size(), false, payloadEof)) {
++            if(aborted.load(memory_order_acquire)) break;
++            throw runtime_error("Truncated stdin frame payload in --stdio mode");
++          }
 +          job->outBuf.assign(job->numRows * kOutFloatsPerBoard, 0.0f);
 +          job->remainingRows.store(job->numRows, memory_order_relaxed);
 +          job->startSec = totalTimer.getSeconds();
 +
-+          unique_lock<mutex> lk(jobMu);
-+          jobCv.wait(lk, [&]() { return activeJobs.size() < kMaxInflightJobs || aborted.load(memory_order_acquire); });
-+          if(aborted.load(memory_order_acquire)) break;
-+          activeJobs.push_back(std::move(job));
-+          lk.unlock();
-+          jobCv.notify_all();
++          if(!enqueueJob(std::move(job))) break;
 +        }
 +      } else {
 +        for(const auto& kv : fileTasks) {
@@ -520,18 +690,14 @@ new file mode 100644
 +          job->remainingRows.store(job->numRows, memory_order_relaxed);
 +          job->startSec = totalTimer.getSeconds();
 +
-+          unique_lock<mutex> lk(jobMu);
-+          jobCv.wait(lk, [&]() { return activeJobs.size() < kMaxInflightJobs || aborted.load(memory_order_acquire); });
-+          if(aborted.load(memory_order_acquire)) break;
-+          activeJobs.push_back(std::move(job));
-+          lk.unlock();
-+          jobCv.notify_all();
++          if(!enqueueJob(std::move(job))) break;
 +        }
 +      }
 +      {
 +        lock_guard<mutex> lk(jobMu);
 +        readerDone = true;
 +      }
++      setReaderWaiting(true);
 +      jobCv.notify_all();
 +    } catch(...) {
 +      recordError(current_exception());
@@ -576,6 +742,7 @@ new file mode 100644
 +            }
 +          }
 +
++          const size_t chunkRows = endRow - startRow;
 +          localSlots.clear();
 +          size_t scCount = 0;
 +
@@ -679,17 +846,19 @@ new file mode 100644
 +            grandTotalShortCircuit.fetch_add(scCount, memory_order_relaxed);
 +          }
 +
-+          if(!localSlots.empty() && !aborted.load(memory_order_acquire)) {
++          {
 +            unique_lock<mutex> slk(slotMu);
-+            slotNotFullCv.wait(slk, [&]() {
-+              return slotQueue.size() <= maxSlotQueue || aborted.load(memory_order_acquire);
-+            });
-+            if(!aborted.load(memory_order_acquire)) {
-+              for(const auto& sl : localSlots) slotQueue.push_back(sl);
++            if(!localSlots.empty() && !aborted.load(memory_order_acquire)) {
++              slotNotFullCv.wait(slk, [&]() {
++                return slotQueue.size() <= maxSlotQueue || aborted.load(memory_order_acquire);
++              });
++              if(!aborted.load(memory_order_acquire)) {
++                for(const auto& sl : localSlots) slotQueue.push_back(sl);
++              }
 +            }
-+            slk.unlock();
-+            slotNotEmptyCv.notify_all();
++            pendingCpuRows = (pendingCpuRows >= chunkRows) ? (pendingCpuRows - chunkRows) : 0;
 +          }
++          slotNotEmptyCv.notify_all();
 +        }
 +      } catch(...) {
 +        recordError(current_exception());
@@ -704,7 +873,7 @@ new file mode 100644
 +    });
 +  }
 +
-+  // Stage 3: GPU Consumer Threads (strictly 100% full B/B batches via direct NeuralNet::getOutput)
++  // Stage 3: GPU Consumer Threads (strictly full B/B batches in steady state; deadlock-free partial flush when drained)
 +  vector<thread> gpuThreads;
 +  gpuThreads.reserve(numStreams);
 +  for(int s = 0; s < numStreams; s++) {
@@ -737,10 +906,11 @@ new file mode 100644
 +          {
 +            unique_lock<mutex> slk(slotMu);
 +            slotNotEmptyCv.wait(slk, [&]() {
-+              return (int)slotQueue.size() >= batchSize ||
-+                     (producersDone && !slotQueue.empty()) ||
-+                     producersDone ||
-+                     aborted.load(memory_order_acquire);
++              if(aborted.load(memory_order_acquire)) return true;
++              if((int)slotQueue.size() >= batchSize) return true;
++              if(producersDone) return true;
++              if(!slotQueue.empty() && pendingCpuRows == 0 && readerWaiting) return true;
++              return false;
 +            });
 +            if(aborted.load(memory_order_acquire)) break;
 +            if(slotQueue.empty()) {
@@ -756,20 +926,19 @@ new file mode 100644
 +          slotNotFullCv.notify_all();
 +
 +          const int filled = (int)batchSlots.size();
-+          for(int i = 0; i < filled; i++) {
-+            PreparedBoard* pb = batchSlots[i].board;
-+            rowBufObjs[i]->rowSpatial = pb->rowSpatial.data();
-+            rowBufObjs[i]->rowGlobal = pb->rowGlobal.data();
-+            rowBufObjs[i]->symmetry = batchSlots[i].sym;
-+          }
++          {
++            // Exception-safe RAII guard guarantees NNResultBuf never delete[]s PreparedBoard buffers
++            BorrowedRowGuard rowGuard{rowBufObjs, 0};
++            for(int i = 0; i < filled; i++) {
++              PreparedBoard* pb = batchSlots[i].board;
++              rowBufObjs[i]->rowSpatial = pb->rowSpatial.data();
++              rowBufObjs[i]->rowGlobal = pb->rowGlobal.data();
++              rowBufObjs[i]->symmetry = batchSlots[i].sym;
++              rowGuard.count = i + 1;
++            }
 +
-+          vector<NNOutput*> activeOuts(outPtrs.begin(), outPtrs.begin() + filled);
-+          NeuralNet::getOutput(handle, inBufs, filled, rowPtrs.data(), activeOuts, policyBuf.data());
-+
-+          // Clear non-owning pointers immediately so NNResultBuf destructor never double-frees
-+          for(int i = 0; i < filled; i++) {
-+            rowBufObjs[i]->rowSpatial = nullptr;
-+            rowBufObjs[i]->rowGlobal = nullptr;
++            vector<NNOutput*> activeOuts(outPtrs.begin(), outPtrs.begin() + filled);
++            NeuralNet::getOutput(handle, inBufs, filled, rowPtrs.data(), activeOuts, policyBuf.data());
 +          }
 +
 +          grandTotalBatches.fetch_add(1, memory_order_relaxed);
@@ -788,7 +957,7 @@ new file mode 100644
 +              const int r = i + runLen;
 +              const NNOutput& o = outObjs[r];
 +
-+              // Value softmax (exact match with nneval.cpp)
++              // Value softmax (exact match with nneval.cpp, rejecting non-finite outputs)
 +              double winProb, lossProb, noResultProb;
 +              if(pb->winner == P_WHITE) {
 +                winProb = 1.0; lossProb = 0.0; noResultProb = 0.0;
@@ -798,11 +967,17 @@ new file mode 100644
 +                double wl = (double)o.whiteWinProb;
 +                double ll = (double)o.whiteLossProb;
 +                double nl = (double)o.whiteNoResultProb;
++                if(!std::isfinite(wl) || !std::isfinite(ll) || !std::isfinite(nl)) {
++                  throw runtime_error("Non-finite value logits from NeuralNet::getOutput");
++                }
 +                double mx = max(max(wl, ll), nl);
 +                winProb = exp(wl - mx);
 +                lossProb = exp(ll - mx);
 +                noResultProb = exp(nl - mx);
 +                double ps = winProb + lossProb + noResultProb;
++                if(!std::isfinite(ps) || !(ps > 0.0)) {
++                  throw runtime_error("Non-finite value softmax sum from NeuralNet::getOutput");
++                }
 +                winProb /= ps;
 +                lossProb /= ps;
 +                noResultProb /= ps;
@@ -811,12 +986,18 @@ new file mode 100644
 +              locL += lossProb;
 +              locD += noResultProb;
 +
-+              // Policy softmax (exact match with nneval.cpp)
++              // Policy softmax (exact match with nneval.cpp, fail-closed on non-finite logits/sum)
 +              const float* polLogits = policyBuf.data() + (size_t)r * (size_t)NNPos::MAX_NN_POLICY_SIZE;
 +              float maxP = -1e25f;
 +              float masked[kPolicySize];
 +              for(int c = 0; c < kPolicySize; c++) {
-+                float v = pb->isLegal[c] ? polLogits[c] : -1e30f;
++                float v = -1e30f;
++                if(pb->isLegal[c]) {
++                  v = polLogits[c];
++                  if(!std::isfinite(v)) {
++                    throw runtime_error("Non-finite legal policy logit from NeuralNet::getOutput");
++                  }
++                }
 +                masked[c] = v;
 +                if(v > maxP) maxP = v;
 +              }
@@ -824,6 +1005,9 @@ new file mode 100644
 +              for(int c = 0; c < kPolicySize; c++) {
 +                masked[c] = expf(masked[c] - maxP);
 +                pSum += masked[c];
++              }
++              if(!std::isfinite(pSum)) {
++                throw runtime_error("Non-finite policy softmax sum from NeuralNet::getOutput");
 +              }
 +              if(pSum > 0.0f) {
 +                const float invPs = 1.0f / pSum;

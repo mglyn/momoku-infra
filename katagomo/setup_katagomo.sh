@@ -21,18 +21,24 @@ cd "$KATAGOMO_DIR"
 git fetch origin || true
 git checkout "$KATAGOMO_COMMIT"
 
-# Apply SM120 FASTCUDA & streaming evalraw patches if not already applied
+# Apply SM120 FASTCUDA & streaming evalraw patches (fail closed on missing patch or conflict)
 for pfile in \
   "$REPO_ROOT/patches/katagomo-sm120-fastcuda.patch" \
   "$REPO_ROOT/patches/katagomo-evalraw-streaming.patch"
 do
-  if [ -f "$pfile" ]; then
-    if git apply --check "$pfile" 2>/dev/null; then
-      git apply "$pfile"
-      echo "Applied $(basename "$pfile")"
-    else
-      echo "Patch $(basename "$pfile") already applied or skipped."
-    fi
+  if [ ! -f "$pfile" ]; then
+    echo "ERROR: Required patch file missing: $pfile" >&2
+    exit 1
+  fi
+  if git apply --check "$pfile" 2>/dev/null; then
+    git apply "$pfile"
+    echo "Applied $(basename "$pfile")"
+  elif git apply --reverse --check "$pfile" 2>/dev/null; then
+    echo "Patch $(basename "$pfile") already applied."
+  else
+    echo "ERROR: Patch $(basename "$pfile") failed to apply cleanly against $(git rev-parse --short HEAD):" >&2
+    git apply --check "$pfile"
+    exit 1
   fi
 done
 
