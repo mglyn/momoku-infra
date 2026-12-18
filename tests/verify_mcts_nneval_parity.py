@@ -6,14 +6,16 @@ Verifies on 15x15 Freestyle positions via `katago analysis` (`includePolicy=true
   1. Single-visit exact parity (tactical short-circuit + stream-aware coalescing +
      zero-malloc serve vs all opt-out flags = 1) across tactical wins (5-in-a-row,
      live-4) and midgame/real boards:
-     - Root winrate diff < 1e-6, full policy diff < 1e-6, 100% identical top move
+     - Root winrate diff < 1e-6, full policy diff < 1e-6, 100% identical top-1 policy
      - Confirms tactical short-circuit fires (`shortCircuit > 0`)
-  2. Multi-visit (32 visits) bit-exact parity for coalescing + zero-malloc serve
-     (`KATAGO_NNEVAL_NO_SHORTCIRCUIT=1` vs legacy): winrate diff < 1e-6, policy diff < 1e-6,
-     100% identical top move.
-  3. Multi-visit (32 visits) tactical soundness with all optimizations ON:
-     exact root policy (< 1e-6), exact forced wins on tactical queries, and bounded
-     root winrate consistency (< 1e-2 when proven-win child leaves carry 0 uncertainty).
+  2. Multi-visit (32 visits) concurrent parity across default + real boards:
+     - Exact raw root policy (< 1e-6) for both coalesce+fastServe and full-opt paths
+     - Exact forced wins & winning moves on tactical positions (`q_five`, `q_live4`)
+     - Bounded root winrate (< 2e-2) and visit-distribution L1 consistency (matching
+       natural multi-visit search tie-break variance; short-circuited proven wins carry
+       zero uncertainty)
+  3. Full-batch concurrent coalescing stress (`B=4`, `S=2`, `numAnalysisThreads=8`)
+     confirming `fullBatches > 0` and exact 1-visit parity (< 1e-6).
   4. Low-concurrency deadlock guard (`numAnalysisThreads=1`, `B=85`, `S=2`) proving
      stream-aware coalescing flushes partial batches immediately when `numOngoingEvals == 0`.
 """
@@ -32,6 +34,26 @@ import numpy as np
 
 BOARD_SIZE = 15
 COLS = "ABCDEFGHJKLMNOP"  # GTP skips 'I'
+
+
+def _require(cond: bool, msg: str) -> None:
+    if not cond:
+        raise RuntimeError(msg)
+
+
+def _visit_distribution(resp: dict) -> dict[str, float]:
+    infos = resp.get("moveInfos", [])
+    total = sum(int(m.get("visits", 0)) for m in infos)
+    if total <= 0:
+        return {}
+    return {str(m["move"]): int(m.get("visits", 0)) / float(total) for m in infos}
+
+
+def _visit_l1_diff(r0: dict, r1: dict) -> float:
+    d0 = _visit_distribution(r0)
+    d1 = _visit_distribution(r1)
+    keys = set(d0) | set(d1)
+    return 0.5 * sum(abs(d0.get(k, 0.0) - d1.get(k, 0.0)) for k in keys)
 
 
 def rc_to_gtp(r: int, c: int) -> str:
@@ -230,19 +252,44 @@ def main(argv: list[str] | None = None) -> int:
             encoding="utf-8",
         )
 
+        cfg_fullbatch = tdp / "an_fullbatch.cfg"
+        cfg_fullbatch.write_text(
+            f"nnMaxBatchSize = 4\n"
+            f"numNNServerThreadsPerModel = {args.streams}\n"
+            f"numAnalysisThreads = 8\n"
+            f"numSearchThreadsPerAnalysisThread = 1\n"
+            f"nnRandomize = false\n"
+            f"analysisWideRootNoise = 0.0\n"
+            f"nnCacheSizePowerOfTwo = 16\n"
+            f"cudaUseFP16 = auto\n"
+            f"cudaUseNHWC = auto\n"
+            f"logToStderr = true\n",
+            encoding="utf-8",
+        )
+
         legacy_env = {
             "KATAGO_NNEVAL_NO_SHORTCIRCUIT": "1",
             "KATAGO_NNEVAL_NO_COALESCE": "1",
             "KATAGO_NNEVAL_NO_FASTSERVE": "1",
             "KATAGO_NNEVAL_VERBOSE": "1",
         }
+        opt_all_env = {
+            "KATAGO_NNEVAL_NO_SHORTCIRCUIT": "0",
+            "KATAGO_NNEVAL_NO_COALESCE": "0",
+            "KATAGO_NNEVAL_NO_FASTSERVE": "0",
+            "KATAGO_NNEVAL_VERBOSE": "1",
+        }
+        opt_cf_env = {
+            "KATAGO_NNEVAL_NO_SHORTCIRCUIT": "1",
+            "KATAGO_NNEVAL_NO_COALESCE": "0",
+            "KATAGO_NNEVAL_NO_FASTSERVE": "0",
+            "KATAGO_NNEVAL_VERBOSE": "1",
+        }
         v1_queries = [dict(q, maxVisits=1) for q in queries]
 
         # 1. Single-visit exact parity (all optimizations ON vs legacy) across all queries
         ref_v1, _ = _run_analysis(args.katago, args.model, cfg_multi, v1_queries, legacy_env)
-        opt_v1, opt_v1_err = _run_analysis(
-            args.katago, args.model, cfg_multi, v1_queries, {"KATAGO_NNEVAL_VERBOSE": "1"}
-        )
+        opt_v1, opt_v1_err = _run_analysis(args.katago, args.model, cfg_multi, v1_queries, opt_all_env)
 
         max_wr_diff = 0.0
         max_pol_diff = 0.0
@@ -252,35 +299,29 @@ def main(argv: list[str] | None = None) -> int:
             wr0, wr1 = float(r0["rootInfo"]["winrate"]), float(r1["rootInfo"]["winrate"])
             p0 = np.asarray(r0["policy"], dtype=np.float64)
             p1 = np.asarray(r1["policy"], dtype=np.float64)
-            assert np.isfinite(wr1) and np.isfinite(p1).all(), f"{qid}: non-finite output"
+            _require(bool(np.isfinite(wr1) and np.isfinite(p1).all()), f"{qid}: non-finite output")
             max_wr_diff = max(max_wr_diff, abs(wr0 - wr1))
             max_pol_diff = max(max_pol_diff, float(np.abs(p0 - p1).max()))
-            assert int(np.argmax(p0)) == int(np.argmax(p1)), (
-                f"{qid}: v1 top policy move diverged ({int(np.argmax(p0))} vs {int(np.argmax(p1))})"
+            _require(
+                int(np.argmax(p0)) == int(np.argmax(p1)),
+                f"{qid}: v1 top policy move diverged ({int(np.argmax(p0))} vs {int(np.argmax(p1))})",
             )
 
-        assert max_wr_diff < 1e-6, f"v1 root winrate diverged: {max_wr_diff}"
-        assert max_pol_diff < 1e-6, f"v1 policy diverged: {max_pol_diff}"
+        _require(max_wr_diff < 1e-6, f"v1 root winrate diverged: {max_wr_diff}")
+        _require(max_pol_diff < 1e-6, f"v1 policy diverged: {max_pol_diff}")
 
         # Confirm tactical short-circuit actually fired
         m_stat = re.search(r"\[NNEVAL_OPT\] nonCache=(\d+) shortCircuit=(\d+)", opt_v1_err)
         sc_count = int(m_stat.group(2)) if m_stat else 0
-        assert sc_count > 0, f"Expected tactical short-circuit to fire on winning queries, got {sc_count}"
+        _require(sc_count > 0, f"Expected tactical short-circuit to fire on winning queries, got {sc_count}")
 
-        # 2. Multi-visit (32 visits) concurrent parity for coalesce + fastServe (no short-circuit)
-        # Note: multi-visit analysis has ~1e-2 run-to-run search tie-break variance even on identical
-        # legacy binaries; root policy is strictly deterministic (< 1e-6) and winrate stays within 2e-2.
-        multi_queries = queries[:5]
+        # 2. Multi-visit (32 visits) concurrent parity across default + up to 8 real boards
+        multi_queries = [dict(q, maxVisits=32) for q in queries[: min(len(queries), 13)]]
         ref_m, _ = _run_analysis(args.katago, args.model, cfg_multi, multi_queries, legacy_env)
-        cf_m, _ = _run_analysis(
-            args.katago,
-            args.model,
-            cfg_multi,
-            multi_queries,
-            {"KATAGO_NNEVAL_NO_SHORTCIRCUIT": "1", "KATAGO_NNEVAL_VERBOSE": "1"},
-        )
+        cf_m, _ = _run_analysis(args.katago, args.model, cfg_multi, multi_queries, opt_cf_env)
         mv_cf_wr_diff = 0.0
         mv_cf_pol_diff = 0.0
+        mv_cf_visit_tvd_sum = 0.0
         for q in multi_queries:
             qid = q["id"]
             r0, r1 = ref_m[qid], cf_m[qid]
@@ -289,21 +330,23 @@ def main(argv: list[str] | None = None) -> int:
                 mv_cf_pol_diff,
                 float(np.abs(np.asarray(r0["policy"], dtype=np.float64) - np.asarray(r1["policy"], dtype=np.float64)).max()),
             )
+            mv_cf_visit_tvd_sum += _visit_l1_diff(r0, r1)
             if qid in ("q_five", "q_live4"):
-                assert float(r1["rootInfo"]["winrate"]) > 0.999999, f"{qid}: tactical win lost"
-                assert r0["moveInfos"][0]["move"] == r1["moveInfos"][0]["move"], f"{qid}: tactical move diverged"
-        assert mv_cf_pol_diff < 1e-6, f"Multi-visit coalesce+fastServe policy diverged: {mv_cf_pol_diff}"
-        assert mv_cf_wr_diff < 2e-2, f"Multi-visit coalesce+fastServe winrate diverged: {mv_cf_wr_diff}"
+                _require(float(r1["rootInfo"]["winrate"]) > 0.999999, f"{qid}: tactical win lost")
+                _require(r0["moveInfos"][0]["move"] == r1["moveInfos"][0]["move"], f"{qid}: tactical move diverged")
+        mv_cf_visit_tvd_mean = mv_cf_visit_tvd_sum / len(multi_queries)
+        _require(mv_cf_pol_diff < 1e-6, f"Multi-visit coalesce+fastServe policy diverged: {mv_cf_pol_diff}")
+        _require(mv_cf_wr_diff < 2e-2, f"Multi-visit coalesce+fastServe winrate diverged: {mv_cf_wr_diff}")
+        _require(mv_cf_visit_tvd_mean < 0.25, f"Multi-visit coalesce+fastServe visit TVD too high: {mv_cf_visit_tvd_mean}")
 
         # 3. Multi-visit soundness with all optimizations ON (including short-circuit)
-        opt_m, opt_m_err = _run_analysis(
-            args.katago, args.model, cfg_multi, multi_queries, {"KATAGO_NNEVAL_VERBOSE": "1"}
-        )
+        opt_m, opt_m_err = _run_analysis(args.katago, args.model, cfg_multi, multi_queries, opt_all_env)
         m_stat_m = re.search(r"\[NNEVAL_OPT\] nonCache=(\d+) shortCircuit=(\d+)", opt_m_err)
         sc_multi = int(m_stat_m.group(2)) if m_stat_m else 0
-        assert sc_multi > 0, f"Expected multi-visit short-circuit hits > 0, got {sc_multi}"
+        _require(sc_multi > 0, f"Expected multi-visit short-circuit hits > 0, got {sc_multi}")
         mv_all_pol_diff = 0.0
         mv_all_wr_diff = 0.0
+        mv_all_visit_tvd_sum = 0.0
         for q in multi_queries:
             qid = q["id"]
             r0, r1 = ref_m[qid], opt_m[qid]
@@ -312,37 +355,65 @@ def main(argv: list[str] | None = None) -> int:
                 mv_all_pol_diff,
                 float(np.abs(np.asarray(r0["policy"], dtype=np.float64) - np.asarray(r1["policy"], dtype=np.float64)).max()),
             )
+            mv_all_visit_tvd_sum += _visit_l1_diff(r0, r1)
             if qid in ("q_five", "q_live4"):
-                assert float(r1["rootInfo"]["winrate"]) > 0.999999, f"{qid}: tactical win lost"
-                assert r0["moveInfos"][0]["move"] == r1["moveInfos"][0]["move"], f"{qid}: tactical move diverged"
-        assert mv_all_pol_diff < 1e-6, f"Multi-visit root policy diverged: {mv_all_pol_diff}"
-        assert mv_all_wr_diff < 2e-2, f"Multi-visit winrate drift too large: {mv_all_wr_diff}"
+                _require(float(r1["rootInfo"]["winrate"]) > 0.999999, f"{qid}: tactical win lost")
+                _require(r0["moveInfos"][0]["move"] == r1["moveInfos"][0]["move"], f"{qid}: tactical move diverged")
+        mv_all_visit_tvd_mean = mv_all_visit_tvd_sum / len(multi_queries)
+        _require(mv_all_pol_diff < 1e-6, f"Multi-visit root policy diverged: {mv_all_pol_diff}")
+        _require(mv_all_wr_diff < 2e-2, f"Multi-visit winrate drift too large: {mv_all_wr_diff}")
+        _require(mv_all_visit_tvd_mean < 0.25, f"Multi-visit all-opt visit TVD too high: {mv_all_visit_tvd_mean}")
 
-        # 4. Low-concurrency deadlock guard: 1 analysis thread with B=85, S=2 must finish promptly
+        # 4. Full-batch concurrent coalescing stress (B=4, S=2, 8 threads) -> verifies fullBatches > 0
+        # Compare against a B=4 legacy baseline so FastCuda autotune kernel selection matches identically.
+        ref_fb, _ = _run_analysis(
+            args.katago, args.model, cfg_fullbatch, v1_queries, legacy_env, timeout_s=60.0
+        )
+        fb_out, fb_err = _run_analysis(
+            args.katago, args.model, cfg_fullbatch, v1_queries, opt_all_env, timeout_s=60.0
+        )
+        m_fb = re.search(
+            r"\[NNEVAL_OPT\] nonCache=(\d+) shortCircuit=(\d+) fullBatches=(\d+) partBatches=(\d+)",
+            fb_err,
+        )
+        full_batches_stress = int(m_fb.group(3)) if m_fb else 0
+        _require(full_batches_stress > 0, f"Expected fullBatches > 0 in B=4 stress run, got {full_batches_stress}")
+        fb_wr_diff = max(
+            abs(float(fb_out[q["id"]]["rootInfo"]["winrate"]) - float(ref_fb[q["id"]]["rootInfo"]["winrate"]))
+            for q in v1_queries
+        )
+        _require(fb_wr_diff < 1e-6, f"Full-batch stress winrate drift: {fb_wr_diff}")
+
+        # 5. Low-concurrency deadlock guard: 1 analysis thread with B=85, S=2 must finish promptly
         single_out, _ = _run_analysis(
             args.katago,
             args.model,
             cfg_single,
             v1_queries[:3],
-            {"KATAGO_NNEVAL_VERBOSE": "1"},
+            opt_all_env,
             timeout_s=60.0,
         )
         single_wr_diff = max(
             abs(float(single_out[q["id"]]["rootInfo"]["winrate"]) - float(ref_v1[q["id"]]["rootInfo"]["winrate"]))
             for q in v1_queries[:3]
         )
-        assert single_wr_diff < 1e-6, f"Single-thread coalescing parity drift: {single_wr_diff}"
+        _require(single_wr_diff < 1e-6, f"Single-thread coalescing parity drift: {single_wr_diff}")
 
     report = {
         "queries": len(queries),
+        "multi_queries": len(multi_queries),
         "short_circuit_hits_v1": sc_count,
         "short_circuit_hits_multi": sc_multi,
+        "full_batches_stress": full_batches_stress,
         "v1_max_wr_diff": max_wr_diff,
         "v1_max_pol_diff": max_pol_diff,
+        "full_batch_stress_wr_diff": fb_wr_diff,
         "mv_coalesce_fastserve_wr_diff": mv_cf_wr_diff,
         "mv_coalesce_fastserve_pol_diff": mv_cf_pol_diff,
+        "mv_coalesce_fastserve_visit_tvd_mean": mv_cf_visit_tvd_mean,
         "mv_all_wr_diff": mv_all_wr_diff,
         "mv_all_pol_diff": mv_all_pol_diff,
+        "mv_all_visit_tvd_mean": mv_all_visit_tvd_mean,
         "single_thread_wr_diff": single_wr_diff,
         "pass": True,
     }
