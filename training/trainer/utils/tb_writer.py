@@ -24,8 +24,6 @@ training run.
 
 import logging
 
-from torch.utils.tensorboard import SummaryWriter
-
 _DEFAULT_BUFFER_CAPACITY = 256 * 1024
 
 
@@ -86,4 +84,6 @@ def buffer_tensorboard_writer(writer, capacity=_DEFAULT_BUFFER_CAPACITY):
 
 def create_summary_writer(log_dir):
     """Create a SummaryWriter whose event file writes are buffered."""
+    from torch.utils.tensorboard import SummaryWriter
+
     return buffer_tensorboard_writer(SummaryWriter(log_dir))

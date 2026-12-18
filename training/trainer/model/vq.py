@@ -1027,10 +1027,13 @@ class VectorQuantize(nn.Module):
         if flash_requested:
             from training.models.mix9.flash_vq import flash_vq_l2_argmin
 
-            scratch = getattr(self, "_flash_vq_scratch", None)
+            # Keep fixed-bucket CUDA Graph scratch isolated from dynamic eager/validation
+            # calls so validation never reallocates or invalidates captured graph pointers.
+            scratch_attr = "_flash_vq_graph_scratch" if n_valid is not None else "_flash_vq_scratch"
+            scratch = getattr(self, scratch_attr, None)
             if scratch is None:
                 scratch = {}
-                self._flash_vq_scratch = scratch
+                setattr(self, scratch_attr, scratch)
             embed_indices = flash_vq_l2_argmin(x, codebook, n_valid=n_valid, scratch=scratch)
         if embed_indices is None and accelerated_search_requested:
             if n_valid is not None:
