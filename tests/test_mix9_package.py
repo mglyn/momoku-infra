@@ -394,8 +394,17 @@ class Mix9PreflightGuardrailTests(unittest.TestCase):
             (flat_ds / "train_0000.npz").touch()
             (flat_ds / "val" / "heldout.npz").touch()
             from training.models.mix9.__main__ import resolve_data_dirs
-            with self.assertRaisesRegex(ValueError, "outside the flat training root"):
+            with self.assertRaisesRegex(ValueError, "pass explicit --val-dirs"):
                 resolve_data_dirs(flat_ds)
+
+            # P2-03: Existing train/val layout with an extra top-level sample.npz keeps resolving train/ & val/
+            tv_ds = p / "tv_with_sample"
+            (tv_ds / "train").mkdir(parents=True)
+            (tv_ds / "val").mkdir(parents=True)
+            (tv_ds / "sample.npz").touch()
+            tr_dirs, va_dirs = resolve_data_dirs(tv_ds)
+            self.assertEqual(tr_dirs, [str(tv_ds / "train")])
+            self.assertEqual(va_dirs, [str(tv_ds / "val")])
 
             _, s1_nest, s2_nest, env_nest = _valid_pair("5090")
             s1_nest["train_datas"] = [str(flat_ds)]

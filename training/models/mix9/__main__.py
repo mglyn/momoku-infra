@@ -78,22 +78,24 @@ def resolve_data_dirs(
 ) -> tuple[list[str], list[str]]:
     """Resolve train/val shard directories (v7 4+2, train/val, flat audited dir, or explicit)."""
     flat_npz = data.is_dir() and any(data.glob("*.npz")) and not (data / V7_TRAIN_SUBDIRS[0]).is_dir()
+    using_flat_train_root = False
     if train_dirs is not None:
         trains = [str(Path(d) if Path(d).is_absolute() else data / d) for d in train_dirs]
     elif (data / "train").is_dir() and not (data / V7_TRAIN_SUBDIRS[0]).is_dir():
         trains = [str(data / "train")]
     elif flat_npz:
         trains = [str(data)]
+        using_flat_train_root = True
     else:
         trains = [str(data / d) for d in V7_TRAIN_SUBDIRS]
 
     if val_dirs is not None:
         vals = [str(Path(d) if Path(d).is_absolute() else data / d) for d in val_dirs]
-    elif flat_npz:
+    elif using_flat_train_root:
         raise ValueError(
             f"Flat dataset directory {data} contains top-level .npz shards; validation shards MUST live "
-            "outside the flat training root (since the trainer scans directories recursively). "
-            "Pass explicit --val-dirs (e.g., --val-dirs /path/to/vdata_mcts /path/to/vdata_ab)."
+            "outside the flat training root (since the trainer scans directories recursively); "
+            "pass explicit --val-dirs (e.g., --val-dirs /path/to/vdata_mcts /path/to/vdata_ab)."
         )
     elif (data / "val").is_dir() and not (data / V7_VAL_SUBDIRS[0]).is_dir():
         vals = [str(data / "val")]
