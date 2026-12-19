@@ -8,7 +8,10 @@ and Mix9 training to eliminate silent config drift and mixed-standard outputs.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import math
@@ -17,6 +20,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 
 import yaml
@@ -24,7 +28,11 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PRESETS_DIR = REPO_ROOT / "presets"
 MANIFEST_FILENAME = "run_manifest.json"
+MANIFEST_LOCK_FILENAME = ".run_manifest.lock"
 MANIFEST_SCHEMA_VERSION = 1
+
+_CLASSICAL_WEIGHT_TOKENS = frozenset({"", "default", "<internal>"})
+_DATA_SHARD_SUFFIXES = (".npz", ".jsonl.gz")
 
 _IMMUTABLE_MANIFEST_FIELDS = (
     "kind",
@@ -177,6 +185,14 @@ def _values_equal(actual_raw: str, expected: Any) -> bool:
     return str(actual_raw).strip() == str(expected).strip()
 
 
+def _dir_has_sgf_files(directory: str | Path) -> bool:
+    for _root, _dirs, files in os.walk(directory):
+        for fn in files:
+            if fn.lower().endswith(".sgf"):
+                return True
+    return False
+
+
 def validate_katago_cfg_against_preset(
     cfg_path: str | Path,
     preset: dict[str, Any],
@@ -196,9 +212,32 @@ def validate_katago_cfg_against_preset(
         elif not _values_equal(parsed[key], expected):
             mismatches.append(f"{key}: got {parsed[key]!r}, expected {expected!r}")
 
+    req_start_prob = req.get("startPosesProb", 0.0)
+    parsed_start_prob = _parse_cfg_scalar(parsed.get("startPosesProb", "0.0"))
+    needs_start_poses = (
+        (isinstance(req_start_prob, (int, float)) and not isinstance(req_start_prob, bool) and float(req_start_prob) > 0.0)
+        or (isinstance(parsed_start_prob, (int, float)) and not isinstance(parsed_start_prob, bool) and float(parsed_start_prob) > 0.0)
+    )
+
     if not allow_placeholder_paths:
-        start_dir = parsed.get("startPosesFromSgfDir", "")
-        if start_dir and ("/path/to/" in start_dir or not os.path.isdir(start_dir)):
+        start_dir = parsed.get("startPosesFromSgfDir", "").strip()
+        if needs_start_poses:
+            if not start_dir:
+                mismatches.append(
+                    "startPosesFromSgfDir: MISSING or empty while startPosesProb > 0 "
+                    "(KataGo silently falls back to 0% SGF openings)"
+                )
+            elif "/path/to/" in start_dir or not os.path.isdir(start_dir):
+                mismatches.append(
+                    f"startPosesFromSgfDir: invalid or placeholder path {start_dir!r} "
+                    "(must point to an existing directory)"
+                )
+            elif not _dir_has_sgf_files(start_dir):
+                mismatches.append(
+                    f"startPosesFromSgfDir: directory {start_dir!r} contains 0 .sgf files "
+                    "(KataGo silently falls back to 0% SGF openings)"
+                )
+        elif start_dir and ("/path/to/" in start_dir or not os.path.isdir(start_dir)):
             mismatches.append(
                 f"startPosesFromSgfDir: invalid or placeholder path {start_dir!r} "
                 "(must point to an existing directory)"
@@ -222,11 +261,15 @@ def validate_ab_args_against_preset(
     if not ab_spec:
         raise ProvenanceError(f"Preset {preset.get('preset_name')!r} defines no ab section")
 
+    unknown_keys = sorted(k for k in ab_spec if k not in args_dict)
+    if unknown_keys:
+        raise ProvenanceError(
+            f"Preset {preset.get('preset_name')!r} contains unrecognized AB parameter(s): {', '.join(unknown_keys)}"
+        )
+
     mismatches: list[str] = []
     overrides: dict[str, dict[str, Any]] = {}
     for key, expected in ab_spec.items():
-        if key not in args_dict:
-            continue
         actual = args_dict[key]
         same = (
             math.isclose(float(actual), float(expected), rel_tol=0.0, abs_tol=1e-9)
@@ -244,13 +287,34 @@ def validate_ab_args_against_preset(
             + "\n  - ".join(mismatches)
             + "\nPass --allow-preset-override explicitly if running an intentional single-variable ablation."
         )
+    if allow_override and len(overrides) > 1:
+        raise ProvenanceError(
+            f"--allow-preset-override permits at most 1 single-variable override at a time, "
+            f"but {len(overrides)} parameters differed from preset {preset.get('preset_name')!r}:\n  - "
+            + "\n  - ".join(mismatches)
+        )
     return overrides
 
 
-def collect_model_hashes(paths: list[str | Path]) -> dict[str, str]:
+def collect_model_hashes(
+    paths: Mapping[str, str | Path] | Sequence[str | Path],
+    *,
+    allow_classical: bool = False,
+) -> dict[str, str]:
     out: dict[str, str] = {}
-    for raw in paths:
-        p = Path(raw)
+
+    def _hash_one(raw: str | Path, explicit_key: str | None) -> None:
+        raw_str = str(raw).strip()
+        if allow_classical and raw_str in _CLASSICAL_WEIGHT_TOKENS:
+            token = raw_str or "<empty>"
+            key = explicit_key or f"classical:{token}"
+            out[key] = f"classical:{token}"
+            return
+        if not raw_str:
+            raise ProvenanceError(
+                "Empty model weight path is forbidden unless allow_classical=True."
+            )
+        p = Path(raw_str)
         if p.is_dir():
             files = sorted(
                 f for f in p.iterdir()
@@ -259,12 +323,72 @@ def collect_model_hashes(paths: list[str | Path]) -> dict[str, str]:
             if not files:
                 raise ProvenanceError(f"No model weight files found in models directory: {p}")
             for f in files:
-                out[f.name] = sha256_file(f)
+                key = f"{explicit_key}/{f.name}" if explicit_key else f.name
+                out[key] = sha256_file(f)
         elif p.is_file():
-            out[p.name] = sha256_file(p)
+            key = explicit_key or p.name
+            if key in out:
+                raise ProvenanceError(
+                    f"Duplicate model hash key {key!r}; pass role-keyed mapping (e.g. {{'official': ..., 'cand': ...}})."
+                )
+            out[key] = sha256_file(p)
         else:
             raise ProvenanceError(f"Model path does not exist: {p}")
+
+    if isinstance(paths, Mapping):
+        for role, raw in sorted(paths.items()):
+            _hash_one(raw, str(role))
+    else:
+        for raw in paths:
+            _hash_one(raw, None)
     return out
+
+
+def find_existing_data_shards(output_dir: str | Path, *, limit: int = 8) -> list[str]:
+    root = Path(output_dir)
+    if not root.is_dir():
+        return []
+    found: list[str] = []
+    for cur_root, _dirs, files in os.walk(root):
+        for fn in sorted(files):
+            low = fn.lower()
+            if low.endswith(_DATA_SHARD_SUFFIXES):
+                rel = os.path.relpath(os.path.join(cur_root, fn), root)
+                found.append(rel)
+                if len(found) >= limit:
+                    return found
+    return found
+
+
+@contextmanager
+def _manifest_lock(out_dir: Path, timeout_s: float = 30.0):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = out_dir / MANIFEST_LOCK_FILENAME
+    deadline = time.monotonic() + timeout_s
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            try:
+                os.write(fd, f"pid={os.getpid()} utc={datetime.now(timezone.utc).isoformat()}\n".encode("utf-8"))
+            finally:
+                os.close(fd)
+            break
+        except OSError as exc:
+            if exc.errno != errno.EEXIST:
+                raise ProvenanceError(f"Cannot create manifest lock {lock_path}: {exc}") from exc
+            if time.monotonic() >= deadline:
+                raise ProvenanceError(
+                    f"Timed out waiting for manifest lock {lock_path}; another run may be active or crashed."
+                ) from exc
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        try:
+            os.unlink(lock_path)
+        except OSError:
+            pass
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -285,30 +409,24 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
-def write_run_manifest(
-    output_dir: str | Path,
+def _build_manifest_payload(
     *,
     kind: str,
     preset_name: str,
     preset_sha256: str,
     config_sha256: str,
     engine_path: str | Path,
-    model_paths: list[str | Path],
+    model_paths: Mapping[str, str | Path] | Sequence[str | Path],
     params: dict[str, Any],
-    extra: dict[str, Any] | None = None,
-    require_clean_git: bool = True,
-    repo_root: str | Path | None = None,
-    allow_overwrite: bool = False,
-) -> Path:
-    out_dir = Path(output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    manifest_path = out_dir / MANIFEST_FILENAME
-
+    extra: dict[str, Any] | None,
+    require_clean_git: bool,
+    repo_root: str | Path | None,
+    allow_classical: bool,
+) -> dict[str, Any]:
     git_info = git_provenance(repo_root=repo_root, require_clean=require_clean_git)
     engine_sha = sha256_file(engine_path)
-    model_shas = collect_model_hashes(model_paths)
-
-    new_manifest: dict[str, Any] = {
+    model_shas = collect_model_hashes(model_paths, allow_classical=allow_classical)
+    payload: dict[str, Any] = {
         "schema_version": MANIFEST_SCHEMA_VERSION,
         "kind": kind,
         "created_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -322,9 +440,29 @@ def write_run_manifest(
         "git": git_info,
     }
     if extra:
-        new_manifest["extra"] = extra
+        payload["extra"] = extra
+    return payload
 
-    if manifest_path.is_file() and not allow_overwrite:
+
+def _validate_existing_dir_state(
+    out_dir: Path,
+    new_manifest: dict[str, Any],
+    *,
+    allow_overwrite: bool,
+    allow_existing_shards_on_overwrite: bool = False,
+) -> dict[str, Any] | None:
+    manifest_path = out_dir / MANIFEST_FILENAME
+    existing_shards = find_existing_data_shards(out_dir)
+
+    if allow_overwrite:
+        if existing_shards and not allow_existing_shards_on_overwrite:
+            raise ProvenanceError(
+                f"Refusing to overwrite {MANIFEST_FILENAME} in {out_dir} while pre-existing data shards remain "
+                f"({', '.join(existing_shards[:4])}). Clear old shards first or use a fresh output directory."
+            )
+        return None
+
+    if manifest_path.is_file():
         try:
             existing = json.loads(manifest_path.read_text(encoding="utf-8"))
         except Exception as exc:
@@ -338,13 +476,120 @@ def write_run_manifest(
                 f"Refusing to mix incompatible runs into {out_dir}; existing {MANIFEST_FILENAME} differs:\n  - "
                 + "\n  - ".join(diffs)
             )
-        # Preserve original creation timestamp and append resume history
-        new_manifest["created_at_utc"] = existing.get("created_at_utc", new_manifest["created_at_utc"])
-        resumes = list(existing.get("resumed_at_utc", []))
-        resumes.append(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
-        new_manifest["resumed_at_utc"] = resumes
+        return existing
 
-    _atomic_write_json(manifest_path, new_manifest)
+    if existing_shards:
+        raise ProvenanceError(
+            f"Refusing to adopt pre-existing unmanifested data shards in {out_dir} "
+            f"(found {', '.join(existing_shards[:4])}). Use a fresh output directory so legacy/drifted "
+            "shards are never stamped as compliant."
+        )
+    return None
+
+
+def check_run_manifest_compatibility(
+    output_dir: str | Path,
+    *,
+    kind: str,
+    preset_name: str,
+    preset_sha256: str,
+    config_sha256: str,
+    engine_path: str | Path,
+    model_paths: Mapping[str, str | Path] | Sequence[str | Path],
+    params: dict[str, Any],
+    extra: dict[str, Any] | None = None,
+    require_clean_git: bool = True,
+    repo_root: str | Path | None = None,
+    allow_overwrite: bool = False,
+    allow_existing_shards_on_overwrite: bool = False,
+    allow_classical: bool = False,
+) -> dict[str, Any]:
+    """Validate git, inputs, existing manifest compatibility, and directory writability without mutating shards."""
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    new_manifest = _build_manifest_payload(
+        kind=kind,
+        preset_name=preset_name,
+        preset_sha256=preset_sha256,
+        config_sha256=config_sha256,
+        engine_path=engine_path,
+        model_paths=model_paths,
+        params=params,
+        extra=extra,
+        require_clean_git=require_clean_git,
+        repo_root=repo_root,
+        allow_classical=allow_classical,
+    )
+    _validate_existing_dir_state(
+        out_dir,
+        new_manifest,
+        allow_overwrite=allow_overwrite,
+        allow_existing_shards_on_overwrite=allow_existing_shards_on_overwrite,
+    )
+    # Probe directory writability before any destructive cleanup or long engine probe
+    try:
+        fd, probe_name = tempfile.mkstemp(prefix=".prov_write_probe.", dir=str(out_dir))
+        os.close(fd)
+        os.unlink(probe_name)
+    except OSError as exc:
+        raise ProvenanceError(f"Output directory {out_dir} is not writable: {exc}") from exc
+    return new_manifest
+
+
+def write_run_manifest(
+    output_dir: str | Path,
+    *,
+    kind: str,
+    preset_name: str,
+    preset_sha256: str,
+    config_sha256: str,
+    engine_path: str | Path,
+    model_paths: Mapping[str, str | Path] | Sequence[str | Path],
+    params: dict[str, Any],
+    extra: dict[str, Any] | None = None,
+    require_clean_git: bool = True,
+    repo_root: str | Path | None = None,
+    allow_overwrite: bool = False,
+    allow_classical: bool = False,
+) -> Path:
+    out_dir = Path(output_dir)
+    manifest_path = out_dir / MANIFEST_FILENAME
+
+    new_manifest = _build_manifest_payload(
+        kind=kind,
+        preset_name=preset_name,
+        preset_sha256=preset_sha256,
+        config_sha256=config_sha256,
+        engine_path=engine_path,
+        model_paths=model_paths,
+        params=params,
+        extra=extra,
+        require_clean_git=require_clean_git,
+        repo_root=repo_root,
+        allow_classical=allow_classical,
+    )
+
+    with _manifest_lock(out_dir):
+        existing = _validate_existing_dir_state(
+            out_dir,
+            new_manifest,
+            allow_overwrite=allow_overwrite,
+            allow_existing_shards_on_overwrite=False,
+        )
+        if existing is not None:
+            # Preserve initial creation provenance (including any original git_dirty flag)
+            new_manifest["created_at_utc"] = existing.get("created_at_utc", new_manifest["created_at_utc"])
+            new_manifest["git"] = existing.get("git", new_manifest["git"])
+            resume_history = list(existing.get("resume_history", []))
+            resume_history.append(
+                {
+                    "resumed_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "git": git_provenance(repo_root=repo_root, require_clean=require_clean_git),
+                }
+            )
+            new_manifest["resume_history"] = resume_history
+
+        _atomic_write_json(manifest_path, new_manifest)
     return manifest_path
 
 

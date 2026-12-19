@@ -32,6 +32,7 @@ mcts:
     reducedVisitsMin: 100
     reducedVisitsWeight: 0.1
     startPosesProb: 0.50
+    startPosesLoadProb: 1.0
     sidePositionProb: 0.05
     allowResignation: false
     allowEarlyDraw: true

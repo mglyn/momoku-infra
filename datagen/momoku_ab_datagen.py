@@ -25,6 +25,7 @@ import random
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime
@@ -810,11 +811,34 @@ def main():
             f"Pass --overwrite or use a fresh output directory."
         )
 
-    model_paths = [args.official_weight] + ([args.cand_weight] if args.cand_weight else [])
-    # Validate git cleanliness, engine/model presence, and existing manifest compatibility BEFORE probing engines
-    _prov.git_provenance(require_clean=bool(args.preset) and not args.allow_dirty)
-    _prov.sha256_file(args.engine)
-    _prov.collect_model_hashes(model_paths)
+    model_paths: dict[str, str] = {"official": args.official_weight}
+    if args.cand_weight:
+        model_paths["cand"] = args.cand_weight
+
+    manifest_extra = {
+        "openings_dir": os.path.abspath(args.openings_dir),
+        "cand_label": args.cand_label,
+        "workers": args.workers,
+        "seed": args.seed,
+        "preset_overrides": preset_overrides,
+    }
+    req_clean = bool(args.preset) and not args.allow_dirty
+    # Pre-validate git, hashes, existing manifest compatibility, and directory writability BEFORE probing engines
+    _prov.check_run_manifest_compatibility(
+        args.output_dir,
+        kind="ab_datagen",
+        preset_name=preset_name,
+        preset_sha256=preset_sha,
+        config_sha256=ab_config_sha,
+        engine_path=args.engine,
+        model_paths=model_paths,
+        params=tracked_ab_params,
+        extra=manifest_extra,
+        require_clean_git=req_clean,
+        allow_overwrite=args.overwrite,
+        allow_existing_shards_on_overwrite=args.overwrite,
+        allow_classical=args.allow_classical,
+    )
 
     probe_results = {}
     for name, wpath in [("official", args.official_weight)] + ([("cand", args.cand_weight)] if args.cand_weight else []):
@@ -824,7 +848,7 @@ def main():
         )
         probe_results[name] = {
             "weight_path": wpath,
-            "weight_sha256": _file_sha256(wpath),
+            "weight_sha256": _file_sha256(wpath) if os.path.isfile(wpath) else f"classical:{wpath or '<empty>'}",
             "probe": eng.startup_probe,
         }
         eng.close()
@@ -843,15 +867,10 @@ def main():
         engine_path=args.engine,
         model_paths=model_paths,
         params=tracked_ab_params,
-        extra={
-            "openings_dir": os.path.abspath(args.openings_dir),
-            "cand_label": args.cand_label,
-            "workers": args.workers,
-            "seed": args.seed,
-            "preset_overrides": preset_overrides,
-        },
-        require_clean_git=bool(args.preset) and not args.allow_dirty,
+        extra=manifest_extra,
+        require_clean_git=req_clean,
         allow_overwrite=args.overwrite,
+        allow_classical=args.allow_classical,
     )
 
     openings = load_sgf_openings(args.openings_dir)

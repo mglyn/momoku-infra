@@ -17,7 +17,12 @@ CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 missing_deps=()
 command -v cmake >/dev/null 2>&1 || missing_deps+=("cmake")
 command -v g++ >/dev/null 2>&1 || missing_deps+=("g++")
-if [[ ! -x "$CUDA_HOME/bin/nvcc" ]] && ! command -v nvcc >/dev/null 2>&1; then
+NVCC_BIN=""
+if [[ -x "$CUDA_HOME/bin/nvcc" ]]; then
+  NVCC_BIN="$CUDA_HOME/bin/nvcc"
+elif command -v nvcc >/dev/null 2>&1; then
+  NVCC_BIN="$(command -v nvcc)"
+else
   missing_deps+=("nvcc (CUDA_HOME=$CUDA_HOME)")
 fi
 if ! ( (command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libzip) || [[ -f /usr/include/zip.h ]] || [[ -f /usr/local/include/zip.h ]] ); then
@@ -149,11 +154,11 @@ with open(p, "w", encoding="utf-8") as f:
     f.write(src)
 PY
 
-export PATH="$CUDA_HOME/bin:$PATH"
+export PATH="$(dirname "$NVCC_BIN"):$CUDA_HOME/bin:$PATH"
 cmake -S "$KATAGOMO_DIR/cpp" -B "$BUILD_DIR" \
   -DCMAKE_BUILD_TYPE=Release \
   -DUSE_BACKEND=FASTCUDA \
   -DNO_GIT_REVISION=1 \
-  -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc"
+  -DCMAKE_CUDA_COMPILER="$NVCC_BIN"
 cmake --build "$BUILD_DIR" -j "$(nproc)"
 echo "Built KataGomo binary: $BUILD_DIR/katago"

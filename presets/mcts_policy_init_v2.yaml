@@ -1,0 +1,37 @@
+# Frozen Preset for Pure Policy-Init MCTS Selfplay (`selfplay_f15_5090dv2_v2.cfg`)
+#
+# Preserves the documented AGENTS.md workflow for running pure policy-init MCTS
+# selfplay without an external SGF startposes pool while still enforcing
+# fail-closed parameter parity and run_manifest.json provenance stamping.
+
+schema_version: 1
+preset_name: mcts_policy_init_v2
+description: >-
+  Pure policy-init Freestyle 15x15 MCTS selfplay (400v/100v, cheapSearchProb=0.75,
+  maxMovesPerGame=225, no external startPosesFromSgfDir required).
+
+mcts:
+  config: katagomo/configs/selfplay_f15_5090dv2_v2.cfg
+  required_keys:
+    basicRules: FREESTYLE
+    VCNRules: NOVC
+    firstPassWinRules: false
+    bSizes: 15
+    allowRectangleProb: 0.0
+    maxMovesPerGame: 225
+    initGamesWithPolicy: true
+    maxVisits: 400
+    cheapSearchProb: 0.75
+    cheapSearchVisits: 100
+    cheapSearchTargetWeight: 0.0
+    reduceVisits: true
+    reduceVisitsThreshold: 0.92
+    reduceVisitsThresholdLookback: 3
+    reducedVisitsMin: 100
+    reducedVisitsWeight: 0.1
+    sidePositionProb: 0.05
+    allowResignation: false
+    allowEarlyDraw: true
+    earlyDrawThreshold: 0.95
+    earlyDrawConsecTurns: 8
+    earlyDrawProbSelfplay: 0.90
