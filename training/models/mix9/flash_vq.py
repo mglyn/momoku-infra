@@ -442,18 +442,30 @@ def _get_lib(device: torch.device) -> ctypes.CDLL | None:
             return _LIB_CACHE[cc]
         arch = f"sm_{cc[0]}{cc[1]}"
         src_hash = hashlib.sha256(_CUDA_SOURCE.encode("utf-8")).hexdigest()[:12]
-        cache_dir = Path(os.environ.get("MOMOKU_FLASH_VQ_CACHE", Path.home() / ".cache" / "momoku_flash_vq"))
-        so_path = cache_dir / f"libflash_vq_{arch}_{src_hash}.so"
-        if not so_path.is_file():
+        try:
+            env_cache = os.environ.get("MOMOKU_FLASH_VQ_CACHE")
+            cache_dir = Path(env_cache) if env_cache else (Path.home() / ".cache" / "momoku_flash_vq")
+            so_path = cache_dir / f"libflash_vq_{arch}_{src_hash}.so"
+            has_cached_so = so_path.is_file()
+        except (OSError, RuntimeError) as exc:
+            _warn_fallback_once(f"Flash-VQ cache path inaccessible: {exc}")
+            _LIB_CACHE[cc] = None
+            return None
+        if not has_cached_so:
             nvcc = _find_nvcc()
             if nvcc is None:
                 _warn_fallback_once("nvcc not found in MOMOKU_NVCC, CUDA_HOME, PATH, or site-packages/nvidia/cu*")
                 _LIB_CACHE[cc] = None
                 return None
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            cu_path = cache_dir / f"flash_vq_{arch}_{src_hash}.cu"
-            tmp_so = cache_dir / f"libflash_vq_{arch}_{src_hash}.{os.getpid()}.tmp.so"
-            cu_path.write_text(_CUDA_SOURCE, encoding="utf-8")
+            try:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                cu_path = cache_dir / f"flash_vq_{arch}_{src_hash}.cu"
+                tmp_so = cache_dir / f"libflash_vq_{arch}_{src_hash}.{os.getpid()}.tmp.so"
+                cu_path.write_text(_CUDA_SOURCE, encoding="utf-8")
+            except OSError as exc:
+                _warn_fallback_once(f"Flash-VQ cache directory not writable ({cache_dir}): {exc}")
+                _LIB_CACHE[cc] = None
+                return None
             nvcc_cmd = [
                 nvcc,
                 "-shared",

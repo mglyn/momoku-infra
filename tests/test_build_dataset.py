@@ -981,7 +981,10 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
             self.assertEqual(list(work_probe.glob("raw_mcts_b*.bin")), [])
             self.assertEqual(list(work_probe.glob("raw_ab_b*.bin")), [])
 
-            # 5. Same-FS publish uses zero-copy os.link (same inode) and falls back cleanly on EXDEV
+            # 5. Same-FS publish uses zero-copy os.link when allow_hardlink=True, copies when allow_hardlink=False
+            #    (keep_temp=True isolation), and falls back cleanly on EXDEV
+            import errno
+            import os as _os
             pub_a = tdp / "pub_link"
             pub_a.mkdir()
             stg_dir = work_probe / "stage_out"
@@ -990,18 +993,38 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
             bod._publish_staged_with_rollback(
                 stg_dir, pub_a, build_id="linktest", shard_prefix="mix9_ds",
                 expected_shas=exp_shas, audit_payload={"pass": True}, manifest_payload={}, overwrite=False,
+                allow_hardlink=True,
             )
-            self.assertEqual((pub_a / shard_p.name).stat().st_ino, shard_p.stat().st_ino)
+            self.assertEqual(bod.sha256_file(pub_a / shard_p.name), exp_shas[shard_p.name])
+            # Verify samefile on filesystems supporting hardlinks
+            probe_link = tdp / "probe_hl"
+            try:
+                _os.link(str(shard_p), str(probe_link))
+                probe_link.unlink()
+                self.assertTrue(_os.path.samefile(pub_a / shard_p.name, shard_p))
+            except OSError:
+                pass
+
+            pub_iso = tdp / "pub_keep_temp"
+            pub_iso.mkdir()
+            bod._publish_staged_with_rollback(
+                stg_dir, pub_iso, build_id="isotest", shard_prefix="mix9_ds",
+                expected_shas=exp_shas, audit_payload={"pass": True}, manifest_payload={}, overwrite=False,
+                allow_hardlink=False,
+            )
+            self.assertEqual(bod.sha256_file(pub_iso / shard_p.name), exp_shas[shard_p.name])
+            self.assertFalse(_os.path.samefile(pub_iso / shard_p.name, shard_p))
 
             pub_b = tdp / "pub_fallback"
             pub_b.mkdir()
-            with mock.patch.object(bod.os, "link", side_effect=OSError("simulated EXDEV")):
+            with mock.patch.object(bod.os, "link", side_effect=OSError(errno.EXDEV, "simulated EXDEV")):
                 bod._publish_staged_with_rollback(
                     stg_dir, pub_b, build_id="copytest", shard_prefix="mix9_ds",
                     expected_shas=exp_shas, audit_payload={"pass": True}, manifest_payload={}, overwrite=False,
+                    allow_hardlink=True,
                 )
             self.assertEqual(bod.sha256_file(pub_b / shard_p.name), exp_shas[shard_p.name])
-            self.assertNotEqual((pub_b / shard_p.name).stat().st_ino, shard_p.stat().st_ino)
+            self.assertFalse(_os.path.samefile(pub_b / shard_p.name, shard_p))
 
             # 6. audit_dataset_from_disk detects swapped own/opp stone-count parity (own=2, opp=1 at ply=3)
             bad_parity_dir = tdp / "bad_parity"
