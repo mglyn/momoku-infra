@@ -1,0 +1,105 @@
+# Frozen Single-Source-of-Truth Baseline Preset: official_15m_baseline
+#
+# Anchors every layer of the 15x15 Freestyle Gomoku NNUE pipeline to the
+# verified 15M champion (`v9_official_b_15m`, -66.10 +/- 21.93 Elo vs Official
+# at 20+0.1, 0 forfeits) and the pre-drift (`dfffcb1^`) long-endgame datagen
+# standards. Any deviation from these parameters must be an intentional,
+# single-variable ablation rather than a silent script edit.
+
+schema_version: 1
+preset_name: official_15m_baseline
+description: >-
+  Verified 15M official-Rapfi baseline (9/9 ablations locked) with pre-drift
+  long-endgame MCTS (400v/100v, c=0.75, 225-ply) and AB (50k nodes, 150-ply)
+  datagen standards.
+
+mcts:
+  config: katagomo/configs/selfplay_f15_5090dv2_gold.cfg
+  required_keys:
+    basicRules: FREESTYLE
+    VCNRules: NOVC
+    firstPassWinRules: false
+    bSizes: 15
+    allowRectangleProb: 0.0
+    maxMovesPerGame: 225
+    maxVisits: 400
+    cheapSearchProb: 0.75
+    cheapSearchVisits: 100
+    cheapSearchTargetWeight: 0.0
+    reduceVisits: true
+    reduceVisitsThreshold: 0.92
+    reduceVisitsThresholdLookback: 3
+    reducedVisitsMin: 100
+    reducedVisitsWeight: 0.1
+    startPosesProb: 0.50
+    sidePositionProb: 0.05
+    allowResignation: false
+    allowEarlyDraw: true
+    earlyDrawThreshold: 0.95
+    earlyDrawConsecTurns: 8
+    earlyDrawProbSelfplay: 0.75
+
+ab:
+  nodes: 50000
+  hash_mb: 32
+  perturb_prob: 0.10
+  perturb_max_ply: 28
+  perturb_topk: 4
+  perturb_max_top1: 0.80
+  draw_min_ply: 100
+  draw_consec: 8
+  draw_max_cp: 20
+  draw_max_ply: 150
+  draw_grace_max_ply: 185
+  shard_games: 500
+  frac_off_vs_off: 0.55
+  frac_off_vs_cand: 0.35
+
+dataset:
+  total_rows: 15000000
+  mcts_rows: 7500000
+  ab_rows: 7500000
+  ply_lt55_frac: 0.89
+  ply_ge55_frac: 0.11
+  kd_alpha: 0.75
+  ab_cp_temp: 200.0
+  ab_mate_thresh: 20000
+  dynamic_value_lambda: true
+  no_hard_d4_dedup: true
+  hard_mate_override: false
+  ab_bd_policy: strict_empty
+  ab_draw_cap_policy: keep
+  shard_size: 50000
+  seed: 42
+
+train:
+  stage1:
+    model_type: mix9s
+    batch_size: 2048
+    learning_rate: 0.0028
+    weight_decay: 1.0e-7
+    clip_grad_norm: 1.0
+    lr_scheduler_type: step
+    step_size: 10000
+    step_gamma: 0.9
+    iterations: 400000
+    ema_decay: 0.9999
+    value_policy_ratio: 4
+    policy_reg_lambda: 0.001
+    random_seed: 42
+  stage2:
+    model_type: mix9svq
+    batch_size: 8192
+    learning_rate: 0.0007
+    weight_decay: 1.0e-7
+    clip_grad_norm: 1.0
+    lr_scheduler_type: step
+    step_size: 2000
+    step_gamma: 0.9
+    iterations: 40000
+    ema_decay: 0.9999
+    rotation_trick: false
+    value_policy_ratio: 4
+    policy_reg_lambda: 0.001
+    vq_lambda: 1.0
+    random_seed: 42

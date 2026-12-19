@@ -723,8 +723,11 @@ def worker_loop(
         stats_queue.put(("done", wid, total_games, total_plies))
 
 
-def main():
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Multi-worker Momoku Alpha-Beta selfplay datagen")
+    ap.add_argument("--preset", default="", help="Frozen preset name (under presets/) or YAML path; enforces fail-closed parameter & git guards")
+    ap.add_argument("--allow-preset-override", action="store_true", default=False, help="Explicitly permit single-variable override of --preset AB parameters (recorded in run_manifest.json)")
+    ap.add_argument("--allow-dirty", action="store_true", default=False, help="Permit running with a dirty git working tree (recorded in run_manifest.json)")
     ap.add_argument("--engine", required=True)
     ap.add_argument("--openings-dir", required=True)
     ap.add_argument("--official-weight", required=True)
@@ -733,7 +736,7 @@ def main():
     ap.add_argument("--allow-classical", action="store_true", default=False, help="Explicitly permit classical/unweighted eval")
     ap.add_argument("--output-dir", required=True)
     ap.add_argument("--overwrite", action="store_true", default=False, help="Remove existing shards in output-dir before running")
-    ap.add_argument("--workers", type=int, default=60)
+    ap.add_argument("--workers", type=int, default=30)
     ap.add_argument("--frac-off-vs-off", type=float, default=0.55)
     ap.add_argument("--frac-off-vs-cand", type=float, default=0.35)
     ap.add_argument("--nodes", type=int, default=50000)
@@ -743,22 +746,61 @@ def main():
     ap.add_argument("--perturb-max-ply", type=int, default=28)
     ap.add_argument("--perturb-topk", type=int, default=4)
     ap.add_argument("--perturb-max-top1", type=float, default=0.80)
-    ap.add_argument("--draw-min-ply", type=int, default=65)
-    ap.add_argument("--draw-consec", type=int, default=6)
-    ap.add_argument("--draw-max-cp", type=int, default=25)
-    ap.add_argument("--draw-max-ply", type=int, default=95)
-    ap.add_argument("--draw-grace-max-ply", type=int, default=125)
+    ap.add_argument("--draw-min-ply", type=int, default=100)
+    ap.add_argument("--draw-consec", type=int, default=8)
+    ap.add_argument("--draw-max-cp", type=int, default=20)
+    ap.add_argument("--draw-max-ply", type=int, default=150)
+    ap.add_argument("--draw-grace-max-ply", type=int, default=185)
     ap.add_argument("--shard-games", type=int, default=500)
     ap.add_argument("--max-consec-errors", type=int, default=5)
     ap.add_argument("--stop-epoch", type=float, default=0.0, help="Unix timestamp to stop cleanly (0=run forever)")
     ap.add_argument("--max-plies", type=int, default=0, help="Optional global search-ply cap (0=unlimited)")
     ap.add_argument("--seed", type=int, default=20261215)
+    return ap
+
+
+def main():
+    ap = build_arg_parser()
     args = ap.parse_args()
 
     if args.workers <= 0:
         raise ValueError(f"--workers must be > 0, got {args.workers}")
     if args.frac_off_vs_off < 0 or args.frac_off_vs_cand < 0 or (args.frac_off_vs_off + args.frac_off_vs_cand) > 1.0 + 1e-6:
         raise ValueError("frac_off_vs_off + frac_off_vs_cand must be in [0, 1]")
+
+    # Fail-closed preset validation and provenance stamping
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import provenance as _prov
+
+    preset_name = "unmanaged"
+    preset_sha = ""
+    preset_overrides: dict = {}
+    if args.preset:
+        preset_data, _preset_path, preset_sha = _prov.load_preset(args.preset)
+        preset_name = str(preset_data["preset_name"])
+        preset_overrides = _prov.validate_ab_args_against_preset(
+            vars(args), preset_data, allow_override=args.allow_preset_override
+        )
+
+    tracked_ab_params = {
+        "nodes": args.nodes,
+        "hash_mb": args.hash_mb,
+        "perturb_prob": args.perturb_prob,
+        "perturb_max_ply": args.perturb_max_ply,
+        "perturb_topk": args.perturb_topk,
+        "perturb_max_top1": args.perturb_max_top1,
+        "draw_min_ply": args.draw_min_ply,
+        "draw_consec": args.draw_consec,
+        "draw_max_cp": args.draw_max_cp,
+        "draw_max_ply": args.draw_max_ply,
+        "draw_grace_max_ply": args.draw_grace_max_ply,
+        "shard_games": args.shard_games,
+        "frac_off_vs_off": args.frac_off_vs_off,
+        "frac_off_vs_cand": args.frac_off_vs_cand,
+        "record_version": RECORD_VERSION,
+        "allow_classical": args.allow_classical,
+    }
+    ab_config_sha = _prov.sha256_json(tracked_ab_params)
 
     os.makedirs(args.output_dir, exist_ok=True)
     existing = sorted(glob.glob(os.path.join(args.output_dir, "w*_s*.jsonl.gz")))
@@ -767,6 +809,12 @@ def main():
             f"Output directory {args.output_dir} already contains {len(existing)} shard(s). "
             f"Pass --overwrite or use a fresh output directory."
         )
+
+    model_paths = [args.official_weight] + ([args.cand_weight] if args.cand_weight else [])
+    # Validate git cleanliness, engine/model presence, and existing manifest compatibility BEFORE probing engines
+    _prov.git_provenance(require_clean=bool(args.preset) and not args.allow_dirty)
+    _prov.sha256_file(args.engine)
+    _prov.collect_model_hashes(model_paths)
 
     probe_results = {}
     for name, wpath in [("official", args.official_weight)] + ([("cand", args.cand_weight)] if args.cand_weight else []):
@@ -781,10 +829,30 @@ def main():
         }
         eng.close()
 
-    # Only clear stale shards AFTER startup probes pass
+    # Only clear stale shards and stamp run_manifest.json AFTER startup probes pass
     if existing and args.overwrite:
         for old_f in existing:
             os.remove(old_f)
+
+    _prov.write_run_manifest(
+        args.output_dir,
+        kind="ab_datagen",
+        preset_name=preset_name,
+        preset_sha256=preset_sha,
+        config_sha256=ab_config_sha,
+        engine_path=args.engine,
+        model_paths=model_paths,
+        params=tracked_ab_params,
+        extra={
+            "openings_dir": os.path.abspath(args.openings_dir),
+            "cand_label": args.cand_label,
+            "workers": args.workers,
+            "seed": args.seed,
+            "preset_overrides": preset_overrides,
+        },
+        require_clean_git=bool(args.preset) and not args.allow_dirty,
+        allow_overwrite=args.overwrite,
+    )
 
     openings = load_sgf_openings(args.openings_dir)
     print(f"[{datetime.now().strftime('%F %T')}] Loaded {len(openings):,} openings from {args.openings_dir}", flush=True)

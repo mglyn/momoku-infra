@@ -13,6 +13,25 @@ GPU_ARCH="${GPU_ARCH:-sm_120a}"
 BUILD_DIR="${BUILD_DIR:-$KATAGOMO_DIR/build_fastcuda_${GPU_ARCH}}"
 CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 
+# Fail-fast build dependency preflight (catches missing libzip-dev / zlib1g-dev / nvcc before compiling)
+missing_deps=()
+command -v cmake >/dev/null 2>&1 || missing_deps+=("cmake")
+command -v g++ >/dev/null 2>&1 || missing_deps+=("g++")
+if [[ ! -x "$CUDA_HOME/bin/nvcc" ]] && ! command -v nvcc >/dev/null 2>&1; then
+  missing_deps+=("nvcc (CUDA_HOME=$CUDA_HOME)")
+fi
+if ! ( (command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libzip) || [[ -f /usr/include/zip.h ]] || [[ -f /usr/local/include/zip.h ]] ); then
+  missing_deps+=("libzip-dev (zip.h)")
+fi
+if ! ( (command -v pkg-config >/dev/null 2>&1 && pkg-config --exists zlib) || [[ -f /usr/include/zlib.h ]] || [[ -f /usr/local/include/zlib.h ]] ); then
+  missing_deps+=("zlib1g-dev (zlib.h)")
+fi
+if [[ ${#missing_deps[@]} -gt 0 ]]; then
+  echo "ERROR: Missing required KataGomo build dependencies: ${missing_deps[*]}" >&2
+  echo "Install on Ubuntu/Debian with: apt-get update && apt-get install -y cmake g++ libzip-dev zlib1g-dev" >&2
+  exit 1
+fi
+
 if [ ! -d "$KATAGOMO_DIR/.git" ]; then
   git clone https://github.com/hzyhhzy/KataGomo.git "$KATAGOMO_DIR"
 fi
