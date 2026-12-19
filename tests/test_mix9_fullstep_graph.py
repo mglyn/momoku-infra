@@ -305,6 +305,41 @@ class Mix9FullStepCpuTests(unittest.TestCase):
         }
         self.assertNotIn("fullstep_runner", referenced)
 
+    def test_eval_forward_model_bypasses_reduce_overhead_when_fullstep_active(self):
+        from trainer.supervised import SupervisedTrainer
+
+        class _StubTrainer:
+            _eval_forward_model = SupervisedTrainer._eval_forward_model
+
+            def __init__(self, active: bool):
+                self.model = "compiled_reduce_overhead_model"
+                self._train_forward_model = "unwrapped_train_model"
+                self._fullstep_active = active
+
+        self.assertEqual(_StubTrainer(False)._eval_forward_model(), "compiled_reduce_overhead_model")
+        self.assertEqual(_StubTrainer(True)._eval_forward_model(), "unwrapped_train_model")
+
+    def test_pause_and_resume_restore_orig_rotate_to(self):
+        from trainer.fullstep_graph import FullStepGraphRunner
+
+        runner = object.__new__(FullStepGraphRunner)
+        orig_fn = lambda *a, **kw: "orig"
+        compiled_fn = lambda *a, **kw: "compiled"
+        runner.unwrapped_model = SimpleNamespace(_line_table=SimpleNamespace(_fullstep_ctx="ctx"), _rotate_to=compiled_fn)
+        runner._orig_rotate_to = orig_fn
+        runner._fullstep_ctx = "ctx"
+        runner._opt_plan = None
+        runner.device = torch.device("cpu")
+
+        runner.pause_for_eager()
+        self.assertIs(runner.unwrapped_model._rotate_to, orig_fn)
+        self.assertIsNone(runner.unwrapped_model._line_table._fullstep_ctx)
+
+        runner.unwrapped_model._rotate_to = compiled_fn
+        runner.resume_from_eager()
+        self.assertIs(runner.unwrapped_model._rotate_to, orig_fn)
+        self.assertEqual(runner.unwrapped_model._line_table._fullstep_ctx, "ctx")
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA GPU required for FullStepGraph GPU tests")
 class Mix9FullStepGpuParityTests(unittest.TestCase):

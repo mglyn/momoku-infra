@@ -37,6 +37,8 @@ PARITY_HASH_FILES = (
     ROOT / "training/trainer/model/mixnet_vq.py",
     ROOT / "training/trainer/model/vq.py",
     ROOT / "training/trainer/model/ops/vector_quantization.py",
+    ROOT / "training/trainer/trainer/fullstep_graph.py",
+    ROOT / "training/trainer/trainer/supervised.py",
 )
 
 
@@ -51,11 +53,66 @@ def code_fingerprint() -> str:
     return h.hexdigest()
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def validate_dataset_audit(train_dir: Path, *, verify_hashes: bool = True) -> list[str]:
+    """Verify a training dataset directory carries a passing audit.json matching on-disk `.npz` shards."""
+    errors: list[str] = []
+    if not train_dir.is_dir():
+        return [f"Training dataset directory does not exist: {train_dir}"]
+    audit_path = train_dir / "audit.json"
+    if not audit_path.is_file():
+        return [
+            f"Missing dataset audit stamp {audit_path}. Build via datagen/build_dataset.py "
+            f"or omit --require-dataset-audit for legacy unaudited directories."
+        ]
+    try:
+        data = json.loads(audit_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f"Unreadable dataset audit {audit_path}: {exc}"]
+    if data.get("pass") is not True:
+        errors.append(
+            f"Dataset audit {audit_path} did not pass (pass={data.get('pass')!r}, violations={data.get('violations')})."
+        )
+    shard_shas = data.get("shard_sha256s")
+    if not isinstance(shard_shas, Mapping) or not shard_shas:
+        errors.append(f"Dataset audit {audit_path} is missing non-empty 'shard_sha256s'.")
+        return errors
+
+    actual_files = sorted(p for p in train_dir.rglob("*.npz") if p.is_file())
+    actual_rel = [p.relative_to(train_dir).as_posix() for p in actual_files]
+    nested = [rn for rn in actual_rel if "/" in rn]
+    if nested:
+        errors.append(f"Unexpected nested .npz shard(s) under {train_dir}: {nested[:4]}")
+    if set(actual_rel) != set(shard_shas.keys()):
+        extra = sorted(set(actual_rel) - set(shard_shas.keys()))
+        missing = sorted(set(shard_shas.keys()) - set(actual_rel))
+        errors.append(
+            f"Dataset shard set in {train_dir} differs from {audit_path}: extra={extra[:4]}, missing={missing[:4]}"
+        )
+    elif verify_hashes:
+        for sp, rel in zip(actual_files, actual_rel):
+            if _sha256_file(sp) != shard_shas[rel]:
+                errors.append(f"SHA-256 mismatch on training shard {sp} vs {audit_path}")
+                break
+    return errors
+
+
 def validate_parity_stamp(
     stamp_path: Path,
     expected_batch_size: int | None = None,
     expected_code_sha256: str | None = None,
     expected_batch_sizes: Sequence[int] | None = None,
+    expected_stage_batch_sizes: Mapping[str, int] | None = None,
 ) -> list[str]:
     """Return fatal errors if a GPU parity stamp is missing, failed, or stale."""
     errors: list[str] = []
@@ -76,16 +133,33 @@ def validate_parity_stamp(
             f"Stale GPU parity stamp {stamp_path}: code_sha256={data.get('code_sha256')!r} != "
             f"current {expected_sha!r}. Re-run verify-parity after editing Mix9 trainer or LineTable kernels."
         )
+    # Prefer exact per-stage matching when the stamp records `stage_batch_sizes` (prevents cross-stage BS reuse).
+    recorded_stages = data.get("stage_batch_sizes")
+    if isinstance(recorded_stages, Mapping) and expected_stage_batch_sizes:
+        stage_mismatches: list[str] = []
+        for stage_key, exp_bs in expected_stage_batch_sizes.items():
+            got_bs = recorded_stages.get(stage_key)
+            if type(got_bs) is not int or got_bs != int(exp_bs):
+                stage_mismatches.append(f"{stage_key}: stamp={got_bs!r} != configured={int(exp_bs)}")
+        if stage_mismatches:
+            errors.append(
+                f"GPU parity stamp stage_batch_sizes mismatch ({'; '.join(stage_mismatches)}). "
+                f"Re-run verify-parity matching the configured stage batch sizes."
+            )
+        return errors
+
     req_sizes: list[int] = []
     if expected_batch_sizes is not None:
         req_sizes.extend(dict.fromkeys(int(bs) for bs in expected_batch_sizes))
     elif expected_batch_size is not None:
         req_sizes.append(int(expected_batch_size))
+    elif expected_stage_batch_sizes:
+        req_sizes.extend(dict.fromkeys(int(bs) for bs in expected_stage_batch_sizes.values()))
     if req_sizes:
         recorded_list = data.get("batch_sizes")
-        if isinstance(recorded_list, list) and all(isinstance(x, int) for x in recorded_list):
+        if isinstance(recorded_list, list) and all(type(x) is int for x in recorded_list):
             covered = set(recorded_list)
-        elif isinstance(data.get("batch_size"), int):
+        elif type(data.get("batch_size")) is int:
             covered = {int(data["batch_size"])}
         else:
             covered = set()
@@ -214,6 +288,19 @@ def _parse_torch_major_minor(version_str: str) -> tuple[int, int] | None:
     return int(m.group(1)), int(m.group(2))
 
 
+def _paths_overlap_tree(p1: Path, p2: Path) -> bool:
+    """Return True if p1 and p2 are identical or one is an ancestor of the other (since loader uses os.walk)."""
+    r1 = os.path.normcase(os.path.realpath(str(p1)))
+    r2 = os.path.normcase(os.path.realpath(str(p2)))
+    if r1 == r2:
+        return True
+    try:
+        common = os.path.commonpath([r1, r2])
+    except ValueError:
+        return False
+    return common == r1 or common == r2
+
+
 def _check_paths_safety(cfg: Mapping, stage_label: str, safety_errors: list[str],
                         check_shards_exist: bool) -> None:
     train_datas = list(cfg.get("train_datas") or [])
@@ -221,11 +308,15 @@ def _check_paths_safety(cfg: Mapping, stage_label: str, safety_errors: list[str]
     if not train_datas:
         safety_errors.append(f"[{stage_label}] train_datas must be non-empty.")
 
-    norm_train = {os.path.normcase(os.path.normpath(str(p))) for p in train_datas}
-    norm_val = {os.path.normcase(os.path.normpath(str(p))) for p in val_datas}
-    overlap = sorted(norm_train & norm_val)
-    if overlap:
-        safety_errors.append(f"[{stage_label}] train_datas and val_datas overlap: {overlap}")
+    overlaps: list[str] = []
+    for td in train_datas:
+        for vd in val_datas:
+            if _paths_overlap_tree(Path(str(td)), Path(str(vd))):
+                overlaps.append(f"{td} <-> {vd}")
+    if overlaps:
+        safety_errors.append(
+            f"[{stage_label}] train_datas and val_datas overlap (identical or nested directory tree): {overlaps}"
+        )
 
     for path_str in train_datas + val_datas:
         lower = str(path_str).lower()
@@ -437,6 +528,8 @@ def validate_training_plan(
     gpu_info: Mapping | None = None,
     meminfo_gib: Mapping[str, float] | None = None,
     parity_stamp: Path | None = None,
+    require_dataset_audit: bool = False,
+    verify_dataset_hashes: bool = True,
     allow_inefficient: bool = False,
 ) -> list[str]:
     """Validate configs, launch env, GPU hardware, and Linux MemFree.
@@ -551,12 +644,29 @@ def validate_training_plan(
                     )
 
     if parity_stamp is not None:
+        stage_bs_map: dict[str, int] = {}
+        if isinstance(s1_bs, int):
+            stage_bs_map["stage1"] = s1_bs
+        if not stage1_only and isinstance(s2_bs, int):
+            stage_bs_map["stage2"] = s2_bs
         safety_errors.extend(
             validate_parity_stamp(
                 parity_stamp,
                 expected_batch_sizes=active_bs_list if active_bs_list else None,
+                expected_stage_batch_sizes=stage_bs_map if stage_bs_map else None,
             )
         )
+
+    if require_dataset_audit:
+        checked_dirs: set[str] = set()
+        for td in list(stage1_cfg.get("train_datas") or []) + (
+            list((stage2_cfg or {}).get("train_datas") or []) if not stage1_only else []
+        ):
+            norm = os.path.normcase(os.path.normpath(str(td)))
+            if norm in checked_dirs:
+                continue
+            checked_dirs.add(norm)
+            safety_errors.extend(validate_dataset_audit(Path(td), verify_hashes=verify_dataset_hashes))
 
     # Hardware validation (when live CUDA info is supplied)
     if gpu_info is not None:
@@ -650,12 +760,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--check-shards", action="store_true")
     p.add_argument("--skip-hardware", action="store_true")
     p.add_argument("--parity-stamp", type=Path, help="Require a matching passed GPU parity gate stamp JSON")
+    p.add_argument("--require-dataset-audit", action="store_true", help="Require passing audit.json & SHA-256 match in train_datas")
     p.add_argument("--allow-inefficient", action="store_true")
     args = p.parse_args(argv)
 
     env = os.environ
     stage1_only = args.stage1_only or env.get("STAGE1_ONLY") == "1"
     allow_inefficient = args.allow_inefficient or env.get("MOMOKU_ALLOW_INEFFICIENT") == "1"
+    require_dataset_audit = args.require_dataset_audit or env.get("MOMOKU_REQUIRE_DATASET_AUDIT") == "1"
     profile = args.profile or env.get("MOMOKU_GPU_PROFILE") or None
     skip_hw = args.skip_hardware or env.get("MOMOKU_SKIP_HARDWARE_CHECK") == "1"
     parity_stamp = args.parity_stamp or (Path(env["MOMOKU_PARITY_STAMP"]) if env.get("MOMOKU_PARITY_STAMP") else None)
@@ -676,6 +788,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             gpu_info=gpu_info,
             meminfo_gib=meminfo,
             parity_stamp=parity_stamp,
+            require_dataset_audit=require_dataset_audit,
             allow_inefficient=allow_inefficient,
         )
     except PreflightError as exc:

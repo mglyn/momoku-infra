@@ -152,6 +152,12 @@ class SupervisedTrainer(BaseTrainer):
         """Run the fused (compiled) forward+loss and return (loss, loss_dict, aux_dict)."""
         return self._compiled_train_forward(data, kd_results)
 
+    def _eval_forward_model(self):
+        """Use unwrapped model when FullStepGraph is active to avoid CUDAGraphTrees pool conflicts."""
+        if getattr(self, "_fullstep_active", False) and hasattr(self, "_train_forward_model"):
+            return self._train_forward_model
+        return self.model
+
     def validate_step(self, data, **kwargs):
         """Eval-mode forward pass with optional KD teacher. Returns (loss_dict, aux_dict)."""
         kd_results = None
@@ -159,7 +165,7 @@ class SupervisedTrainer(BaseTrainer):
             with nullcontext() if self.kd_disable_amp else self.accelerator.autocast():
                 kd_results = self.kd_model(data)
         with self.accelerator.autocast():
-            results = self.model(data)
+            results = self._eval_forward_model()(data)
             loss_dict, aux_dict = compute_supervised_loss_statistics(
                 self.loss_type, data, results, kd_results, **self._loss_kwargs
             )
@@ -168,5 +174,5 @@ class SupervisedTrainer(BaseTrainer):
     def test_step(self, data, **kwargs):
         """Compute supervised metrics for one test batch."""
         with self.accelerator.autocast():
-            results = self.model(data)
+            results = self._eval_forward_model()(data)
         return compute_supervised_metric_statistics(data, results, **kwargs)

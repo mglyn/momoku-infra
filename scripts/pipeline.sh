@@ -40,29 +40,38 @@ Stage 1 — Environment (Python 3.12 + torch==2.14.0+cu132 + triton 3.8.0, no py
   doctor
       Print Python/PyTorch/CUDA/Triton/GPU/MemFree/extension health check.
 
-Stage 2 — KataGomo Selfplay Datagen & Cleaning
+Stage 2 — Datagen, Teacher Labeling, & Dataset Build (Independent Stages)
   katagomo-build [sm_120a]
       Clone pinned KataGomo, apply SM 12.0 FASTCUDA & streaming evalraw patches, and compile katago binary.
       Env: KATAGOMO_DIR (default: $PWD/KataGomo), CUDA_HOME (default: /usr/local/cuda).
   selfplay
-      Launch FlashKataGomo MCTS selfplay (400v/100v Freestyle 15x15).
+      Launch FlashKataGomo MCTS selfplay (verified defaults: 400v/100v, cheapSearchProb=0.75, 225-ply).
       Required env: KATAGO_BIN, MODELS_DIR, OUTPUT_DIR
       Optional env: SELFPLAY_CFG (default: katagomo/configs/selfplay_f15_5090dv2_gold.cfg),
-                    DURATION_SECONDS, MAX_GAMES_TOTAL, USE_CANHAZGPU=1, GPUS=1, TIMEOUT=355m.
+                    STARTPOSES_DIR, DURATION_SECONDS, MAX_GAMES_TOTAL, USE_CANHAZGPU=1, GPUS=1, TIMEOUT=355m.
+  ab-datagen [args...]
+      Run Momoku Alpha-Beta selfplay (datagen/momoku_ab_datagen.py, verified defaults: 50k nodes, 150-ply).
+      Can run on any CPU host; outputs compact .jsonl.gz shards (~5.5 MB per 1M rows).
+  label-stream [args...]
+      Run streaming b24 teacher labeling on GPU (datagen/label_teacher_stream.py).
+  build-dataset --config <cfg.yaml> [extra args...]
+      Build an audited training dataset via datagen/build_dataset.py (no global hard D4 dedup,
+      dynamic AB value lambda, 8-sym teacher KD, zero holdout leakage, reload-from-disk audit.json).
+  audit-dataset --dir <dataset_dir> [extra args...]
+      Re-run independent reload-from-disk cryptographic & invariant audit via datagen/build_dataset.py audit.
   clean <raw_npz_dir> <clean_out_dir> [--source-stage raw_mcts|already_blended|kd_blended]
-      Run D4 canonical dedup, draw cap, and policy quantization via clean_npz.py,
-      then print dataset stats via audit_npz.py.
+      Legacy single-directory NPZ cleaner (clean_npz.py + audit_npz.py).
   unify --config <manifest.yaml|json> [extra unify_dataset.py args...]
-      Run the two-pass unified dataset cleaning, harmonization, D4 dedup,
-      holdout leakage exclusion, and audit pipeline via datagen/unify_dataset.py.
+      Legacy D4-dedup dataset harmonizer (datagen/unify_dataset.py).
 
 Stage 3 — Mix9s -> Mix9sVQ Training & Export (RTX 5090 / RTX 5090 D v2)
   parity <5090|5090dv2> [extra verify-parity args...]
-      Run zero-KeOps GPU numerical parity gate (Triton ops + 85k chunked VQ + S1 + S2)
+      Run zero-KeOps GPU numerical parity gate (default S1 BS=2048, S2 BS=8192)
       and write training/trainer/.mix9_parity_ok.json.
   train <5090|5090dv2> <data_dir> <output_dir> [full|pilot] [extra train args...]
-      Run preflight, Stage 1 Mix9s, Stage 2 Mix9sVQ (chunked Triton VQ), and export
-      <output_dir>/model.bin.lz4 (+ model.sha256).
+      Run preflight, Stage 1 Mix9s (default BS=2048, 400k, lr=0.001, step, ema=0.9999),
+      Stage 2 Mix9sVQ (default BS=8192, 40k, lr=0.001, step, ema=0.9999, rot=false),
+      and export <output_dir>/model.bin.lz4 (+ model.sha256).
       On shared canhazgpu hosts (e.g. 5090dv2), wrap with:
         gpu run -g 1 -n mix9-run -- bash scripts/pipeline.sh train 5090dv2 <data> <out> full
 
@@ -141,6 +150,28 @@ PY
     else
       exec bash "$REPO_ROOT/katagomo/scripts/run_selfplay.sh"
     fi
+    ;;
+
+  ab-datagen)
+    PY="$(resolve_python)"
+    exec "$PY" "$REPO_ROOT/datagen/momoku_ab_datagen.py" "$@"
+    ;;
+
+  label-stream)
+    PY="$(resolve_python)"
+    exec "$PY" "$REPO_ROOT/datagen/label_teacher_stream.py" "$@"
+    ;;
+
+  build-dataset)
+    PY="$(resolve_python)"
+    exec env PYTHONPATH="$REPO_ROOT:$REPO_ROOT/datagen:$REPO_ROOT/katagomo/scripts${PYTHONPATH:+:${PYTHONPATH}}" \
+      "$PY" "$REPO_ROOT/datagen/build_dataset.py" build "$@"
+    ;;
+
+  audit-dataset)
+    PY="$(resolve_python)"
+    exec env PYTHONPATH="$REPO_ROOT:$REPO_ROOT/datagen:$REPO_ROOT/katagomo/scripts${PYTHONPATH:+:${PYTHONPATH}}" \
+      "$PY" "$REPO_ROOT/datagen/build_dataset.py" audit "$@"
     ;;
 
   clean)

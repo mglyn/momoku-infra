@@ -1,192 +1,163 @@
-# momoku-infra Agent Guide (Env → KataGomo Datagen → Mix9 Trainer)
+# momoku-infra Guide (Modular Stage-by-Stage NNUE Training Pipeline)
 
-Single-page operational guide for coding agents and contributors running the 15×15 Freestyle Gomoku NNUE pipeline on **RTX 5090 (32 GiB)** and **RTX 5090 D v2 (24 GiB)**.
+End-to-end 15×15 Freestyle Gomoku NNUE pipeline for **Mix9s / Mix9sVQ** on **RTX 5090 (32 GiB)** and **RTX 5090 D v2 (24 GiB)** (with optional CPU workers for Alpha-Beta selfplay).
+
+Every stage is an **independent script with its verified best defaults baked directly into the code & config** (single source of truth). `scripts/pipeline.sh` is a thin convenience wrapper over each stage.
 
 ---
 
-## 0. Unified Software Stack (Aligned with `vLLM main`)
+## 0. Development & Experiment Discipline
 
-Both `5090` and `5090dv2` run the **exact same isolated stack** (aligned with `vllm-project/vllm` `main` / `v0.35.0`):
+1. **Defaults are the single source of truth**: Every production run uses the repository's default parameters out of the box (no hidden one-off scripts or silent parameter edits).
+2. **One variable per ablation**: To test an idea, start from the default stage command and override **one** CLI flag or config field at a time (e.g., `--nodes 100000`, `--kd-alpha 0.65`, `--ema-decay 0.9995`).
+3. **Promote winners via PR**: Once a single-variable change is verified stronger in held-out evaluation, open a clean PR updating the default parameter in code/config and documenting the rationale.
+
+---
+
+## 1. Unified Software Stack (Aligned with `vLLM main`)
+
+Both `5090` and `5090dv2` run the exact same isolated stack:
 
 | Component | Pinned Version | Notes |
 |---|---|---|
 | **Python** | `3.12` (`>=3.11,<3.15`) | Isolated venv — **never** use `--system-site-packages` |
 | **PyTorch** | `torch==2.14.0+cu132` | From `https://download.pytorch.org/whl/cu132` (includes `cuda-toolkit==13.2.1`) |
 | **Triton** | `3.8.0` | Bundled with `torch==2.14.0+cu132`; powers fused LineTable & chunked Triton VQ |
-| **NVIDIA Driver** | `>= 595` (max CUDA `>= 13.2`) | Both `5090` (`595.71.05`, max 13.2) and `5090dv2` (`615.65.06`, max 13.4) verified |
-| **PyKeOps** | **Not required** | Both profiles use SM80+ CUDA PTX `Flash-VQ` (with chunked Triton VQ fallback; 0 KeOps calls) |
+| **NVIDIA Driver** | `>= 595` (max CUDA `>= 13.2`) | Verified on RTX 5090 & RTX 5090 D v2 |
+| **PyKeOps** | **Not required** | Uses SM80+ CUDA PTX `Flash-VQ` (with chunked Triton VQ fallback) |
 
 ---
 
-## 1. Quickstart: 3-Step End-to-End Commands
+## 2. Stage-by-Stage Pipeline
 
-Everything is wrapped in one entry point: [`scripts/pipeline.sh`](scripts/pipeline.sh) (`bash scripts/pipeline.sh --help`).
+Each stage can be run independently on the most suitable machine (GPU for MCTS / b24 labeling / Mix9 training; CPU hosts for AB selfplay).
 
-### Step 1 — 装环境 (Install Unified Environment)
+### Stage 0 — Install Environment (or Bake a Reusable Cloud / AutoDL Image)
 
 ```bash
-# Standard Linux / WSL2 (installs isolated venv into training/trainer/.venv + compiles C++ ext)
+# Standard Linux / WSL2 (installs isolated venv into training/trainer/.venv + compiles C++ extensions)
 bash scripts/pipeline.sh env
 bash scripts/pipeline.sh doctor
-
-# Optional PyTorch / PyPI mirror overrides (useful in bandwidth-restricted regions):
-PYTORCH_INDEX_URL=https://download.pytorch.org/whl/cu132 \
-PIP_INDEX_URL=https://pypi.org/simple \
-bash scripts/pipeline.sh env
 ```
 
-> **Reusable Container / Cloud VM Image Tip**: Many cloud GPU platforms only snapshot the root filesystem `/` when saving a custom image (excluding mounted data volumes). To bake the unified environment into a reusable image:
+> **Reusable Container / Cloud VM Image (e.g. AutoDL)**:
+> Cloud GPU platforms typically snapshot only the root filesystem `/` (excluding mounted data volumes). To bake a clean reusable image:
 > ```bash
 > PIP_NO_CACHE_DIR=1 VENV_DIR=/opt/momoku-venv bash scripts/setup_env.sh --recreate
 > ln -sfn /opt/momoku-venv training/trainer/.venv
 > rm -rf ~/.cache/pip ~/.cache/uv /tmp/*
 > ```
-> Keep datasets, checkpoints, SSH private keys, and API tokens **out of `/`**. On a new VM booted from that image, clone `momoku-infra` onto your data volume, symlink `training/trainer/.venv -> /opt/momoku-venv`, and run `/opt/momoku-venv/bin/python -m training.models.mix9 prepare --build-ext` (~5 s).
+> Keep datasets, checkpoints, SSH private keys, and tokens **out of `/`**. On a new instance booted from that image, clone `momoku-infra` onto your data volume, symlink `training/trainer/.venv -> /opt/momoku-venv`, and run `/opt/momoku-venv/bin/python -m training.models.mix9 prepare --build-ext` (~5 s).
 
 ---
 
-### Step 2 — KataGomo 造数据 (Build, Selfplay, Clean & Audit)
+### Stage 1 — MCTS Selfplay (GPU: RTX 5090 / 5090 D v2)
 
-#### 2a. Compile FlashKataGomo (`sm_120a` for RTX 5090 / 5090 D v2)
+Verified defaults (`katagomo/configs/selfplay_f15_5090dv2_gold.cfg`): `400v` full / `100v` cheap (`cheapSearchProb=0.75`), `maxMovesPerGame=225`, `earlyDrawThreshold=0.95` / `8` turns / `0.75` prob, `50%` SGF pool + `50%` policy-init.
 
 ```bash
+# 1a. Build FlashKataGomo (SM 12.0)
 CUDA_HOME=/usr/local/cuda KATAGOMO_DIR=/path/to/KataGomo \
   bash scripts/pipeline.sh katagomo-build sm_120a
-# Produces: $KATAGOMO_DIR/build_fastcuda_sm_120a/katago
-```
 
-#### 2b. (Optional) Generate 100k NN-Balanced Freestyle Opening SGF Pool
-
-```bash
-PY=training/trainer/.venv/bin/python
-"$PY" katagomo/scripts/build_balanced_swap1_pool.py \
+# 1b. (Optional) Generate NN-balanced Freestyle opening SGF pool (strictly excluding eval books)
+training/trainer/.venv/bin/python katagomo/scripts/build_balanced_swap1_pool.py \
   --katago "$KATAGOMO_DIR/build_fastcuda_sm_120a/katago" \
   --model /path/to/teacher_b24.bin.gz \
-  --output-dir /path/to/startposes_gold_superset_100k \
+  --output-dir /path/to/startposes_pool \
   --exclude-json /path/to/momoku/bench/openings/stc_tune_256.json \
                  /path/to/momoku/bench/openings/ltc_validate_256.json
-```
 
-Update `startPosesFromSgfDir` in a copy of [`katagomo/configs/selfplay_f15_5090dv2_gold.cfg`](katagomo/configs/selfplay_f15_5090dv2_gold.cfg) (or use [`selfplay_f15_5090dv2_v2.cfg`](katagomo/configs/selfplay_f15_5090dv2_v2.cfg) for pure policy-init selfplay without SGF startposes).
-
-#### 2c. Run FlashKataGomo MCTS Selfplay (400v/100v)
-
-```bash
-# Dedicated GPU (e.g. RTX 5090)
+# 1c. Run MCTS selfplay (dedicated GPU)
 KATAGO_BIN="$KATAGOMO_DIR/build_fastcuda_sm_120a/katago" \
-SELFPLAY_CFG=/path/to/selfplay_f15_5090dv2_gold.cfg \
+STARTPOSES_DIR=/path/to/startposes_pool \
 MODELS_DIR=/path/to/models_dir \
-OUTPUT_DIR=/path/to/raw_selfplay_out \
+OUTPUT_DIR=/path/to/raw_mcts_out \
 DURATION_SECONDS=36000 \
   bash scripts/pipeline.sh selfplay
 
-# Shared GPU managed by canhazgpu (e.g. RTX 5090 D v2)
-USE_CANHAZGPU=1 GPUS=1 TIMEOUT=355m \
-KATAGO_BIN="$KATAGOMO_DIR/build_fastcuda_sm_120a/katago" \
-SELFPLAY_CFG=/path/to/selfplay_f15_5090dv2_gold.cfg \
-MODELS_DIR=/path/to/models_dir \
-OUTPUT_DIR=/path/to/raw_selfplay_out \
-DURATION_SECONDS=21000 \
-  bash scripts/pipeline.sh selfplay
+# Shared GPU managed by canhazgpu (e.g. RTX 5090 D v2): add USE_CANHAZGPU=1 GPUS=1 TIMEOUT=355m
 ```
-
-#### 2d. Clean & Audit Raw `.npz` Shards
-
-```bash
-# D4 canonical dedup + draw cap (<=35%) + TD4/TD0 MCTS soft value blend + policy quantization + audit
-bash scripts/pipeline.sh clean /path/to/raw_selfplay_out/tdata /path/to/clean_mcts/train --source-stage raw_mcts
-bash scripts/pipeline.sh clean /path/to/raw_selfplay_out/vdata /path/to/clean_mcts/val   --source-stage raw_mcts
-```
-
-#### 2e. Optional: Alpha-Beta + Teacher KD Data Branch
-
-1. **AB Selfplay (CPU cluster)**: `python3 datagen/momoku_ab_datagen.py --help` (generates `.jsonl.gz` using Momoku NNUE; cap CPU workers `<= physical_cores`).
-2. **KataGomo Relabeling (GPU)**: `python3 datagen/relabel_ab_to_npz.py --help` (converts `.jsonl.gz` → `.npz` with D4 dedup & holdout exclusion).
-3. **Teacher KD Blending**: `python3 datagen/blend_teacher_npz.py --help` (content-addressed teacher cache blending).
-4. **Deterministic Scaling Subsets**: `python3 datagen/scale_subsets.py --data <v7_root> --output <subsets_root> --seed 20261216` (creates nested `quarter` / `half` arms sharing `vdata_mcts` / `vdata_ab`).
 
 ---
 
-### Step 3 — Mix9 / Mix9sVQ 训练与导出 (Parity Gate → S1 → S2 → `.bin.lz4`)
+### Stage 2 — Alpha-Beta Selfplay (CPU Cluster or Local CPU)
 
-Both profiles run the **exact same unified compute & data path** (`BS=4096`, `dataset_type=gpu_katago_tensor` with Triton unpack+D4 symmetry & automatic VRAM/Pinned-RAM tiering, `fused=1`, `graph=1` via TorchInductor `CUDAGraphTrees` `_CompiledDualTower`, GPU Triton 11-cell `line_encoding`, `dynamo=inductor/reduce-overhead`, `vq=flash` with automatic chunked-Triton fallback):
-
-| Profile | GPU & VRAM | Data / LineTable / VQ | Verified `torch 2.14.0+cu132` Full-Dataset (`DS-v7`, 263 shards) Throughput (`BS=4096`) |
-|---|---|---|---|
-| `5090` | RTX 5090 (32 GiB) | `gpu_katago_tensor` (`0.069 ms/b`, `6.26 GiB` VRAM) + `graph-fused` + `flash` VQ | S1 **`66.8–67.3 it/s`** (`274k–276k/s`, `14.9 ms/st`) · S2 **`41.3–41.5 it/s`** (`170k/s`, `98–99%` GPU, `475W`) |
-| `5090dv2` | RTX 5090 D v2 (24 GiB) | `gpu_katago_tensor` (auto VRAM / Pinned-RAM tier) + `graph-fused` + `flash` VQ | S1 **`53.0–56.5+ it/s`** · S2 **`30.9–32.2+ it/s`** |
-
-Full `v7`-exposure two-stage run (`48k` S1 + `14k` S2 + EMA validation + export): **`~19–20 min`** end-to-end on 1× RTX 5090 (`~11.9 min` S1 + `~5.6 min` S2 + validation/export).
-
-#### 3a. Run Zero-KeOps GPU Parity Gate (Once After Code Changes)
+Verified defaults (`datagen/momoku_ab_datagen.py`): `50,000` nodes/move, `perturb_prob=0.10` (`ply < 28`), `draw_min_ply=100`, `draw_consec=8`, `draw_max_cp=20`, `draw_max_ply=150`, `draw_grace_max_ply=185`. Produces compact `.jsonl.gz` shards (~5.5 MB per 1M positions).
 
 ```bash
-# Dedicated RTX 5090
+bash scripts/pipeline.sh ab-datagen \
+  --engine /path/to/momoku_release \
+  --openings-dir /path/to/startposes_pool \
+  --official-weight /path/to/official_mix9.bin.lz4 \
+  --output-dir /path/to/ab_raw_out \
+  --workers 16 \
+  --stop-epoch "$STOP_EPOCH"
+```
+
+---
+
+### Stage 3 — Streaming Teacher Labeling (GPU)
+
+Evaluate raw MCTS / AB positions with the 8-symmetry `b24` KataGomo teacher via streaming `evalraw`:
+
+```bash
+bash scripts/pipeline.sh label-stream --help
+```
+
+---
+
+### Stage 4 — Dataset Build & Reload-From-Disk Audit
+
+Verified defaults (`datagen/build_dataset.py`): 50% MCTS + 50% AB, **no global hard D4 dedup**, uniform soft teacher KD (`kd_alpha=0.75`), dynamic AB value lambda + `WinrateModel(T=200, mate=20000)`, `ply < 55: 89%` / `ply >= 55: 11%`, 8-symmetry holdout book exclusion, and reload-from-disk `audit.json` SHA-256 verification.
+
+```bash
+# Build audited dataset from a YAML source manifest
+bash scripts/pipeline.sh build-dataset --config /path/to/build_config.yaml
+
+# Independent reload-from-disk audit (exits 0 on PASS, 2 on any invariant or SHA-256 violation)
+bash scripts/pipeline.sh audit-dataset --dir /path/to/audited_dataset
+```
+
+---
+
+### Stage 5 — Mix9s → Mix9sVQ Training & Export (RTX 5090 / 5090 D v2)
+
+Verified default training schedule (`python -m training.models.mix9 train`):
+- **Stage 1 (`mix9s`)**: `BS=2048`, `400,000` steps, `lr=0.001`, `step(10k, ×0.9)`, `ema_decay=0.9999`, `val=20k`, `save=40k`
+- **Stage 2 (`mix9svq`)**: `BS=8192`, `40,000` steps, `lr=0.001`, `step(2k, ×0.9)`, `ema_decay=0.9999`, `vq_ema_decay=0.995`, `rotation_trick=false`, `val=4k`, `save=8k`
+- Powered by **Full-Step CUDA Graph** (`FullStepGraphRunner`) + Triton fused `LineTable` + SM80+ `Flash-VQ` (`~175 it/s` S1 and `~47 it/s` S2 on 1× RTX 5090, ~52 min end-to-end).
+
+```bash
+# 5a. Run zero-KeOps GPU numerical parity gate (default S1 BS=2048, S2 BS=8192; run once after code changes)
 bash scripts/pipeline.sh parity 5090
+# On shared canhazgpu hosts:
+#   gpu run -g 1 -n mix9-parity -- bash scripts/pipeline.sh parity 5090dv2
 
-# Shared RTX 5090 D v2 (canhazgpu)
-gpu run -g 1 -n mix9-parity -- bash scripts/pipeline.sh parity 5090dv2
+# 5b. Fast pilot smoke test (128 + 64 steps with mid-run validation & checkpointing)
+bash scripts/pipeline.sh train 5090 /path/to/audited_dataset /path/to/run_pilot pilot \
+  --val-dirs /path/to/vdata_mcts /path/to/vdata_ab --require-dataset-audit
+
+# 5c. Full two-stage production training -> model.bin.lz4 (+ model.sha256)
+bash scripts/pipeline.sh train 5090 /path/to/audited_dataset /path/to/run_full full \
+  --val-dirs /path/to/vdata_mcts /path/to/vdata_ab --require-dataset-audit
+
+# 5d. Verify exported weight
+(cd /path/to/run_full && sha256sum -c model.sha256)
+"$MOMOKU_ENGINE" bench --depth 3 --nnue /path/to/run_full/model.bin.lz4
 ```
 
-Writes the code-fingerprinted stamp `training/trainer/.mix9_parity_ok.json` (required by `--require-parity`).
-
-#### 3b. Drop Linux Page Cache (Prevent `PipelineCapacityError`)
-
-`pytorch-nnue-trainer` checks Linux `/proc/meminfo` `MemFree` (not `MemAvailable`). If `MemFree < decoded_cache_bytes + 2 GiB`, `preflight.py` aborts before Stage 1. Drop page cache first:
-
-```bash
-sync && echo 3 > /proc/sys/vm/drop_caches
-```
-
-#### 3c. Launch End-to-End Two-Stage Training (S1 `Mix9s` → S2 `Mix9sVQ` → `model.bin.lz4`)
-
-Dataset layouts accepted by `--data`:
-- Simple layout: `<data>/train/*.npz` + `<data>/val/*.npz` (auto-detected)
-- v7 4+2 layout: `<data>/{mcts_v5,mcts_inc,ab_w1,ab_w2}` + `<data>/{vdata_mcts,vdata_ab}` (auto-detected)
-- Custom layout: pass `--train-dirs ... --val-dirs ...`
-
-```bash
-# Dedicated RTX 5090 — fast smoke test (128 + 64 steps) or full production (48k + 14k steps)
-bash scripts/pipeline.sh train 5090 /path/to/dataset /path/to/run_out pilot
-bash scripts/pipeline.sh train 5090 /path/to/dataset /path/to/run_out full
-
-# Shared RTX 5090 D v2 (canhazgpu)
-gpu run -g 1 -n mix9-full -- bash scripts/pipeline.sh train 5090dv2 /path/to/dataset /path/to/run_out full
-```
-
-Outputs in `/path/to/run_out`:
-- `recipe.json`, `stage1.yaml`, `stage2.yaml`
-- `mix9s/ckpts/` (Stage 1 checkpoints & verified final EMA)
-- `mix9svq/ckpts/` (Stage 2 checkpoints & verified final EMA)
-- `model.bin.lz4` and `model.sha256`
-
-To resume an interrupted Stage 2 run, re-run the **exact same command** with `--resume`.
-
-#### 3d. Verify Exported Weight & Run L1 Oracle Eval
-
-```bash
-(cd /path/to/run_out && sha256sum -c model.sha256)
-"$MOMOKU_ENGINE" bench --depth 3 --nnue /path/to/run_out/model.bin.lz4
-
-# Search-independent L1 Oracle evaluation
-training/trainer/.venv/bin/python -m eval.nnue_bench \
-  --engine "$MOMOKU_ENGINE" \
-  --oracle /path/to/oracle_v2-exclusive.jsonl \
-  --weight /path/to/run_out/model.bin.lz4 \
-  --output /path/to/run_out/oracle_eval.json
-```
+To resume an interrupted Stage 2 run, re-run the exact same command with `--resume`.
 
 ---
 
-## 2. Hard Guardrails for Agents
+## 3. Repository Guardrails
 
-1. **PR-Only into `main`**: Direct pushes to `mglyn/momoku-infra` `main` are blocked by GitHub Rulesets. Always develop on a feature branch/worktree and open a PR; `Python Unit & Parity Tests (CPU)` CI must pass before merge.
-2. **Never use `--system-site-packages`**: Host/conda images often carry stale `torch 2.7` / `cu128` that breaks SM120 Triton VQ. Always create an isolated venv via `scripts/setup_env.sh`.
-3. **Never combine legacy unfused `MOMOKU_FUSE_LINES=0` with `MOMOKU_GRAPH_LINES=1` under `reduce-overhead`**: On unified `torch==2.14.0+cu132` (`>= 2.10`), legacy `make_graphed_callables` inside Inductor `CUDAGraphTrees` triggers `CUDA_ERROR_ILLEGAL_ADDRESS`. Both profiles use `MOMOKU_FUSE_LINES=1` + `MOMOKU_GRAPH_LINES=1` (`backend="graph-fused"`), which compiles both towers through `@torch.library.custom_op` + native Inductor `CUDAGraphTrees` (`_CompiledDualTower`) with zero nested graph conflicts (`preflight.py` hard-blocks the unsafe unfused combination).
-4. **Never leak held-out books**: Exclude `stc_tune_256.json` and `ltc_validate_256.json` from all opening pools and training/validation datasets (`preflight.py` hard-blocks references to them).
-5. **Respect `canhazgpu` on shared GPU hosts**: Run `gpu status` before launching and always wrap GPU jobs with `gpu run -g 1 -n <name> -- ...`.
-6. **Never commit datasets, checkpoints, `.bin.lz4`, or private credentials**: Keep all generated data/artifacts outside the repo tree.
-7. **Run local CPU tests before opening any PR**:
+1. **PR-Only into `main`**: Develop on a feature branch/worktree and open a PR; `Python Unit & Parity Tests (CPU)` CI must pass before merge.
+2. **Never use `--system-site-packages`**: Always use the isolated venv from `scripts/setup_env.sh`.
+3. **Never leak held-out evaluation books**: Exclude `stc_tune_256.json`, `ltc_validate_256.json`, and oracle JSONLs from all opening pools and datasets.
+4. **Never commit datasets, checkpoints, `.bin.lz4`, private IPs, or SSH keys**.
+5. **Run local CPU tests before opening a PR**:
    ```bash
    CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD:$PWD/training/trainer" \
      training/trainer/.venv/bin/python -m unittest discover -s tests -p "test_*.py" -v

@@ -1,4 +1,4 @@
-"""Install the Mix9 trainer adapter or train and export on RTX 5090 / 5090 D v2."""
+"""Train, parity-check, and export Mix9s -> Mix9sVQ models on RTX 5090 / RTX 5090 D v2."""
 
 from __future__ import annotations
 
@@ -33,6 +33,22 @@ REQUIRED_TRAINER_FILES = (
 )
 V7_TRAIN_SUBDIRS = ("mcts_v5", "mcts_inc", "ab_w1", "ab_w2")
 V7_VAL_SUBDIRS = ("vdata_mcts", "vdata_ab")
+
+# Verified default Freestyle 15x15 Mix9s -> Mix9sVQ training schedule (single source of truth).
+# Override individual CLI arguments for single-variable ablations; promote winners via PR.
+DEFAULT_S1_BATCH_SIZE = 2048
+DEFAULT_S2_BATCH_SIZE = 8192
+DEFAULT_S1_ITERATIONS = 400000
+DEFAULT_S2_ITERATIONS = 40000
+DEFAULT_S1_LR = 0.001
+DEFAULT_S2_LR = 0.001
+DEFAULT_LR_SCHEDULER = "step"
+DEFAULT_S1_STEP_SIZE = 10000
+DEFAULT_S2_STEP_SIZE = 2000
+DEFAULT_STEP_GAMMA = 0.9
+DEFAULT_EMA_DECAY = 0.9999
+DEFAULT_VQ_EMA_DECAY = 0.995
+DEFAULT_ROTATION_TRICK = False
 
 
 def verify_trainer(trainer: Path) -> None:
@@ -76,16 +92,27 @@ def resolve_data_dirs(
     train_dirs: list[str] | None = None,
     val_dirs: list[str] | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Resolve train/val shard directories (v7 4+2 layout, train/val layout, or explicit)."""
+    """Resolve train/val shard directories (train/val, flat audited dir, v7 4+2, or explicit)."""
+    flat_npz = data.is_dir() and any(data.glob("*.npz")) and not (data / V7_TRAIN_SUBDIRS[0]).is_dir()
+    using_flat_train_root = False
     if train_dirs is not None:
         trains = [str(Path(d) if Path(d).is_absolute() else data / d) for d in train_dirs]
     elif (data / "train").is_dir() and not (data / V7_TRAIN_SUBDIRS[0]).is_dir():
         trains = [str(data / "train")]
+    elif flat_npz:
+        trains = [str(data)]
+        using_flat_train_root = True
     else:
         trains = [str(data / d) for d in V7_TRAIN_SUBDIRS]
 
     if val_dirs is not None:
         vals = [str(Path(d) if Path(d).is_absolute() else data / d) for d in val_dirs]
+    elif using_flat_train_root:
+        raise ValueError(
+            f"Flat dataset directory {data} contains top-level .npz shards; validation shards must live "
+            "outside the flat training root (since the trainer scans directories recursively); "
+            "pass explicit --val-dirs (e.g., --val-dirs /path/to/vdata_mcts /path/to/vdata_ab)."
+        )
     elif (data / "val").is_dir() and not (data / V7_VAL_SUBDIRS[0]).is_dir():
         vals = [str(data / "val")]
     else:
@@ -100,20 +127,30 @@ def build_stage_config(
     profile_name: str,
     mode: str,
     *,
-    batch_size: int = 4096,
+    batch_size: int | None = None,
+    learning_rate: float | None = None,
+    ema_decay: float = DEFAULT_EMA_DECAY,
+    vq_ema_decay: float = DEFAULT_VQ_EMA_DECAY,
+    rotation_trick: bool = DEFAULT_ROTATION_TRICK,
     seed: int = 42,
     dataset_type: str = "gpu_katago_tensor",
     train_dirs: list[str] | None = None,
     val_dirs: list[str] | None = None,
-    lr_scheduler: str = "cosine",
+    lr_scheduler: str = DEFAULT_LR_SCHEDULER,
     s1_iterations: int | None = None,
+    s2_iterations: int | None = None,
     wsd_args: dict | None = None,
 ) -> dict:
-    """Build a canonical RTX 5090 / 5090 D v2 Mix9s or Mix9sVQ YAML config."""
+    """Build a canonical RTX 5090 / 5090 D v2 Mix9s (stage 1) or Mix9sVQ (stage 2) config."""
     if profile_name not in PROFILES:
         raise ValueError(f"Unsupported profile {profile_name!r}. Supported: {sorted(PROFILES)}")
     if dataset_type not in ("gpu_katago_tensor", "batched_katago_numpy"):
         raise ValueError(f"Unsupported dataset_type {dataset_type!r}")
+    if lr_scheduler not in ("step", "cosine", "wsd"):
+        raise ValueError(f"Unsupported lr_scheduler {lr_scheduler!r}")
+    if not isinstance(rotation_trick, bool):
+        raise ValueError(f"rotation_trick must be a bool, got {rotation_trick!r}")
+
     prof = PROFILES[profile_name]
     model = "mix9s" if stage == 1 else "mix9svq"
     template = ROOT / "training" / "configs" / f"{model}_f15_stage{stage}.yaml"
@@ -149,45 +186,51 @@ def build_stage_config(
             },
         }
 
-    # Exact v7 sample exposure scaled to batch_size (canonical BS=4096: 48k+14k full, 128+64 pilot).
-    ratio = 4096.0 / float(batch_size)
+    eff_bs = int(batch_size if batch_size is not None else (DEFAULT_S1_BATCH_SIZE if stage == 1 else DEFAULT_S2_BATCH_SIZE))
     if mode == "pilot":
-        steps = max(16, int(round((128, 64)[stage - 1] * ratio)))
-        interval = steps
+        steps = 128 if stage == 1 else 64
+        val_interval = steps // 2
+        save_interval = steps // 2
         log_interval = max(16, steps // 4)
     elif mode == "full":
-        steps = int(round((48000, 14000)[stage - 1] * ratio))
-        if stage == 1 and s1_iterations is not None:
-            steps = int(s1_iterations)
-        elif stage == 1 and lr_scheduler == "wsd":
-            steps = int(round(192000 * ratio))
-        interval = steps // 8 if steps % 8 == 0 else steps
-        if stage == 1 and lr_scheduler == "wsd" and steps % 8000 == 0:
-            interval = 8000
-        log_interval = 250 if batch_size >= 4096 else 1000
+        if stage == 1:
+            steps = int(s1_iterations) if s1_iterations is not None else DEFAULT_S1_ITERATIONS
+            val_interval = 20000 if steps % 20000 == 0 else (steps // 8 if steps % 8 == 0 else steps)
+            save_interval = 40000 if steps % 40000 == 0 else val_interval
+            if lr_scheduler == "wsd" and steps % 8000 == 0:
+                val_interval = 8000
+                save_interval = 8000
+            log_interval = 1000 if eff_bs <= 2048 else 250
+        else:
+            steps = int(s2_iterations) if s2_iterations is not None else DEFAULT_S2_ITERATIONS
+            val_interval = 4000 if steps % 4000 == 0 else (steps // 8 if steps % 8 == 0 else steps)
+            save_interval = 8000 if steps % 8000 == 0 else val_interval
+            log_interval = 250 if eff_bs >= 4096 else 1000
     else:
         raise ValueError(f"Unknown mode: {mode!r}")
 
-    # Sqrt LR scaling and per-4096-sample matched EMA decay.
-    lr_scale = (batch_size / 4096.0) ** 0.5
-    ema_exp = batch_size / 4096.0
-    base_lr = (0.0028, 0.0007)[stage - 1]
-    if stage == 1 and lr_scheduler == "wsd":
-        base_lr = 0.0016
+    eff_lr = float(learning_rate if learning_rate is not None else (DEFAULT_S1_LR if stage == 1 else DEFAULT_S2_LR))
     cfg.update(
         rundir=str(out / model),
-        batch_size=batch_size,
+        batch_size=eff_bs,
         iterations=steps,
-        learning_rate=round(base_lr * lr_scale, 7),
-        ema_decay=0.999 ** ema_exp,
-        random_seed=seed,
+        learning_rate=eff_lr,
+        ema_decay=float(ema_decay),
+        random_seed=int(seed),
         log_interval=log_interval,
         show_interval=log_interval,
-        val_interval=interval,
-        save_interval=interval,
-        temp_save_interval=interval,
+        val_interval=val_interval,
+        save_interval=save_interval,
+        temp_save_interval=save_interval,
     )
-    if stage == 1 and lr_scheduler == "wsd":
+
+    if lr_scheduler == "step":
+        cfg["lr_scheduler_type"] = "step"
+        cfg["lr_scheduler_args"] = {
+            "step_size": DEFAULT_S1_STEP_SIZE if stage == 1 else DEFAULT_S2_STEP_SIZE,
+            "step_gamma": DEFAULT_STEP_GAMMA,
+        }
+    elif lr_scheduler == "wsd" and stage == 1:
         default_wsd = {
             "warmup_iters": min(2000, max(1, steps // 10)),
             "min_stable_iters": min(64000, max(1, steps // 3)),
@@ -202,8 +245,13 @@ def build_stage_config(
             default_wsd.update({k: v for k, v in wsd_args.items() if v is not None})
         cfg["lr_scheduler_type"] = "wsd"
         cfg["lr_scheduler_args"] = default_wsd
+    else:
+        cfg["lr_scheduler_type"] = "cosine"
+        cfg.pop("lr_scheduler_args", None)
+
     if stage == 2:
-        cfg["model_args"]["ema_decay"] = 0.995 ** ema_exp
+        cfg["model_args"]["ema_decay"] = float(vq_ema_decay)
+        cfg["model_args"]["rotation_trick"] = rotation_trick
     return cfg
 
 
@@ -215,47 +263,44 @@ def recipe(
     data: Path,
     output: Path,
     *,
-    batch_size: int = 4096,
+    batch_size: int | None = None,
+    s1_batch_size: int | None = None,
+    s2_batch_size: int | None = None,
+    s1_lr: float | None = None,
+    s2_lr: float | None = None,
+    ema_decay: float = DEFAULT_EMA_DECAY,
+    vq_ema_decay: float = DEFAULT_VQ_EMA_DECAY,
+    rotation_trick: bool = DEFAULT_ROTATION_TRICK,
     dynamo_mode: str = "reduce-overhead",
     seed: int = 42,
     dataset_type: str = "gpu_katago_tensor",
     train_dirs: list[str] | None = None,
     val_dirs: list[str] | None = None,
-    lr_scheduler: str = "cosine",
+    lr_scheduler: str = DEFAULT_LR_SCHEDULER,
     s1_iterations: int | None = None,
+    s2_iterations: int | None = None,
     wsd_args: dict | None = None,
 ):
     if profile not in PROFILES:
         raise ValueError(f"Unsupported profile {profile!r}. Supported: {sorted(PROFILES)}")
+    if batch_size is not None and (s1_batch_size is not None or s2_batch_size is not None):
+        raise ValueError("Do not combine --batch-size with --s1-batch-size / --s2-batch-size.")
     prof = PROFILES[profile]
     backend = backend or prof.backend
     vq = vq or prof.vq
-    settings = {
-        "profile": profile,
-        "mode": mode,
-        "batch_size": batch_size,
-        "backend": backend,
-        "vq": vq,
-        "dynamo_mode": dynamo_mode,
-        "dataset_type": dataset_type,
-        "lr_scheduler": lr_scheduler,
-        "seed": seed,
-        "trainer": "native",
-        "code_sha256": code_fingerprint(),
-        "data": str(data),
-    }
-    if s1_iterations is not None:
-        settings["s1_iterations"] = int(s1_iterations)
-    if lr_scheduler == "wsd" and wsd_args:
-        settings["wsd_args"] = {k: v for k, v in wsd_args.items() if v is not None}
+    eff_s1_bs = int(s1_batch_size if s1_batch_size is not None else (batch_size if batch_size is not None else DEFAULT_S1_BATCH_SIZE))
+    eff_s2_bs = int(s2_batch_size if s2_batch_size is not None else (batch_size if batch_size is not None else DEFAULT_S2_BATCH_SIZE))
+
     configs = [
         build_stage_config(
             data,
             output,
-            stage,
+            1,
             profile,
             mode,
-            batch_size=batch_size,
+            batch_size=eff_s1_bs,
+            learning_rate=s1_lr,
+            ema_decay=ema_decay,
             seed=seed,
             dataset_type=dataset_type,
             train_dirs=train_dirs,
@@ -263,12 +308,55 @@ def recipe(
             lr_scheduler=lr_scheduler,
             s1_iterations=s1_iterations,
             wsd_args=wsd_args,
-        )
-        for stage in (1, 2)
+        ),
+        build_stage_config(
+            data,
+            output,
+            2,
+            profile,
+            mode,
+            batch_size=eff_s2_bs,
+            learning_rate=s2_lr,
+            ema_decay=ema_decay,
+            vq_ema_decay=vq_ema_decay,
+            rotation_trick=rotation_trick,
+            seed=seed,
+            dataset_type=dataset_type,
+            train_dirs=train_dirs,
+            val_dirs=val_dirs,
+            lr_scheduler=lr_scheduler,
+            s2_iterations=s2_iterations,
+        ),
     ]
     # Keep accelerated_search=True for both flash and triton so flash automatically
     # falls back to chunked Triton VQ (never PyKeOps) if nvcc is absent.
     configs[1]["model_args"]["accelerated_search"] = vq in ("flash", "triton")
+    settings = {
+        "profile": profile,
+        "mode": mode,
+        "s1_batch_size": eff_s1_bs,
+        "s2_batch_size": eff_s2_bs,
+        "s1_lr": configs[0]["learning_rate"],
+        "s2_lr": configs[1]["learning_rate"],
+        "ema_decay": float(ema_decay),
+        "vq_ema_decay": float(vq_ema_decay),
+        "rotation_trick": bool(rotation_trick),
+        "backend": backend,
+        "vq": vq,
+        "dynamo_mode": dynamo_mode,
+        "dataset_type": dataset_type,
+        "lr_scheduler": lr_scheduler,
+        "seed": int(seed),
+        "trainer": "native",
+        "code_sha256": code_fingerprint(),
+        "data": str(data),
+    }
+    if s1_iterations is not None:
+        settings["s1_iterations"] = int(s1_iterations)
+    if s2_iterations is not None:
+        settings["s2_iterations"] = int(s2_iterations)
+    if lr_scheduler == "wsd" and wsd_args:
+        settings["wsd_args"] = {k: v for k, v in wsd_args.items() if v is not None}
     return settings, configs
 
 
@@ -326,10 +414,19 @@ def launch(args) -> None:
         prof = PROFILES[args.profile]
         vq = args.vq or prof.vq
         stamp = args.stamp.resolve() if args.stamp else (trainer / ".mix9_parity_ok.json")
+        raw_bs = getattr(args, "batch_size", None)
+        s1_bs = getattr(args, "stage1_batch_size", None)
+        s2_bs = getattr(args, "stage2_batch_size", None)
+        if raw_bs is not None and (s1_bs is not None or s2_bs is not None):
+            raise ValueError("Do not combine --batch-size with --stage1-batch-size / --stage2-batch-size.")
+        eff_s1 = int(s1_bs if s1_bs is not None else (raw_bs if raw_bs is not None else DEFAULT_S1_BATCH_SIZE))
+        eff_s2 = int(s2_bs if s2_bs is not None else (raw_bs if raw_bs is not None else DEFAULT_S2_BATCH_SIZE))
         cmd = [
             str(py), str(ROOT / "tests/verify_mix9_parity.py"),
             "--trainer", str(trainer),
-            "--batch-size", str(args.batch_size),
+            "--batch-size", str(eff_s1),
+            "--stage1-batch-size", str(eff_s1),
+            "--stage2-batch-size", str(eff_s2),
             "--steps", str(args.steps),
             "--vq", vq,
             "--graph" if prof.backend.startswith("graph") else "--no-graph",
@@ -343,15 +440,8 @@ def launch(args) -> None:
         )
         subprocess.run(cmd, env=env, check=True)
         return
+
     out = args.output.resolve()
-    batch_size = getattr(args, "batch_size", 4096)
-    dynamo_mode = getattr(args, "dynamo_mode", "reduce-overhead")
-    seed = getattr(args, "seed", 42)
-    dataset_type = getattr(args, "dataset_type", "gpu_katago_tensor")
-    train_dirs = getattr(args, "train_dirs", None)
-    val_dirs = getattr(args, "val_dirs", None)
-    lr_scheduler = getattr(args, "lr_scheduler", "cosine")
-    s1_iterations = getattr(args, "s1_iterations", None)
     wsd_args = {
         "warmup_iters": getattr(args, "wsd_warmup_iters", None),
         "min_stable_iters": getattr(args, "wsd_min_stable_iters", None),
@@ -372,14 +462,22 @@ def launch(args) -> None:
         args.vq,
         args.data.resolve(),
         out,
-        batch_size=batch_size,
-        dynamo_mode=dynamo_mode,
-        seed=seed,
-        dataset_type=dataset_type,
-        train_dirs=train_dirs,
-        val_dirs=val_dirs,
-        lr_scheduler=lr_scheduler,
-        s1_iterations=s1_iterations,
+        batch_size=getattr(args, "batch_size", None),
+        s1_batch_size=getattr(args, "s1_batch_size", None),
+        s2_batch_size=getattr(args, "s2_batch_size", None),
+        s1_lr=getattr(args, "s1_lr", None),
+        s2_lr=getattr(args, "s2_lr", None),
+        ema_decay=getattr(args, "ema_decay", DEFAULT_EMA_DECAY),
+        vq_ema_decay=getattr(args, "vq_ema_decay", DEFAULT_VQ_EMA_DECAY),
+        rotation_trick=getattr(args, "rotation_trick", DEFAULT_ROTATION_TRICK),
+        dynamo_mode=getattr(args, "dynamo_mode", "reduce-overhead"),
+        seed=getattr(args, "seed", 42),
+        dataset_type=getattr(args, "dataset_type", "gpu_katago_tensor"),
+        train_dirs=getattr(args, "train_dirs", None),
+        val_dirs=getattr(args, "val_dirs", None),
+        lr_scheduler=getattr(args, "lr_scheduler", DEFAULT_LR_SCHEDULER),
+        s1_iterations=getattr(args, "s1_iterations", None),
+        s2_iterations=getattr(args, "s2_iterations", None),
         wsd_args=wsd_args,
     )
     weight = out / "model.bin.lz4"
@@ -402,7 +500,13 @@ def launch(args) -> None:
     if parity_stamp is not None:
         env["MOMOKU_PARITY_STAMP"] = str(parity_stamp)
 
-    # Static + shard preflight BEFORE touching disk or launching subprocesses.
+    require_dataset_audit = (
+        bool(getattr(args, "require_dataset_audit", False))
+        or os.environ.get("MOMOKU_REQUIRE_DATASET_AUDIT") == "1"
+    )
+    env["MOMOKU_REQUIRE_DATASET_AUDIT"] = str(int(require_dataset_audit))
+
+    # Static + shard + optional dataset-audit preflight BEFORE touching disk or launching subprocesses.
     warnings = validate_training_plan(
         configs[0],
         configs[1],
@@ -411,6 +515,7 @@ def launch(args) -> None:
         stage1_only=False,
         check_shards_exist=True,
         parity_stamp=parity_stamp,
+        require_dataset_audit=require_dataset_audit,
         allow_inefficient=allow_inefficient,
     )
     for w in warnings:
@@ -441,7 +546,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     commands = p.add_subparsers(dest="action", required=True)
     prepare = commands.add_parser("prepare", help="Verify the native in-repo Mix9 trainer (and optionally build C++ extensions)")
-    prepare.add_argument("--build-ext", action="store_true", help="Compile line_encoding_cpp in-place")
+    prepare.add_argument("--build-ext", action="store_true", help="Compile line_encoding_cpp and dataset_planner_cpp in-place")
     parity = commands.add_parser(
         "verify-parity",
         help="Run end-to-end GPU numerical parity gate (S1+S2 vs eager reference) and write stamp",
@@ -454,7 +559,9 @@ def main() -> None:
         cmd.add_argument("--trainer", type=Path, default=DEFAULT_TRAINER)
     parity.add_argument("--profile", choices=sorted(PROFILES), required=True)
     parity.add_argument("--data", type=Path, help="Optional real .npz shard directory")
-    parity.add_argument("--batch-size", type=int, default=4096)
+    parity.add_argument("--batch-size", type=int, default=None, help="Shared batch size for both stages (omit to use default 2048/8192)")
+    parity.add_argument("--stage1-batch-size", type=int, default=None, help=f"Stage 1 batch size (default: {DEFAULT_S1_BATCH_SIZE})")
+    parity.add_argument("--stage2-batch-size", type=int, default=None, help=f"Stage 2 batch size (default: {DEFAULT_S2_BATCH_SIZE})")
     parity.add_argument("--steps", type=int, default=5)
     parity.add_argument("--vq", choices=("flash", "keops", "triton"))
     parity.add_argument("--stamp", type=Path, help="Output parity stamp path (default: TRAINER/.mix9_parity_ok.json)")
@@ -462,7 +569,14 @@ def main() -> None:
     train.add_argument("--output", type=Path, required=True)
     train.add_argument("--profile", choices=sorted(PROFILES), required=True)
     train.add_argument("--mode", choices=("pilot", "full"), default="full")
-    train.add_argument("--batch-size", type=int, default=4096)
+    train.add_argument("--batch-size", type=int, default=None, help="Shared batch size for both stages (omit to use default S1=2048, S2=8192)")
+    train.add_argument("--s1-batch-size", type=int, default=None, help=f"Stage 1 batch size (default: {DEFAULT_S1_BATCH_SIZE})")
+    train.add_argument("--s2-batch-size", type=int, default=None, help=f"Stage 2 batch size (default: {DEFAULT_S2_BATCH_SIZE})")
+    train.add_argument("--s1-lr", type=float, default=None, help=f"Stage 1 learning rate (default: {DEFAULT_S1_LR})")
+    train.add_argument("--s2-lr", type=float, default=None, help=f"Stage 2 learning rate (default: {DEFAULT_S2_LR})")
+    train.add_argument("--ema-decay", type=float, default=DEFAULT_EMA_DECAY, help=f"Model EMA decay (default: {DEFAULT_EMA_DECAY})")
+    train.add_argument("--vq-ema-decay", type=float, default=DEFAULT_VQ_EMA_DECAY, help=f"Stage 2 VQ codebook EMA decay (default: {DEFAULT_VQ_EMA_DECAY})")
+    train.add_argument("--rotation-trick", action=argparse.BooleanOptionalAction, default=DEFAULT_ROTATION_TRICK, help="Stage 2 VQ rotation trick (default: false)")
     train.add_argument("--backend", choices=BACKENDS)
     train.add_argument("--vq", choices=("flash", "keops", "triton"))
     train.add_argument("--dynamo-mode", default="reduce-overhead")
@@ -472,8 +586,9 @@ def main() -> None:
         default="gpu_katago_tensor",
     )
     train.add_argument("--seed", type=int, default=42)
-    train.add_argument("--lr-scheduler", choices=("cosine", "wsd"), default="cosine")
-    train.add_argument("--s1-iterations", type=int, help="Override Stage 1 max iterations")
+    train.add_argument("--lr-scheduler", choices=("step", "cosine", "wsd"), default=DEFAULT_LR_SCHEDULER)
+    train.add_argument("--s1-iterations", type=int, help=f"Override Stage 1 iterations (default: {DEFAULT_S1_ITERATIONS})")
+    train.add_argument("--s2-iterations", type=int, help=f"Override Stage 2 iterations (default: {DEFAULT_S2_ITERATIONS})")
     train.add_argument("--wsd-warmup-iters", type=int, help="WSD warmup iterations")
     train.add_argument("--wsd-min-stable-iters", type=int, help="WSD minimum stable steps before auto-stop")
     train.add_argument("--wsd-decay-iters", type=int, help="WSD cosine cooldown iterations")
@@ -483,7 +598,8 @@ def main() -> None:
     train.add_argument("--train-dirs", nargs="+", help="Override train shard subdirs under --data")
     train.add_argument("--val-dirs", nargs="+", help="Override val shard subdirs under --data")
     train.add_argument("--resume", action="store_true")
-    train.add_argument("--require-parity", action="store_true", help="Fail unless TRAINER/.mix9_parity_ok.json matches current code")
+    train.add_argument("--require-parity", action="store_true", help="Fail unless TRAINER/.mix9_parity_ok.json matches current code and stage batch sizes")
+    train.add_argument("--require-dataset-audit", action="store_true", help="Fail unless train_datas contain passing audit.json matching on-disk SHA-256")
     train.add_argument(
         "--allow-inefficient",
         action="store_true",

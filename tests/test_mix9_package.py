@@ -35,7 +35,7 @@ def _valid_pair(profile="5090", mode="full", dataset_type="gpu_katago_tensor"):
 
 
 class Mix9PackageTests(unittest.TestCase):
-    def test_presets_only_5090_and_5090dv2_bs4096(self):
+    def test_default_verified_recipe_on_5090_and_5090dv2(self):
         self.assertEqual(set(PROFILES), {"5090", "5090dv2"})
         expected = [
             ("5090", "graph-fused", "flash", True, "36GiB", 8),
@@ -45,7 +45,8 @@ class Mix9PackageTests(unittest.TestCase):
             settings, (s1, s2) = recipe(profile, "full", None, None, Path("data"), Path("output"))
             self.assertEqual(settings["backend"], backend)
             self.assertEqual(settings["vq"], vq)
-            self.assertEqual(settings["batch_size"], 4096)
+            self.assertEqual(settings["s1_batch_size"], 2048)
+            self.assertEqual(settings["s2_batch_size"], 8192)
             self.assertEqual(settings["dynamo_mode"], "reduce-overhead")
             self.assertEqual(settings["dataset_type"], "gpu_katago_tensor")
             self.assertEqual(s1["dataset_type"], "gpu_katago_tensor")
@@ -57,13 +58,23 @@ class Mix9PackageTests(unittest.TestCase):
             self.assertEqual(s1["cuda_prefetch_batches"], 0)
             self.assertEqual(s2["model_args"]["accelerated_search"], triton)
             self.assertNotIn("accelerated_search", s1["model_args"])
-            self.assertEqual([s1["iterations"], s2["iterations"]], [48000, 14000])
-            self.assertEqual(s1["batch_size"], 4096)
-            self.assertEqual(s2["batch_size"], 4096)
-            self.assertAlmostEqual(s1["learning_rate"], 0.0028)
-            self.assertAlmostEqual(s2["learning_rate"], 0.0007)
-            self.assertAlmostEqual(s1["ema_decay"], 0.999)
+            self.assertEqual([s1["iterations"], s2["iterations"]], [400000, 40000])
+            self.assertEqual(s1["batch_size"], 2048)
+            self.assertEqual(s2["batch_size"], 8192)
+            self.assertAlmostEqual(s1["learning_rate"], 0.001)
+            self.assertAlmostEqual(s2["learning_rate"], 0.001)
+            self.assertAlmostEqual(s1["ema_decay"], 0.9999)
+            self.assertAlmostEqual(s2["ema_decay"], 0.9999)
             self.assertAlmostEqual(s2["model_args"]["ema_decay"], 0.995)
+            self.assertIs(s2["model_args"]["rotation_trick"], False)
+            self.assertEqual(s1["lr_scheduler_type"], "step")
+            self.assertEqual(s1["lr_scheduler_args"], {"step_size": 10000, "step_gamma": 0.9})
+            self.assertEqual(s2["lr_scheduler_type"], "step")
+            self.assertEqual(s2["lr_scheduler_args"], {"step_size": 2000, "step_gamma": 0.9})
+            self.assertEqual(s1["val_interval"], 20000)
+            self.assertEqual(s1["save_interval"], 40000)
+            self.assertEqual(s2["val_interval"], 4000)
+            self.assertEqual(s2["save_interval"], 8000)
             self.assertEqual(s1["train_datas"], s2["train_datas"])
 
             # Legacy batched_katago_numpy override preserves explicit manual data_pipeline settings
@@ -78,16 +89,27 @@ class Mix9PackageTests(unittest.TestCase):
     def test_pilot_schedule_and_rejects_short_screen_mode(self):
         _, (p1, p2) = recipe("5090dv2", "pilot", None, None, Path("a"), Path("b"))
         self.assertEqual([p1["iterations"], p2["iterations"]], [128, 64])
-        self.assertEqual(p1["iterations"], p1["save_interval"])
-        self.assertEqual(p2["iterations"], p2["save_interval"])
+        # Pilot exercises mid-run validation & checkpointing under FullStepGraph
+        self.assertEqual(p1["val_interval"], 64)
+        self.assertEqual(p1["save_interval"], 64)
+        self.assertEqual(p2["val_interval"], 32)
+        self.assertEqual(p2["save_interval"], 32)
         with self.assertRaisesRegex(ValueError, "Unknown mode"):
             recipe("5090", "screen", None, None, Path("a"), Path("b"))
 
-    def test_ablation_overrides(self):
-        settings, configs = recipe("5090dv2", "full", "table", "keops", Path("a"), Path("b"))
+    def test_single_variable_ablation_overrides(self):
+        settings, configs = recipe(
+            "5090dv2", "full", "table", "keops", Path("a"), Path("b"),
+            ema_decay=0.999, rotation_trick=True, lr_scheduler="cosine", s1_batch_size=4096,
+        )
         self.assertEqual(settings["backend"], "table")
         self.assertFalse(configs[1]["model_args"]["accelerated_search"])
-        self.assertEqual([c["iterations"] for c in configs], [48000, 14000])
+        self.assertEqual(configs[0]["batch_size"], 4096)
+        self.assertEqual(configs[1]["batch_size"], 8192)
+        self.assertAlmostEqual(configs[0]["ema_decay"], 0.999)
+        self.assertIs(configs[1]["model_args"]["rotation_trick"], True)
+        self.assertEqual(configs[0]["lr_scheduler_type"], "cosine")
+        self.assertEqual([c["iterations"] for c in configs], [400000, 40000])
 
     def test_train_val_layout_autodetect(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -142,7 +164,8 @@ class Mix9PackageTests(unittest.TestCase):
             self.assertEqual((env["STAGE1_DYNAMO_MODE"], env["STAGE2_DYNAMO_MODE"]), ("reduce-overhead", "reduce-overhead"))
             self.assertEqual(env["MOMOKU_GPU_PROFILE"], "5090dv2")
             self.assertEqual(env["RESUME_STAGE2"], "0")
-            self.assertEqual(json.loads((args.output / "recipe.json").read_text())["batch_size"], 4096)
+            self.assertEqual(json.loads((args.output / "recipe.json").read_text())["s1_batch_size"], 4096)
+            self.assertEqual(json.loads((args.output / "recipe.json").read_text())["s2_batch_size"], 4096)
             self.assertEqual(yaml.safe_load((args.output / "stage2.yaml").read_text())["iterations"], 64)
 
             with self.assertRaises(FileExistsError):
@@ -310,10 +333,107 @@ class Mix9PreflightGuardrailTests(unittest.TestCase):
             stamp.write_text(json.dumps({"pass": False, "code_sha256": code_fingerprint(), "batch_size": 4096}), encoding="utf-8")
             with self.assertRaisesRegex(PreflightError, "did not pass"):
                 validate_training_plan(s1, s2, env, profile="5090", parity_stamp=stamp, allow_inefficient=True)
-            # Valid matching stamp -> PASS
-            stamp.write_text(json.dumps({"pass": True, "code_sha256": code_fingerprint(), "batch_size": 4096}), encoding="utf-8")
-            self.assertEqual(validate_parity_stamp(stamp, expected_batch_size=4096), [])
+            # Valid matching per-stage stamp -> PASS
+            stamp.write_text(
+                json.dumps({
+                    "pass": True,
+                    "code_sha256": code_fingerprint(),
+                    "batch_size": 2048,
+                    "batch_sizes": [2048, 8192],
+                    "stage_batch_sizes": {"stage1": 2048, "stage2": 8192},
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                validate_parity_stamp(
+                    stamp,
+                    expected_batch_sizes=[2048, 8192],
+                    expected_stage_batch_sizes={"stage1": 2048, "stage2": 8192},
+                ),
+                [],
+            )
             self.assertEqual(validate_training_plan(s1, s2, env, profile="5090", parity_stamp=stamp), [])
+
+            # Swapped or cross-stage BS reuse MUST fail
+            for bad_map in (
+                {"stage1": 2048, "stage2": 2048},
+                {"stage1": 8192, "stage2": 8192},
+                {"stage1": 8192, "stage2": 2048},
+                {"stage1": 4096, "stage2": 4096},
+            ):
+                errs = validate_parity_stamp(
+                    stamp,
+                    expected_batch_sizes=list(bad_map.values()),
+                    expected_stage_batch_sizes=bad_map,
+                )
+                self.assertTrue(errs, f"Expected mismatch for {bad_map}")
+                self.assertIn("stage_batch_sizes mismatch", errs[0])
+
+    def test_verify_parity_defaults_flat_dir_overlap_and_dataset_audit_gate(self):
+        from training.models.mix9.__main__ import DEFAULT_TRAINER, resolve_data_dirs
+        import hashlib
+
+        # 1. verify-parity defaults to S1=2048, S2=8192 matching default train schedule
+        captured_cmds = []
+        with patch("training.models.mix9.__main__.resolve_trainer_tools", return_value=(Path("py"), Path("acc"))), \
+             patch("training.models.mix9.__main__.subprocess.run", side_effect=lambda cmd, **kw: captured_cmds.append(cmd)):
+            ns = argparse.Namespace(
+                action="verify-parity", trainer=DEFAULT_TRAINER, profile="5090",
+                data=None, batch_size=None, stage1_batch_size=None, stage2_batch_size=None,
+                steps=5, vq=None, stamp=None,
+            )
+            launch(ns)
+        self.assertEqual(len(captured_cmds), 1)
+        cmd = captured_cmds[0]
+        self.assertEqual(cmd[cmd.index("--stage1-batch-size") + 1], "2048")
+        self.assertEqual(cmd[cmd.index("--stage2-batch-size") + 1], "8192")
+
+        # 2. Flat dir with nested val/ is rejected; existing train/val layout with top-level sample.npz works
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            flat_ds = p / "flat_ds"
+            (flat_ds / "val").mkdir(parents=True)
+            (flat_ds / "train_0000.npz").write_bytes(b"npz-payload")
+            (flat_ds / "val" / "heldout.npz").write_bytes(b"val-payload")
+            with self.assertRaisesRegex(ValueError, "pass explicit --val-dirs"):
+                resolve_data_dirs(flat_ds)
+
+            tv_ds = p / "tv_with_sample"
+            (tv_ds / "train").mkdir(parents=True)
+            (tv_ds / "val").mkdir(parents=True)
+            (tv_ds / "sample.npz").touch()
+            self.assertEqual(resolve_data_dirs(tv_ds), ([str(tv_ds / "train")], [str(tv_ds / "val")]))
+
+            # Ancestor/descendant overlap rejected by preflight even without dataset audit
+            _, s1_n, s2_n, env_n = _valid_pair("5090")
+            s1_n["train_datas"] = [str(flat_ds)]
+            s1_n["val_datas"] = [str(flat_ds / "val")]
+            s2_n["train_datas"] = [str(flat_ds)]
+            s2_n["val_datas"] = [str(flat_ds / "val")]
+            with self.assertRaisesRegex(PreflightError, "nested directory tree"):
+                validate_training_plan(s1_n, s2_n, env_n, profile="5090", require_dataset_audit=False)
+
+            # 3. Dataset audit gate checks audit.json & SHA-256
+            aud_ds = p / "aud_ds"
+            ext_val = p / "ext_val"
+            aud_ds.mkdir()
+            ext_val.mkdir()
+            sh0 = aud_ds / "mix9_ds_0000.npz"
+            sh0.write_bytes(b"clean-shard")
+            (ext_val / "v0.npz").write_bytes(b"val")
+            st_a, (s1_a, s2_a) = recipe("5090", "pilot", None, None, aud_ds, p / "out_a", val_dirs=[str(ext_val)])
+            env_a = build_launch_env({}, p, p / "out_a", p / "out_a/m.bin.lz4", st_a)
+            with self.assertRaisesRegex(PreflightError, "Missing dataset audit stamp"):
+                validate_training_plan(s1_a, s2_a, env_a, profile="5090", require_dataset_audit=True)
+            digest = hashlib.sha256(sh0.read_bytes()).hexdigest()
+            (aud_ds / "audit.json").write_text(
+                json.dumps({"pass": True, "shard_sha256s": {"mix9_ds_0000.npz": digest}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(validate_training_plan(s1_a, s2_a, env_a, profile="5090", require_dataset_audit=True), [])
+            sh0.write_bytes(b"tampered")
+            with self.assertRaisesRegex(PreflightError, "SHA-256 mismatch"):
+                validate_training_plan(s1_a, s2_a, env_a, profile="5090", require_dataset_audit=True)
 
 
 if __name__ == "__main__":
