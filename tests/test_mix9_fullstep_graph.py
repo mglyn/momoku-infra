@@ -326,6 +326,7 @@ class Mix9FullStepCpuTests(unittest.TestCase):
         orig_fn = lambda *a, **kw: "orig"
         compiled_fn = lambda *a, **kw: "compiled"
         runner.unwrapped_model = SimpleNamespace(_line_table=SimpleNamespace(_fullstep_ctx="ctx"), _rotate_to=compiled_fn)
+        runner.trainer = SimpleNamespace(_wait_for_ema_before_optimizer=lambda: None)
         runner._orig_rotate_to = orig_fn
         runner._fullstep_ctx = "ctx"
         runner._opt_plan = None

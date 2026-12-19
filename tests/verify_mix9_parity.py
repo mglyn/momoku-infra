@@ -429,6 +429,7 @@ def run_stage_parity(
     graph: bool,
     dynamo_mode: str,
     vq: str,
+    rotation_trick: bool = False,
 ) -> dict:
     from model import build_model
     from utils.model_ema import ModelEMA
@@ -447,7 +448,7 @@ def run_stage_parity(
             dim_middle=128, dim_feature=64, dim_policy=32, dim_value=64, dim_dwconv=32,
             input_type="basicns", codebook_size=65536, num_codebooks=1,
             use_cosine_sim=False, kmeans_init=False, ema_update=True,
-            ema_decay=0.995, rotation_trick=True, accelerated_search=vq_triton,
+            ema_decay=0.995, rotation_trick=bool(rotation_trick), accelerated_search=vq_triton,
         )
         lr = 0.0007
 
@@ -761,6 +762,7 @@ def main(argv=None) -> int:
     p.add_argument("--graph", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--dynamo-mode", default="reduce-overhead")
     p.add_argument("--vq", choices=("flash", "keops", "triton"), default="flash")
+    p.add_argument("--rotation-trick", action=argparse.BooleanOptionalAction, default=False, help="Stage 2 VQ rotation trick (default: false)")
     p.add_argument("--stages", nargs="+", type=int, choices=(1, 2), default=[1, 2])
     p.add_argument("--stamp", type=Path, help="Write signed parity stamp JSON on PASS")
     args = p.parse_args(argv)
@@ -781,7 +783,8 @@ def main(argv=None) -> int:
     print(
         f"[PARITY GATE] GPU={props.name} ({props.total_memory / 1024**3:.1f} GiB) "
         f"torch={torch.__version__} BS={bs_list} steps={args.steps} "
-        f"fused={int(args.fused)} graph={int(args.graph)} dynamo={args.dynamo_mode} vq={args.vq}",
+        f"fused={int(args.fused)} graph={int(args.graph)} dynamo={args.dynamo_mode} "
+        f"vq={args.vq} rot={int(args.rotation_trick)}",
         flush=True,
     )
 
@@ -811,6 +814,7 @@ def main(argv=None) -> int:
             graph=args.graph,
             dynamo_mode=args.dynamo_mode,
             vq=args.vq,
+            rotation_trick=args.rotation_trick,
         )
         stage_results[f"stage{st}"] = res
         status = "PASS" if res["pass"] else "FAIL"
@@ -849,6 +853,7 @@ def main(argv=None) -> int:
         "graph": args.graph,
         "dynamo_mode": args.dynamo_mode,
         "vq": args.vq,
+        "rotation_trick": bool(args.rotation_trick),
         "elapsed_s": round(time.time() - t0, 2),
         "triton_ops": ops_res,
         "chunked_triton_vq": chunked_vq_res,

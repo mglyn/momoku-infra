@@ -373,7 +373,7 @@ class Mix9PreflightGuardrailTests(unittest.TestCase):
         from training.models.mix9.__main__ import DEFAULT_TRAINER, resolve_data_dirs
         import hashlib
 
-        # 1. verify-parity defaults to S1=2048, S2=8192 matching default train schedule
+        # 1. verify-parity defaults to S1=2048, S2=8192, rotation_trick=False matching default train schedule
         captured_cmds = []
         with patch("training.models.mix9.__main__.resolve_trainer_tools", return_value=(Path("py"), Path("acc"))), \
              patch("training.models.mix9.__main__.subprocess.run", side_effect=lambda cmd, **kw: captured_cmds.append(cmd)):
@@ -383,10 +383,18 @@ class Mix9PreflightGuardrailTests(unittest.TestCase):
                 steps=5, vq=None, stamp=None,
             )
             launch(ns)
-        self.assertEqual(len(captured_cmds), 1)
+            ns_rot = argparse.Namespace(
+                action="verify-parity", trainer=DEFAULT_TRAINER, profile="5090",
+                data=None, batch_size=None, stage1_batch_size=None, stage2_batch_size=None,
+                steps=5, vq=None, rotation_trick=True, stamp=None,
+            )
+            launch(ns_rot)
+        self.assertEqual(len(captured_cmds), 2)
         cmd = captured_cmds[0]
         self.assertEqual(cmd[cmd.index("--stage1-batch-size") + 1], "2048")
         self.assertEqual(cmd[cmd.index("--stage2-batch-size") + 1], "8192")
+        self.assertIn("--no-rotation-trick", cmd)
+        self.assertIn("--rotation-trick", captured_cmds[1])
 
         # 2. Flat dir with nested val/ is rejected; existing train/val layout with top-level sample.npz works
         with tempfile.TemporaryDirectory() as tmp:

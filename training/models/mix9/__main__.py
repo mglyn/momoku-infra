@@ -421,6 +421,7 @@ def launch(args) -> None:
             raise ValueError("Do not combine --batch-size with --stage1-batch-size / --stage2-batch-size.")
         eff_s1 = int(s1_bs if s1_bs is not None else (raw_bs if raw_bs is not None else DEFAULT_S1_BATCH_SIZE))
         eff_s2 = int(s2_bs if s2_bs is not None else (raw_bs if raw_bs is not None else DEFAULT_S2_BATCH_SIZE))
+        eff_rot = bool(getattr(args, "rotation_trick", DEFAULT_ROTATION_TRICK))
         cmd = [
             str(py), str(ROOT / "tests/verify_mix9_parity.py"),
             "--trainer", str(trainer),
@@ -429,6 +430,7 @@ def launch(args) -> None:
             "--stage2-batch-size", str(eff_s2),
             "--steps", str(args.steps),
             "--vq", vq,
+            "--rotation-trick" if eff_rot else "--no-rotation-trick",
             "--graph" if prof.backend.startswith("graph") else "--no-graph",
             "--stamp", str(stamp),
         ]
@@ -564,6 +566,7 @@ def main() -> None:
     parity.add_argument("--stage2-batch-size", type=int, default=None, help=f"Stage 2 batch size (default: {DEFAULT_S2_BATCH_SIZE})")
     parity.add_argument("--steps", type=int, default=5)
     parity.add_argument("--vq", choices=("flash", "keops", "triton"))
+    parity.add_argument("--rotation-trick", action=argparse.BooleanOptionalAction, default=DEFAULT_ROTATION_TRICK, help="Stage 2 VQ rotation trick for parity check (default: false)")
     parity.add_argument("--stamp", type=Path, help="Output parity stamp path (default: TRAINER/.mix9_parity_ok.json)")
     train.add_argument("--data", type=Path, required=True)
     train.add_argument("--output", type=Path, required=True)
