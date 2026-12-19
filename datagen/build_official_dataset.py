@@ -10,13 +10,14 @@ Implements the 9/9 ablation-verified dataset pipeline for 15x15 Freestyle Gomoku
   3. Official AB `dynamic_value_lambda` (`lam = lam0 * (1 - stage)`) + `WinrateModel(T=200)`
      with explicit, preset-controlled `ab_bd_policy` (`strict_empty` for 1:1 15M baseline
      parity vs `include_fallback_e` for single-variable ablations) and `ab_draw_cap_policy`
-     (`keep` vs `drop_endgame` vs `drop_all`).
-  4. Exact MCTS/AB and ply-band quotas (including optional `55-79 / 80-94 / 95+` endgame
-     sub-quotas), uniform sampling across declared sources with `min_source_frac` anti-drop
-     guard (preventing any declared source from being silently excluded to 0%).
-  5. Immutable per-build workspace (`build_<id>`), atomic `.build.lock` preventing concurrent
-     overwrite races, zero append-mode teacher buckets (eliminating stale-cache shadowing),
-     and mandatory reload-from-disk fail-closed `audit.json` (with per-shard SHA-256 digests).
+     (`keep` vs `drop_endgame` vs `drop_all`). Historical unversioned AB records default to v1.
+  4. Exact MCTS/AB and ply-band quotas apportioned proportionally across buckets by real
+     teacher-hit availability (eliminating hash-skew deficits and density distortion),
+     with post-quantization per-source accounting and `min_source_frac` anti-drop guard.
+  5. Immutable per-build workspace (`build_<id>`), atomic `.build.lock`, stage-then-publish
+     overwrite safety (never deleting existing datasets before precheck & staged audit pass),
+     recursive trainer-aligned file discovery, and mandatory reload-from-disk fail-closed
+     `audit.json` (with 58-byte D4 zero-leakage recheck and per-shard SHA-256 digests).
 """
 
 from __future__ import annotations
@@ -30,14 +31,13 @@ import errno
 import gc
 import glob
 import gzip
-import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
-import tempfile
 import time
 from typing import Any
 import uuid
@@ -82,6 +82,7 @@ BUILD_LOCK_FILENAME = ".build.lock"
 VALID_TEACHER_MODES = ("paired_teacher", "pure_b24_npz", "evalraw_npz")
 VALID_AB_BD_POLICIES = ("strict_empty", "include_fallback_e")
 VALID_AB_DRAW_CAP_POLICIES = ("keep", "drop_endgame", "drop_all")
+_SHARD_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 TEA_DTYPE = np.dtype(
     [
@@ -145,6 +146,9 @@ _MIX_K = np.array(
     ],
     dtype=np.uint64,
 )
+_HASH_SEED = np.uint64(0x243F6A8885A308D3)
+_FINAL_MIX1 = np.uint64(0xFF51AFD7ED558CCD)
+_FINAL_MIX2 = np.uint64(0xC4CEB9FE1A85EC53)
 
 
 class DatasetAuditError(RuntimeError):
@@ -169,7 +173,8 @@ class RawMctsSourceSpec:
 class RawAbSourceSpec:
     name: str
     src_dir: str
-    default_version: int = 2
+    # Historical ab_w1/ab_w2 shards omit `v` and `bd`; default to v1 unless record specifies `v`.
+    default_version: int = 1
 
 
 @dataclass
@@ -192,7 +197,6 @@ class OfficialBuildConfig:
     ab_rows: int = 7_500_000
     ply_lt55_frac: float = 0.89
     ply_ge55_frac: float = 0.11
-    # Optional fine-grained endgame caps (None = natural proportion within ply>=55 quota)
     max_ply_ge80_frac: float | None = None
     max_ply_ge95_frac: float | None = None
     max_draw_cap_ge80_frac: float | None = None
@@ -211,16 +215,80 @@ class OfficialBuildConfig:
 
 
 def hash_buckets(canon_board: np.ndarray, num_buckets: int) -> np.ndarray:
+    """Uniform 64-bit SplitMix64-style bucket hash over 58-byte canonical D4 boards."""
     n = len(canon_board)
     flat = np.ascontiguousarray(canon_board).reshape(n, BOARD_KEY_BYTES)
     padded = np.zeros((n, 64), dtype=np.uint8)
     padded[:, :BOARD_KEY_BYTES] = flat
     words = padded.view(np.uint64)
-    h = np.zeros(n, dtype=np.uint64)
+    h = np.full(n, _HASH_SEED, dtype=np.uint64)
     for i in range(8):
-        h ^= words[:, i] * _MIX_K[i]
-        h ^= h >> np.uint64(33)
+        x = (words[:, i] + _MIX_K[i]) * _FINAL_MIX1
+        x ^= x >> np.uint64(33)
+        h ^= x
+        h = (h * _MIX_K[i]) ^ (h >> np.uint64(29))
+    h ^= h >> np.uint64(33)
+    h *= _FINAL_MIX1
+    h ^= h >> np.uint64(33)
+    h *= _FINAL_MIX2
+    h ^= h >> np.uint64(33)
     return (h % np.uint64(num_buckets)).astype(np.int32)
+
+
+def _apportion_quotas_by_availability(target: int, avail: Sequence[int]) -> list[int]:
+    """Apportion ``target`` rows proportionally across buckets without exceeding each bucket's capacity."""
+    n = len(avail)
+    caps = [max(0, int(a)) for a in avail]
+    tot_avail = sum(caps)
+    if target <= 0 or tot_avail <= 0:
+        return [0] * n
+    if tot_avail <= target:
+        return caps
+
+    # Hamilton / largest-remainder apportionment with exact capacity clamping
+    exact = [target * (c / tot_avail) for c in caps]
+    alloc = [min(caps[i], int(math.floor(exact[i]))) for i in range(n)]
+    rem = target - sum(alloc)
+    if rem > 0:
+        order = sorted(range(n), key=lambda i: (exact[i] - alloc[i], caps[i] - alloc[i]), reverse=True)
+        for i in order:
+            if rem <= 0:
+                break
+            if alloc[i] < caps[i]:
+                alloc[i] += 1
+                rem -= 1
+    # Final fallback sweep in case rounding clamped multiple buckets
+    while rem > 0:
+        progressed = False
+        for i in range(n):
+            if rem <= 0:
+                break
+            if alloc[i] < caps[i]:
+                alloc[i] += 1
+                rem -= 1
+                progressed = True
+        if not progressed:
+            break
+    return alloc
+
+
+def _canonical_keys_58_from_packed(bn: np.ndarray, inv_perms: np.ndarray) -> np.ndarray:
+    """Return contiguous (N, 58) uint8 canonical D4 board keys matching `d4_canonical_board_key_58`."""
+    _stones, _h64, syms = d4_canonical_key_and_sym_from_packed(bn)
+    unp = np.unpackbits(bn[:, 1:3, :], axis=2, bitorder="big")[:, :, :HW]
+    own = unp[:, 0, :]
+    opp = unp[:, 1, :]
+    own_c = np.empty_like(own)
+    opp_c = np.empty_like(opp)
+    for s in range(8):
+        m = syms == s
+        if not np.any(m):
+            continue
+        inv_p = inv_perms[s]
+        own_c[m] = own[m][:, inv_p]
+        opp_c[m] = opp[m][:, inv_p]
+    cb = np.stack([np.packbits(own_c, axis=1, bitorder="big"), np.packbits(opp_c, axis=1, bitorder="big")], axis=1)
+    return np.ascontiguousarray(cb).reshape(len(bn), BOARD_KEY_BYTES)
 
 
 def _sigmoid(x: float) -> float:
@@ -260,6 +328,9 @@ def self_test_d4() -> None:
             raise DatasetAuditError(
                 f"D4 self-test failed: s={s} c={c_test} mapped={c_mapped} argmax={int(np.argmax(cp[0]))}"
             )
+        k58 = _canonical_keys_58_from_packed(bn, inv_perms)[0].tobytes()
+        if k58 != np.ascontiguousarray(cb[0]).reshape(BOARD_KEY_BYTES).tobytes():
+            raise DatasetAuditError("D4 self-test 58-byte canonical key mismatch")
         unp = np.unpackbits(cb[0], axis=1, bitorder="big")[:, :HW]
         if int(unp[0, c_mapped]) != 0 or int(unp[1, c_mapped]) != 0:
             raise DatasetAuditError("D4 self-test mapped legal move onto occupied square")
@@ -302,14 +373,16 @@ def load_all_excluded_keys(
 
 
 def discover_mcts_train_npz_files(src_dir: str) -> list[str]:
-    """Discover KataGomo MCTS training `.npz` shards while never accidentally mixing `vdata/`."""
-    root = Path(src_dir)
+    """Discover KataGomo MCTS training `.npz` shards while strictly rejecting `vdata/`."""
+    root = Path(src_dir).resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"MCTS source directory does not exist: {src_dir}")
-    # Prefer tdata/**/*.npz subdirectories if present (standard KataGomo selfplay layout)
+    if any(part.lower() == "vdata" for part in root.parts):
+        raise DatasetAuditError(
+            f"Refusing to ingest validation directory {src_dir!r} as MCTS training data ('vdata' path component)."
+        )
     tdata_files: list[str] = []
     for cur_root, dirs, files in os.walk(root):
-        # Prune validation directories cleanly so vdata shards can never leak into train builds
         dirs[:] = sorted(d for d in dirs if d.lower() != "vdata")
         rel_parts = [p.lower() for p in Path(cur_root).relative_to(root).parts]
         if "tdata" in rel_parts:
@@ -318,7 +391,6 @@ def discover_mcts_train_npz_files(src_dir: str) -> list[str]:
                     tdata_files.append(os.path.join(cur_root, fn))
     if tdata_files:
         return sorted(tdata_files)
-    # Fallback: top-level *.npz in flat directory
     flat = sorted(str(p) for p in root.glob("*.npz") if p.is_file())
     return flat
 
@@ -340,6 +412,10 @@ def _validate_source_manifest(src_dir: str, expected_kind: str, preset_data: Map
     params = m.get("params") or {}
     if expected_kind == "mcts_selfplay":
         req = (preset_data.get("mcts") or {}).get("required_keys") or {}
+        if not req:
+            raise DatasetAuditError(
+                f"Preset {preset_data.get('preset_name')!r} defines no mcts.required_keys for source manifest verification."
+            )
         for k, expected in req.items():
             actual = params.get(k)
             if isinstance(expected, (int, float)) and not isinstance(expected, bool):
@@ -355,6 +431,10 @@ def _validate_source_manifest(src_dir: str, expected_kind: str, preset_data: Map
                 )
     elif expected_kind == "ab_datagen":
         ab_req = preset_data.get("ab") or {}
+        if not ab_req:
+            raise DatasetAuditError(
+                f"Preset {preset_data.get('preset_name')!r} defines no ab contract for source manifest verification."
+            )
         for k, expected in ab_req.items():
             actual = params.get(k)
             if isinstance(expected, (int, float)) and not isinstance(expected, bool):
@@ -422,9 +502,80 @@ def compute_ab_dynamic_wld(
     return rw, rl, rd, wmc
 
 
+def _validate_shard_prefix(prefix: str) -> None:
+    if not isinstance(prefix, str) or not _SHARD_PREFIX_RE.fullmatch(prefix) or prefix in (".", ".."):
+        raise ValueError(
+            f"shard_prefix must be a single safe filename stem (no slashes/traversal), got {prefix!r}"
+        )
+
+
+def _pair_teacher_files(ts: TeacherSourceSpec) -> list[tuple[str, str]]:
+    """Pair (src_npz, teacher_npz) strictly by matching filename or verified manifest, never blind index."""
+    src_files = sorted(glob.glob(os.path.join(ts.src_dir, "*.npz")))
+    if not src_files:
+        raise DatasetAuditError(f"Teacher source {ts.name!r} has 0 .npz files in {ts.src_dir}")
+    if ts.mode != "paired_teacher":
+        return [(sf, "") for sf in src_files]
+
+    tea_files = sorted(glob.glob(os.path.join(ts.teacher_dir, "*.npz")))
+    if len(src_files) != len(tea_files):
+        raise DatasetAuditError(
+            f"Teacher source {ts.name!r}: src shards ({len(src_files)}) != teacher shards ({len(tea_files)})"
+        )
+
+    # Check if teacher_dir carries an explicit manifest mapping src_sha256 -> teacher_file
+    manifest_map: dict[str, tuple[str, str]] = {}
+    tea_manifest = Path(ts.teacher_dir) / "manifest.json"
+    if tea_manifest.is_file():
+        try:
+            mdata = json.loads(tea_manifest.read_text(encoding="utf-8"))
+            shards_entry = mdata.get("shards") if isinstance(mdata, dict) else None
+            if isinstance(shards_entry, list):
+                for item in shards_entry:
+                    if isinstance(item, dict) and item.get("src_file") and item.get("teacher_file"):
+                        manifest_map[os.path.basename(item["src_file"])] = (
+                            str(item["teacher_file"]),
+                            str(item.get("src_sha256", "")),
+                        )
+        except Exception as exc:
+            raise DatasetAuditError(f"Unreadable teacher manifest {tea_manifest}: {exc}") from exc
+
+    tea_by_base = {os.path.basename(tf): tf for tf in tea_files}
+    tea_by_stem = {Path(tf).stem: tf for tf in tea_files}
+    pairs: list[tuple[str, str]] = []
+    for sf in src_files:
+        sbase = os.path.basename(sf)
+        sstem = Path(sf).stem
+        tf: str | None = None
+        if sbase in manifest_map:
+            tname, expected_src_sha = manifest_map[sbase]
+            cand = os.path.join(ts.teacher_dir, os.path.basename(tname))
+            if not os.path.isfile(cand):
+                raise DatasetAuditError(f"Teacher manifest {tea_manifest} references missing file {cand}")
+            if expected_src_sha and prov.sha256_file(sf) != expected_src_sha:
+                raise DatasetAuditError(
+                    f"Teacher source {ts.name!r}: src shard {sbase} SHA-256 differs from teacher manifest!"
+                )
+            tf = cand
+        elif sbase in tea_by_base:
+            tf = tea_by_base[sbase]
+        elif f"{sstem}_teacher" in tea_by_stem:
+            tf = tea_by_stem[f"{sstem}_teacher"]
+        elif f"teacher_{sstem}" in tea_by_stem:
+            tf = tea_by_stem[f"teacher_{sstem}"]
+        else:
+            raise DatasetAuditError(
+                f"Teacher source {ts.name!r}: cannot unambiguously match src shard {sbase!r} to a teacher file "
+                f"in {ts.teacher_dir} (filenames must match or provide a teacher manifest.json)."
+            )
+        pairs.append((sf, tf))
+    return pairs
+
+
 def validate_build_config(cfg: OfficialBuildConfig, *, repo_root: Path | None = None) -> tuple[dict[str, Any], str]:
     if not cfg.output_dir:
         raise ValueError("output_dir must be non-empty")
+    _validate_shard_prefix(cfg.shard_prefix)
     if cfg.shard_size <= 0:
         raise ValueError(f"shard_size must be > 0, got {cfg.shard_size}")
     if cfg.num_buckets <= 0:
@@ -464,8 +615,12 @@ def validate_build_config(cfg: OfficialBuildConfig, *, repo_root: Path | None = 
 
     preset_data, _preset_path, preset_sha = prov.load_preset(cfg.preset, repo_root=repo_root)
 
-    # Enforce formula parity with frozen preset.dataset unless single-variable override is explicitly permitted
-    ds_spec = preset_data.get("dataset") or {}
+    # Require non-empty dataset contract in preset (prevents selfplay-only presets from bypassing locks)
+    ds_spec = preset_data.get("dataset")
+    if not isinstance(ds_spec, Mapping) or not ds_spec:
+        raise DatasetAuditError(
+            f"Preset {cfg.preset!r} defines no 'dataset' section; refusing to build without a frozen dataset contract."
+        )
     formula_keys = (
         "kd_alpha",
         "ab_cp_temp",
@@ -475,10 +630,13 @@ def validate_build_config(cfg: OfficialBuildConfig, *, repo_root: Path | None = 
         "ply_lt55_frac",
         "ply_ge55_frac",
     )
+    missing_contract = [fk for fk in formula_keys if fk not in ds_spec]
+    if missing_contract:
+        raise DatasetAuditError(
+            f"Preset {cfg.preset!r} dataset section is missing required contract key(s): {', '.join(missing_contract)}"
+        )
     formula_diffs: list[str] = []
     for fk in formula_keys:
-        if fk not in ds_spec:
-            continue
         expected = ds_spec[fk]
         actual = getattr(cfg, fk)
         same = (
@@ -495,7 +653,6 @@ def validate_build_config(cfg: OfficialBuildConfig, *, repo_root: Path | None = 
             + "\nSet allow_preset_override=true explicitly for an intentional single-variable ablation."
         )
     if cfg.allow_preset_override and len(formula_diffs) > 1:
-        # Allow paired ply_lt55_frac + ply_ge55_frac to count as 1 logical ply-split change
         non_ply = [d for d in formula_diffs if not d.startswith(("ply_lt55_frac:", "ply_ge55_frac:"))]
         has_ply = len(non_ply) < len(formula_diffs)
         logical_count = len(non_ply) + (1 if has_ply else 0)
@@ -526,6 +683,10 @@ def validate_build_config(cfg: OfficialBuildConfig, *, repo_root: Path | None = 
         seen_mcts.add(ms.name)
         if not os.path.isdir(ms.src_dir):
             raise FileNotFoundError(f"MCTS source {ms.name!r} src_dir not found: {ms.src_dir}")
+        if any(part.lower() == "vdata" for part in Path(ms.src_dir).resolve().parts):
+            raise DatasetAuditError(
+                f"MCTS source {ms.name!r} points inside a 'vdata' directory: {ms.src_dir!r}"
+            )
         if cfg.require_source_manifests:
             _validate_source_manifest(ms.src_dir, "mcts_selfplay", preset_data)
         protected_dirs.append(ms.src_dir)
@@ -546,6 +707,46 @@ def validate_build_config(cfg: OfficialBuildConfig, *, repo_root: Path | None = 
         _check_no_dir_overlap(protected_dirs, cfg.temp_root)
 
     return preset_data, preset_sha
+
+
+def _preflight_inputs_and_output_dir(cfg: OfficialBuildConfig, out_dir: Path) -> None:
+    """Validate all input files/pairings and output-directory cleanliness BEFORE touching any existing output."""
+    # 1. Holdout files must exist
+    for p in list(cfg.exclude_json_books) + list(cfg.exclude_jsonl_bench):
+        if not os.path.isfile(p):
+            raise FileNotFoundError(f"Required holdout exclusion file missing: {p}")
+    # 2. Teacher shard pairings must be valid and non-empty
+    for ts in cfg.teacher_sources:
+        _pair_teacher_files(ts)
+    # 3. MCTS & AB sources must have non-empty shards
+    if cfg.mcts_rows > 0:
+        for ms in cfg.raw_mcts_sources:
+            if not discover_mcts_train_npz_files(ms.src_dir):
+                raise DatasetAuditError(f"MCTS source {ms.name!r} has 0 train .npz files under {ms.src_dir}")
+    if cfg.ab_rows > 0:
+        for ab in cfg.raw_ab_sources:
+            if not glob.glob(os.path.join(ab.src_dir, "*.jsonl.gz")):
+                raise DatasetAuditError(f"AB source {ab.name!r} has 0 .jsonl.gz files in {ab.src_dir}")
+
+    # 4. Output directory safety: forbid nested/foreign data shards even under overwrite=True!
+    if out_dir.exists():
+        managed_top = [
+            p for p in out_dir.glob(f"{cfg.shard_prefix}_*.npz") if p.is_file()
+        ]
+        if cfg.overwrite:
+            foreign = prov.find_existing_data_shards(out_dir, ignore_paths=managed_top)
+            if foreign:
+                raise DatasetAuditError(
+                    f"Refusing overwrite into {out_dir}: foreign or nested data shards exist "
+                    f"({', '.join(foreign[:4])}). Mix9 trainer loads .npz recursively; use a clean directory."
+                )
+        else:
+            existing = prov.find_existing_data_shards(out_dir)
+            if existing:
+                raise FileExistsError(
+                    f"Output directory {out_dir} already contains data shards ({', '.join(existing[:4])}). "
+                    "Use a fresh output directory or pass overwrite=true."
+                )
 
 
 @contextmanager
@@ -573,12 +774,6 @@ def _build_lock(output_dir: Path):
             pass
 
 
-def _split_quota(total: int, num_buckets: int) -> list[int]:
-    base = total // num_buckets
-    rem = total % num_buckets
-    return [base + (1 if b < rem else 0) for b in range(num_buckets)]
-
-
 def _phase1_index_teachers(cfg: OfficialBuildConfig, work_dir: Path, inv_perms: np.ndarray) -> dict[str, Any]:
     t0 = time.time()
     tea_fhs = [open(work_dir / f"tea_b{b:02d}.bin", "wb") for b in range(cfg.num_buckets)]
@@ -586,16 +781,9 @@ def _phase1_index_teachers(cfg: OfficialBuildConfig, work_dir: Path, inv_perms: 
     total = 0
     try:
         for ts in cfg.teacher_sources:
-            src_files = sorted(glob.glob(os.path.join(ts.src_dir, "*.npz")))
-            if not src_files:
-                raise DatasetAuditError(f"Teacher source {ts.name!r} has 0 .npz files in {ts.src_dir}")
-            tea_files = sorted(glob.glob(os.path.join(ts.teacher_dir, "*.npz"))) if ts.mode == "paired_teacher" else []
-            if ts.mode == "paired_teacher" and len(src_files) != len(tea_files):
-                raise DatasetAuditError(
-                    f"Teacher source {ts.name!r}: src shards ({len(src_files)}) != teacher shards ({len(tea_files)})"
-                )
+            pairs = _pair_teacher_files(ts)
             src_cnt = 0
-            for idx, sf in enumerate(src_files):
+            for sf, tf in pairs:
                 with np.load(sf) as zs:
                     bn = zs["binaryInputNCHWPacked"][:, :3, :].astype(np.uint8, copy=False)
                     if ts.mode == "pure_b24_npz":
@@ -606,10 +794,17 @@ def _phase1_index_teachers(cfg: OfficialBuildConfig, work_dir: Path, inv_perms: 
                         wld = zs[wld_key].astype(np.float32, copy=False)
                         pol = zs["teacher_pol"].astype(np.float32, copy=False)
                 if ts.mode == "paired_teacher":
-                    with np.load(tea_files[idx]) as zt:
+                    with np.load(tf) as zt:
                         wld_key = "teacher_val" if "teacher_val" in zt else "teacher_wld"
                         wld = zt[wld_key].astype(np.float32, copy=False)
                         pol = zt["teacher_pol"].astype(np.float32, copy=False)
+                        if "binaryInputNCHWPacked" in zt:
+                            t_bn = zt["binaryInputNCHWPacked"][:, :3, :].astype(np.uint8, copy=False)
+                            if t_bn.shape != bn.shape or not np.array_equal(t_bn[:, 1:3, :], bn[:, 1:3, :]):
+                                raise DatasetAuditError(
+                                    f"Teacher source {ts.name!r}: paired board mismatch between "
+                                    f"{os.path.basename(sf)} and {os.path.basename(tf)}!"
+                                )
 
                 if len(bn) != len(wld) or len(bn) != len(pol):
                     raise DatasetAuditError(
@@ -826,7 +1021,8 @@ def _phase2b_ingest_ab(
                         if cfg.ab_draw_cap_policy == "drop_all" and end_reason == "draw_cap":
                             dropped_draw_cap += len(scs)
                             continue
-                        ver = int(g.get("v", ab.default_version))
+                        # Explicit record version takes precedence; unversioned records default to ab.default_version (1)
+                        ver = int(g["v"]) if "v" in g and g["v"] is not None else int(ab.default_version)
                         pts = g.get("pt") or [0] * len(scs)
                         bds = g.get("bd") or ["?"] * len(scs)
                         idxs: list[int] = []
@@ -912,10 +1108,39 @@ def _phase2b_ingest_ab(
     }
 
 
+def _count_bucket_teacher_hits(cfg: OfficialBuildConfig, work_dir: Path) -> tuple[list[int], list[int], list[int], list[int]]:
+    """Bounded-RAM count pass measuring exact per-bucket teacher-hit availability for proportional apportionment."""
+    m_mid_av = [0] * cfg.num_buckets
+    m_end_av = [0] * cfg.num_buckets
+    a_mid_av = [0] * cfg.num_buckets
+    a_end_av = [0] * cfg.num_buckets
+    for b in range(cfg.num_buckets):
+        tea_arr = np.fromfile(work_dir / f"tea_b{b:02d}.bin", dtype=TEA_DTYPE)
+        tea_keys = np.ascontiguousarray(tea_arr["board"]).reshape(len(tea_arr), BOARD_KEY_BYTES)
+        tea_set = {tea_keys[i].tobytes() for i in range(len(tea_arr))}
+        if cfg.mcts_rows > 0:
+            m_arr = np.fromfile(work_dir / f"raw_mcts_b{b:02d}.bin", dtype=RAW_MCTS_DTYPE)
+            m_keys = np.ascontiguousarray(m_arr["board"]).reshape(len(m_arr), BOARD_KEY_BYTES)
+            hit = np.fromiter((m_keys[i].tobytes() in tea_set for i in range(len(m_arr))), dtype=bool, count=len(m_arr))
+            m_mid_av[b] = int((hit & (m_arr["ply"] < 55)).sum())
+            m_end_av[b] = int((hit & (m_arr["ply"] >= 55)).sum())
+            del m_arr, m_keys, hit
+        if cfg.ab_rows > 0:
+            a_arr = np.fromfile(work_dir / f"raw_ab_b{b:02d}.bin", dtype=RAW_AB_DTYPE)
+            a_keys = np.ascontiguousarray(a_arr["board"]).reshape(len(a_arr), BOARD_KEY_BYTES)
+            hit = np.fromiter((a_keys[i].tobytes() in tea_set for i in range(len(a_arr))), dtype=bool, count=len(a_arr))
+            a_mid_av[b] = int((hit & (a_arr["ply"] < 55)).sum())
+            a_end_av[b] = int((hit & (a_arr["ply"] >= 55)).sum())
+            del a_arr, a_keys, hit
+        del tea_arr, tea_keys, tea_set
+    return m_mid_av, m_end_av, a_mid_av, a_end_av
+
+
 def _phase3_and_4_blend_and_write(
-    cfg: OfficialBuildConfig, work_dir: Path, out_dir: Path
+    cfg: OfficialBuildConfig, work_dir: Path, stage_out_dir: Path
 ) -> dict[str, Any]:
     t0 = time.time()
+    stage_out_dir.mkdir(parents=True, exist_ok=True)
     n_out_shards = max(1, math.ceil(cfg.total_rows / cfg.shard_size))
     shard_tmp_dir = work_dir / "out_shards"
     shard_tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -927,10 +1152,12 @@ def _phase3_and_4_blend_and_write(
     target_ab_end = int(round(cfg.ab_rows * cfg.ply_ge55_frac))
     target_ab_mid = cfg.ab_rows - target_ab_end
 
-    q_mcts_mid = _split_quota(target_mcts_mid, cfg.num_buckets)
-    q_mcts_end = _split_quota(target_mcts_end, cfg.num_buckets)
-    q_ab_mid = _split_quota(target_ab_mid, cfg.num_buckets)
-    q_ab_end = _split_quota(target_ab_end, cfg.num_buckets)
+    # Apportion per-bucket quotas proportionally to real teacher-hit counts (eliminates skew deficits)
+    m_mid_av, m_end_av, a_mid_av, a_end_av = _count_bucket_teacher_hits(cfg, work_dir)
+    q_mcts_mid = _apportion_quotas_by_availability(target_mcts_mid, m_mid_av)
+    q_mcts_end = _apportion_quotas_by_availability(target_mcts_end, m_end_av)
+    q_ab_mid = _apportion_quotas_by_availability(target_ab_mid, a_mid_av)
+    q_ab_end = _apportion_quotas_by_availability(target_ab_end, a_end_av)
 
     mcts_src_counts = np.zeros(len(cfg.raw_mcts_sources), dtype=np.int64)
     ab_src_counts = np.zeros(len(cfg.raw_ab_sources), dtype=np.int64)
@@ -965,10 +1192,10 @@ def _phase3_and_4_blend_and_write(
             tea_wld = tea_arr["wld"]
             tea_pol = tea_arr["pol_u16"]
 
-            def emit_rows(boards, stms, plys, src_kind: int, src_ids, wlds, pols_f32):
+            def emit_rows(boards, stms, plys, src_kind: int, src_ids, wlds, pols_f32) -> np.ndarray:
                 n = len(boards)
                 if n == 0:
-                    return
+                    return np.zeros(0, dtype=bool)
                 unp = np.unpackbits(boards, axis=2, bitorder="big")[:, :, :HW]
                 occ = (unp[:, 0, :] | unp[:, 1, :]).astype(bool)
                 qpols = np.empty((n, HW), dtype=np.int16)
@@ -987,7 +1214,7 @@ def _phase3_and_4_blend_and_write(
                     )
                     n = len(boards)
                     if n == 0:
-                        return
+                        return keep
                 rec = np.empty(n, dtype=OUT_ROW_DTYPE)
                 rec["board"] = boards
                 rec["stm"] = stms
@@ -1003,6 +1230,7 @@ def _phase3_and_4_blend_and_write(
                 uniq, starts, counts = np.unique(dests_s, return_index=True, return_counts=True)
                 for u, st, ct in zip(uniq, starts, counts):
                     shard_fhs[int(u)].write(rec_s[st:st + ct].tobytes())
+                return keep
 
             # MCTS bucket
             if cfg.mcts_rows > 0:
@@ -1023,11 +1251,8 @@ def _phase3_and_4_blend_and_write(
                 sel_mid = rng.choice(mid_idx, size=take_mid, replace=False) if take_mid < len(mid_idx) else mid_idx
                 sel_end = rng.choice(end_idx, size=take_end, replace=False) if take_end < len(end_idx) else end_idx
                 sel = np.concatenate([sel_mid, sel_end])
-                stats["mcts_mid_kept"] += len(sel_mid)
-                stats["mcts_end_kept"] += len(sel_end)
                 if len(sel) > 0:
-                    stats["mcts_unique_boards"] += len({m_keys[i].tobytes() for i in sel})
-                    np.add.at(mcts_src_counts, m_arr["src_id"][sel], 1)
+                    emitted_keys: set[bytes] = set()
                     for cs in range(0, len(sel), 50000):
                         sl = sel[cs:cs + 50000]
                         ti = t_idx[sl]
@@ -1038,7 +1263,16 @@ def _phase3_and_4_blend_and_write(
                         bp = tea_pol[ti].astype(np.float32) * (1.0 / POL_SCALE)
                         mp = m_arr["pol_u16"][sl].astype(np.float32) * (1.0 / POL_SCALE)
                         pol = cfg.kd_alpha * bp + (1.0 - cfg.kd_alpha) * mp
-                        emit_rows(m_arr["board"][sl], m_arr["stm"][sl], m_arr["ply"][sl], 0, m_arr["src_id"][sl], wld, pol)
+                        keep = emit_rows(m_arr["board"][sl], m_arr["stm"][sl], m_arr["ply"][sl], 0, m_arr["src_id"][sl], wld, pol)
+                        kept_sl = sl[keep]
+                        if len(kept_sl) > 0:
+                            ply_k = m_arr["ply"][kept_sl]
+                            stats["mcts_mid_kept"] += int((ply_k < 55).sum())
+                            stats["mcts_end_kept"] += int((ply_k >= 55).sum())
+                            np.add.at(mcts_src_counts, m_arr["src_id"][kept_sl], 1)
+                            for i_k in kept_sl:
+                                emitted_keys.add(m_keys[i_k].tobytes())
+                    stats["mcts_unique_boards"] += len(emitted_keys)
                 del m_arr, m_keys, t_idx
 
             # AB bucket
@@ -1060,16 +1294,8 @@ def _phase3_and_4_blend_and_write(
                 sel_mid = rng.choice(mid_idx, size=take_mid, replace=False) if take_mid < len(mid_idx) else mid_idx
                 sel_end = rng.choice(end_idx, size=take_end, replace=False) if take_end < len(end_idx) else end_idx
                 sel = np.concatenate([sel_mid, sel_end])
-                stats["ab_mid_kept"] += len(sel_mid)
-                stats["ab_end_kept"] += len(sel_end)
                 if len(sel) > 0:
-                    stats["ab_unique_boards"] += len({a_keys[i].tobytes() for i in sel})
-                    np.add.at(ab_src_counts, a_arr["src_id"][sel], 1)
-                    np.add.at(ab_bd_counts, a_arr["bd_code"][sel], 1)
-                    np.add.at(ab_end_counts, a_arr["end_code"][sel], 1)
-                    ge80 = a_arr["ply"][sel] >= 80
-                    ab_ge80_total += int(ge80.sum())
-                    ab_ge80_draw_cap += int((ge80 & (a_arr["end_code"][sel] == _END_TO_CODE["draw_cap"])).sum())
+                    emitted_keys = set()
                     for cs in range(0, len(sel), 50000):
                         sl = sel[cs:cs + 50000]
                         ti = t_idx[sl]
@@ -1084,7 +1310,21 @@ def _phase3_and_4_blend_and_write(
                             idx_wm = np.nonzero(has_wm)[0]
                             pol[idx_wm] *= cfg.kd_alpha
                             pol[idx_wm, wmc[idx_wm]] += 1.0 - cfg.kd_alpha
-                        emit_rows(a_arr["board"][sl], a_arr["stm"][sl], a_arr["ply"][sl], 1, a_arr["src_id"][sl], wld, pol)
+                        keep = emit_rows(a_arr["board"][sl], a_arr["stm"][sl], a_arr["ply"][sl], 1, a_arr["src_id"][sl], wld, pol)
+                        kept_sl = sl[keep]
+                        if len(kept_sl) > 0:
+                            ply_k = a_arr["ply"][kept_sl]
+                            stats["ab_mid_kept"] += int((ply_k < 55).sum())
+                            stats["ab_end_kept"] += int((ply_k >= 55).sum())
+                            np.add.at(ab_src_counts, a_arr["src_id"][kept_sl], 1)
+                            np.add.at(ab_bd_counts, a_arr["bd_code"][kept_sl], 1)
+                            np.add.at(ab_end_counts, a_arr["end_code"][kept_sl], 1)
+                            ge80 = ply_k >= 80
+                            ab_ge80_total += int(ge80.sum())
+                            ab_ge80_draw_cap += int((ge80 & (a_arr["end_code"][kept_sl] == _END_TO_CODE["draw_cap"])).sum())
+                            for i_k in kept_sl:
+                                emitted_keys.add(a_keys[i_k].tobytes())
+                    stats["ab_unique_boards"] += len(emitted_keys)
                 del a_arr, a_keys, t_idx
 
             del tea_arr, tea_keys, tea_map, tea_wld, tea_pol
@@ -1093,7 +1333,7 @@ def _phase3_and_4_blend_and_write(
         for fh in shard_fhs:
             fh.close()
 
-    # Phase 4: shuffle each shard & write compressed .npz files + compute SHA-256
+    # Phase 4: shuffle each shard & write compressed .npz files into stage_out_dir
     shard_sha256s: dict[str, str] = {}
     written_rows = 0
     for s in range(n_out_shards):
@@ -1115,7 +1355,9 @@ def _phase3_and_4_blend_and_write(
         pt = np.zeros((n, 1, HW + 1), dtype=np.int16)
         pt[:, 0, :HW] = arr["qpol"]
         shard_name = f"{cfg.shard_prefix}_{s:04d}.npz"
-        shard_path = out_dir / shard_name
+        shard_path = stage_out_dir / shard_name
+        if shard_path.parent.resolve() != stage_out_dir.resolve():
+            raise DatasetAuditError(f"Shard path escaped staging directory: {shard_path}")
         np.savez_compressed(
             shard_path,
             binaryInputNCHWPacked=bn,
@@ -1127,6 +1369,15 @@ def _phase3_and_4_blend_and_write(
         written_rows += n
         p_bin.unlink(missing_ok=True)
 
+    mcts_total_kept = stats["mcts_mid_kept"] + stats["mcts_end_kept"]
+    ab_total_kept = stats["ab_mid_kept"] + stats["ab_end_kept"]
+    if int(mcts_src_counts.sum()) != mcts_total_kept or int(ab_src_counts.sum()) != ab_total_kept:
+        raise DatasetAuditError("Internal source-count accounting mismatch after policy quantization")
+    if mcts_total_kept + ab_total_kept != written_rows:
+        raise DatasetAuditError(
+            f"Emitted count mismatch: mcts({mcts_total_kept}) + ab({ab_total_kept}) != written({written_rows})"
+        )
+
     return {
         "written_rows": written_rows,
         "num_shards": len(shard_sha256s),
@@ -1137,11 +1388,9 @@ def _phase3_and_4_blend_and_write(
             "hit_rate": round(stats["mcts_tea_hit"] / max(stats["mcts_total_in"], 1), 5),
             "mid_kept": stats["mcts_mid_kept"],
             "end_kept": stats["mcts_end_kept"],
-            "total_kept": stats["mcts_mid_kept"] + stats["mcts_end_kept"],
+            "total_kept": mcts_total_kept,
             "unique_boards": stats["mcts_unique_boards"],
-            "natural_dup_factor": round(
-                (stats["mcts_mid_kept"] + stats["mcts_end_kept"]) / max(stats["mcts_unique_boards"], 1), 4
-            ),
+            "natural_dup_factor": round(mcts_total_kept / max(stats["mcts_unique_boards"], 1), 4),
             "per_source_kept": {ms.name: int(mcts_src_counts[i]) for i, ms in enumerate(cfg.raw_mcts_sources)},
         },
         "ab_stats": {
@@ -1150,11 +1399,9 @@ def _phase3_and_4_blend_and_write(
             "hit_rate": round(stats["ab_tea_hit"] / max(stats["ab_total_in"], 1), 5),
             "mid_kept": stats["ab_mid_kept"],
             "end_kept": stats["ab_end_kept"],
-            "total_kept": stats["ab_mid_kept"] + stats["ab_end_kept"],
+            "total_kept": ab_total_kept,
             "unique_boards": stats["ab_unique_boards"],
-            "natural_dup_factor": round(
-                (stats["ab_mid_kept"] + stats["ab_end_kept"]) / max(stats["ab_unique_boards"], 1), 4
-            ),
+            "natural_dup_factor": round(ab_total_kept / max(stats["ab_unique_boards"], 1), 4),
             "per_source_kept": {ab.name: int(ab_src_counts[i]) for i, ab in enumerate(cfg.raw_ab_sources)},
             "bd_hist": {_CODE_TO_BD[i]: int(ab_bd_counts[i]) for i in range(6)},
             "end_reason_hist": {_CODE_TO_END[i]: int(ab_end_counts[i]) for i in range(5)},
@@ -1185,15 +1432,21 @@ def audit_dataset_from_disk(
     ab_ge80_draw_cap_frac: float | None = None,
     max_draw_cap_ge80_frac: float | None = None,
 ) -> dict[str, Any]:
-    """Independent reload-from-disk fail-closed audit of every written `.npz` shard."""
+    """Independent reload-from-disk fail-closed audit matching Mix9 trainer's recursive `.npz` scan."""
     root = Path(out_dir)
-    npz_files = sorted(p for p in root.glob("*.npz") if p.is_file())
+    # Match Mix9 trainer's recursive .npz loading so hidden nested shards can never evade audit
+    npz_files = sorted(p for p in root.rglob("*.npz") if p.is_file()) if root.is_dir() else []
     violations: list[str] = []
     if not npz_files:
-        violations.append(f"No .npz shards found in {root}")
+        violations.append(f"No .npz shards found under {root}")
+
+    rel_names = [p.relative_to(root).as_posix() for p in npz_files]
+    nested = [rn for rn in rel_names if "/" in rn]
+    if nested:
+        violations.append(f"Unexpected nested .npz shard(s) found under {root}: {nested[:4]}")
 
     if expected_shard_sha256s is not None:
-        actual_names = {p.name for p in npz_files}
+        actual_names = set(rel_names)
         exp_names = set(expected_shard_sha256s.keys())
         if actual_names != exp_names:
             violations.append(
@@ -1213,26 +1466,26 @@ def audit_dataset_from_disk(
     ply_hist = np.zeros(226, dtype=np.int64)
     actual_shas: dict[str, str] = {}
 
-    for sp in npz_files:
+    for sp, rel_name in zip(npz_files, rel_names):
         sha = prov.sha256_file(sp)
-        actual_shas[sp.name] = sha
-        if expected_shard_sha256s is not None and sp.name in expected_shard_sha256s:
-            if sha != expected_shard_sha256s[sp.name]:
-                violations.append(f"SHA-256 mismatch on {sp.name}")
+        actual_shas[rel_name] = sha
+        if expected_shard_sha256s is not None and rel_name in expected_shard_sha256s:
+            if sha != expected_shard_sha256s[rel_name]:
+                violations.append(f"SHA-256 mismatch on {rel_name}")
         try:
             with np.load(sp) as z:
                 bn_raw = z["binaryInputNCHWPacked"]
                 gi_raw = z["globalInputNC"]
                 gt_raw = z["globalTargetsNC"]
                 pt_raw = z["policyTargetsNCMove"]
-                validate_npz_shard_schema(bn_raw, gi_raw, gt_raw, pt_raw, sp.name)
+                validate_npz_shard_schema(bn_raw, gi_raw, gt_raw, pt_raw, rel_name)
                 bn = bn_raw[:, :3, :].astype(np.uint8, copy=False)
                 gi = gi_raw[:, 0].astype(np.int8, copy=False)
                 gt_all = gt_raw.astype(np.float32, copy=False)
                 gt = gt_all[:, 16:19]
                 pt = pt_raw[:, 0, :HW]
         except Exception as exc:
-            violations.append(f"Schema/read error in {sp.name}: {exc}")
+            violations.append(f"Schema/read error in {rel_name}: {exc}")
             continue
 
         n = len(bn)
@@ -1262,9 +1515,10 @@ def audit_dataset_from_disk(
         occ_pol_violations += int(((pt > 0) & occ).any(axis=1).sum())
 
         if exclude_keys:
-            _st, canon_keys, _syms = d4_canonical_key_and_sym_from_packed(bn)
-            for k in canon_keys:
-                if k in exclude_keys:
+            # Rebuild exact 58-byte canonical D4 board keys matching load_all_excluded_keys!
+            k58 = _canonical_keys_58_from_packed(bn, inv_perms)
+            for i in range(n):
+                if k58[i].tobytes() in exclude_keys:
                     leak_hits += 1
 
     if total_rows < expected_total_rows - max_row_deficit or total_rows > expected_total_rows:
@@ -1331,6 +1585,7 @@ def audit_dataset_from_disk(
         "violations": violations,
         "total_rows": total_rows,
         "num_shards": len(npz_files),
+        "policy_sum": policy_sum,
         "shard_sha256s": actual_shas,
         "mean_wld": [round(float(x / max(total_rows, 1)), 5) for x in wld_sum],
         "ply_bands": {
@@ -1362,23 +1617,17 @@ def run_build(cfg: OfficialBuildConfig, *, repo_root: Path | None = None) -> dic
     git_info = prov.git_provenance(repo_root=repo_root, require_clean=cfg.require_clean_git)
 
     out_dir = Path(cfg.output_dir)
-    if out_dir.exists():
-        existing_shards = prov.find_existing_data_shards(out_dir)
-        if existing_shards and not cfg.overwrite:
-            raise FileExistsError(
-                f"Output directory {out_dir} already contains data shards ({', '.join(existing_shards[:4])}). "
-                "Use a fresh output directory or pass overwrite=true."
-            )
+    # Pre-check inputs & output directory BEFORE acquiring lock or mutating any existing shards
+    _preflight_inputs_and_output_dir(cfg, out_dir)
 
     build_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
     temp_base = Path(cfg.temp_root) if cfg.temp_root else (out_dir.parent / f".tmp_build_{build_id}")
     work_dir = temp_base / f"build_{build_id}"
+    stage_out_dir = work_dir / "staged_out"
 
     with _build_lock(out_dir):
-        if cfg.overwrite:
-            for p in list(out_dir.glob("*.npz")) + [out_dir / AUDIT_FILENAME, out_dir / MANIFEST_FILENAME]:
-                if p.is_file():
-                    p.unlink()
+        # Re-check output directory cleanliness inside lock
+        _preflight_inputs_and_output_dir(cfg, out_dir)
 
         work_dir.mkdir(parents=True, exist_ok=False)
         try:
@@ -1387,29 +1636,47 @@ def run_build(cfg: OfficialBuildConfig, *, repo_root: Path | None = None) -> dic
             p1 = _phase1_index_teachers(cfg, work_dir, inv_perms)
             p2a = _phase2a_ingest_mcts(cfg, work_dir, excl, inv_perms) if cfg.mcts_rows > 0 else {}
             p2b = _phase2b_ingest_ab(cfg, work_dir, excl, perms, inv_perms) if cfg.ab_rows > 0 else {}
-            p34 = _phase3_and_4_blend_and_write(cfg, work_dir, out_dir)
+            p34 = _phase3_and_4_blend_and_write(cfg, work_dir, stage_out_dir)
+
+            # Audit staged shards BEFORE replacing any pre-existing files in out_dir!
+            audit = audit_dataset_from_disk(
+                stage_out_dir,
+                expected_total_rows=cfg.total_rows,
+                max_row_deficit=cfg.max_row_deficit,
+                policy_sum=cfg.policy_sum,
+                exclude_keys=excl,
+                expected_shard_sha256s=p34["shard_sha256s"],
+                expected_ply_ge55_frac=cfg.ply_ge55_frac,
+                max_ply_ge80_frac=cfg.max_ply_ge80_frac,
+                max_ply_ge95_frac=cfg.max_ply_ge95_frac,
+                mcts_per_source_kept=p34["mcts_stats"]["per_source_kept"] if cfg.mcts_rows > 0 else None,
+                ab_per_source_kept=p34["ab_stats"]["per_source_kept"] if cfg.ab_rows > 0 else None,
+                min_source_frac=cfg.min_source_frac,
+                ab_ge80_draw_cap_frac=p34["ab_stats"]["ge80_draw_cap_frac"] if cfg.ab_rows > 0 else None,
+                max_draw_cap_ge80_frac=cfg.max_draw_cap_ge80_frac,
+            )
+            if not audit["pass"]:
+                raise DatasetAuditError(
+                    "Staged reload-from-disk dataset audit FAILED (existing output left untouched):\n  - "
+                    + "\n  - ".join(audit["violations"])
+                )
+
+            # Publish staged shards into out_dir only after staged audit passed!
+            if cfg.overwrite:
+                for old_p in list(out_dir.glob(f"{cfg.shard_prefix}_*.npz")) + [
+                    out_dir / AUDIT_FILENAME,
+                    out_dir / MANIFEST_FILENAME,
+                ]:
+                    if old_p.is_file():
+                        old_p.unlink()
+            for staged_npz in sorted(stage_out_dir.glob("*.npz")):
+                shutil.move(str(staged_npz), str(out_dir / staged_npz.name))
         finally:
             if not cfg.keep_temp:
                 shutil.rmtree(work_dir, ignore_errors=True)
                 if not cfg.temp_root:
                     shutil.rmtree(temp_base, ignore_errors=True)
 
-        audit = audit_dataset_from_disk(
-            out_dir,
-            expected_total_rows=cfg.total_rows,
-            max_row_deficit=cfg.max_row_deficit,
-            policy_sum=cfg.policy_sum,
-            exclude_keys=excl,
-            expected_shard_sha256s=p34["shard_sha256s"],
-            expected_ply_ge55_frac=cfg.ply_ge55_frac,
-            max_ply_ge80_frac=cfg.max_ply_ge80_frac,
-            max_ply_ge95_frac=cfg.max_ply_ge95_frac,
-            mcts_per_source_kept=p34["mcts_stats"]["per_source_kept"] if cfg.mcts_rows > 0 else None,
-            ab_per_source_kept=p34["ab_stats"]["per_source_kept"] if cfg.ab_rows > 0 else None,
-            min_source_frac=cfg.min_source_frac,
-            ab_ge80_draw_cap_frac=p34["ab_stats"]["ge80_draw_cap_frac"] if cfg.ab_rows > 0 else None,
-            max_draw_cap_ge80_frac=cfg.max_draw_cap_ge80_frac,
-        )
         audit["build_id"] = build_id
         audit["preset_name"] = str(preset_data["preset_name"])
         audit["preset_sha256"] = preset_sha
@@ -1436,12 +1703,18 @@ def run_build(cfg: OfficialBuildConfig, *, repo_root: Path | None = None) -> dic
             "elapsed_total_s": round(time.time() - t_all, 2),
         }
         prov._atomic_write_json(out_dir / MANIFEST_FILENAME, manifest)
-
-        if not audit["pass"]:
-            raise DatasetAuditError(
-                "Reload-from-disk dataset audit FAILED:\n  - " + "\n  - ".join(audit["violations"])
-            )
     return manifest
+
+
+def _strict_bool(raw: Mapping[str, Any], key: str, default: bool) -> bool:
+    if key not in raw:
+        return default
+    val = raw[key]
+    if not isinstance(val, bool):
+        raise ValueError(
+            f"Config key {key!r} must be a YAML boolean (true/false), got {type(val).__name__} ({val!r})."
+        )
+    return val
 
 
 def load_build_config(path: str | Path, *, repo_root: Path | None = None) -> OfficialBuildConfig:
@@ -1452,7 +1725,6 @@ def load_build_config(path: str | Path, *, repo_root: Path | None = None) -> Off
     preset_data, _, _ = prov.load_preset(preset_name, repo_root=repo_root)
     ds_defaults = dict(preset_data.get("dataset") or {})
 
-    # Populate defaults from frozen preset unless explicitly specified in build config
     def _get(key: str, fallback: Any) -> Any:
         if key in raw:
             return raw[key]
@@ -1493,11 +1765,11 @@ def load_build_config(path: str | Path, *, repo_root: Path | None = None) -> Off
         ab_draw_cap_policy=str(_get("ab_draw_cap_policy", "keep")),
         min_source_frac=float(raw.get("min_source_frac", 0.001)),
         max_row_deficit=int(raw.get("max_row_deficit", 0)),
-        require_source_manifests=bool(raw.get("require_source_manifests", False)),
-        require_clean_git=bool(raw.get("require_clean_git", True)),
-        allow_preset_override=bool(raw.get("allow_preset_override", False)),
-        overwrite=bool(raw.get("overwrite", False)),
-        keep_temp=bool(raw.get("keep_temp", False)),
+        require_source_manifests=_strict_bool(raw, "require_source_manifests", False),
+        require_clean_git=_strict_bool(raw, "require_clean_git", True),
+        allow_preset_override=_strict_bool(raw, "allow_preset_override", False),
+        overwrite=_strict_bool(raw, "overwrite", False),
+        keep_temp=_strict_bool(raw, "keep_temp", False),
     )
 
 
@@ -1534,6 +1806,11 @@ def main(argv: list[str] | None = None) -> int:
             prev = json.loads(prev_audit_path.read_text(encoding="utf-8"))
             if prev.get("pass") is not True:
                 raise DatasetAuditError(f"Existing {prev_audit_path} has pass={prev.get('pass')!r} (not PASS).")
+            shard_shas = prev.get("shard_sha256s")
+            if not isinstance(shard_shas, dict) or not shard_shas:
+                raise DatasetAuditError(
+                    f"Existing {prev_audit_path} is missing non-empty 'shard_sha256s' digest manifest."
+                )
             _, inv_perms = _build_d4_tables()
             excl = (
                 load_all_excluded_keys(args.exclude_json, args.exclude_jsonl, inv_perms)
@@ -1544,8 +1821,9 @@ def main(argv: list[str] | None = None) -> int:
                 ds_dir,
                 expected_total_rows=int(prev["total_rows"]),
                 max_row_deficit=0,
+                policy_sum=int(prev.get("policy_sum", DEFAULT_POLICY_SUM)),
                 exclude_keys=excl,
-                expected_shard_sha256s=prev.get("shard_sha256s"),
+                expected_shard_sha256s=shard_shas,
             )
             print(json.dumps(res, indent=2))
             return 0 if res["pass"] else 2
