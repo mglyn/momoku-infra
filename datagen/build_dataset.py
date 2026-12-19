@@ -268,6 +268,10 @@ class DatasetBuildConfig:
     overwrite: bool = False
     keep_temp: bool = False
 
+    def __post_init__(self) -> None:
+        self.overwrite = _strict_bool_value("overwrite", self.overwrite)
+        self.keep_temp = _strict_bool_value("keep_temp", self.keep_temp)
+
 
 def hash_buckets(canon_board: np.ndarray, num_buckets: int) -> np.ndarray:
     """Uniform 64-bit SplitMix64-style bucket hash over 58-byte canonical D4 boards."""
@@ -408,22 +412,29 @@ def load_all_excluded_keys(
                 if not line:
                     continue
                 obj = json.loads(line)
-                mvs = obj.get("moves") or obj.get("move_list")
-                if isinstance(mvs, list) and mvs:
-                    pts: list[int] = []
-                    for mv in mvs:
-                        if isinstance(mv, str) and "," in mv:
-                            x, y = map(int, mv.split(","))
-                            pts.append(y * BOARD_SIZE + x)
-                        elif isinstance(mv, (list, tuple)) and len(mv) == 2:
-                            pts.append(int(mv[1]) * BOARD_SIZE + int(mv[0]))
-                        elif isinstance(mv, int):
-                            pts.append(mv)
-                    if pts:
-                        b = pts[0::2]
-                        w = pts[1::2]
-                        own, opp = (b, w) if (len(pts) % 2 == 0) else (w, b)
-                        excl.add(d4_canonical_board_key_58(own, opp, inv_perms))
+                if "moves" in obj:
+                    mvs = obj["moves"]
+                elif "move_list" in obj:
+                    mvs = obj["move_list"]
+                else:
+                    continue
+                if not isinstance(mvs, list):
+                    raise ValueError(f"Holdout JSONL {p} has non-list moves field: {mvs!r}")
+                pts: list[int] = []
+                for mv in mvs:
+                    if isinstance(mv, str) and "," in mv:
+                        x, y = map(int, mv.split(","))
+                        pts.append(y * BOARD_SIZE + x)
+                    elif isinstance(mv, (list, tuple)) and len(mv) == 2:
+                        pts.append(int(mv[1]) * BOARD_SIZE + int(mv[0]))
+                    elif isinstance(mv, int) and not isinstance(mv, bool):
+                        pts.append(mv)
+                    else:
+                        raise ValueError(f"Holdout JSONL {p} contains unparseable move {mv!r} in {mvs!r}")
+                b = pts[0::2]
+                w = pts[1::2]
+                own, opp = (b, w) if (len(pts) % 2 == 0) else (w, b)
+                excl.add(d4_canonical_board_key_58(own, opp, inv_perms))
     return excl
 
 
@@ -509,15 +520,24 @@ def _validate_shard_prefix(prefix: str) -> None:
         )
 
 
+def _list_files_literal(dir_path: str, suffix: str) -> list[str]:
+    """List top-level files matching suffix without interpreting glob wildcards in dir_path."""
+    root = Path(dir_path)
+    if not root.is_dir():
+        return []
+    low_suf = suffix.lower()
+    return sorted(str(p) for p in root.iterdir() if p.is_file() and p.name.lower().endswith(low_suf))
+
+
 def _pair_teacher_files(ts: TeacherSourceSpec) -> list[tuple[str, str, dict[str, Any] | None]]:
     """Pair (src_npz, teacher_npz, manifest_meta) strictly via verified manifest or matching filename."""
-    src_files = sorted(glob.glob(os.path.join(ts.src_dir, "*.npz")))
+    src_files = _list_files_literal(ts.src_dir, ".npz")
     if not src_files:
         raise DatasetAuditError(f"Teacher source {ts.name!r} has 0 .npz files in {ts.src_dir}")
     if ts.mode != "paired_teacher":
         return [(sf, "", None) for sf in src_files]
 
-    tea_files = sorted(glob.glob(os.path.join(ts.teacher_dir, "*.npz")))
+    tea_files = _list_files_literal(ts.teacher_dir, ".npz")
     if len(src_files) != len(tea_files):
         raise DatasetAuditError(
             f"Teacher source {ts.name!r}: src shards ({len(src_files)}) != teacher shards ({len(tea_files)})"
@@ -723,7 +743,7 @@ def _preflight_inputs_and_output_dir(cfg: DatasetBuildConfig, out_dir: Path) -> 
                 raise DatasetAuditError(f"MCTS source {ms.name!r} has 0 train .npz files under {ms.src_dir}")
     if cfg.ab_rows > 0:
         for ab in cfg.raw_ab_sources:
-            if not glob.glob(os.path.join(ab.src_dir, "*.jsonl.gz")):
+            if not _list_files_literal(ab.src_dir, ".jsonl.gz"):
                 raise DatasetAuditError(f"AB source {ab.name!r} has 0 .jsonl.gz files in {ab.src_dir}")
 
     # 4. Output directory safety: forbid nested/foreign data shards even under overwrite=True!
@@ -832,11 +852,12 @@ def _phase1_index_teachers(cfg: DatasetBuildConfig, work_dir: Path, inv_perms: n
                     raise DatasetAuditError(
                         f"Teacher shard length mismatch in {ts.name}:{sf}: bn={len(bn)} wld={len(wld)} pol={len(pol)}"
                     )
-                bn_chk = bn.copy()
-                bn_chk[:, 0, :] = ON_BOARD_PACKED
-                valid = valid_board_mask(bn_chk) & valid_wld_mask(wld)
+                no_overlap = ~np.any((bn[:, 1, :] & bn[:, 2, :]) != 0, axis=1)
+                valid = valid_board_mask(bn) & no_overlap & valid_wld_mask(wld)
                 if not np.all(valid):
-                    bn_chk, wld, pol = bn_chk[valid], wld[valid], pol[valid]
+                    bn_chk, wld, pol = bn[valid].copy(), wld[valid], pol[valid]
+                else:
+                    bn_chk = bn.copy()
                 if len(bn_chk) == 0:
                     continue
                 cb, cp, _, _ = canonicalize_boards_and_policies(bn_chk, pol, inv_perms)
@@ -884,11 +905,12 @@ def _phase2a_ingest_mcts(
                     wld = z["globalTargetsNC"][:, 16:19].astype(np.float32, copy=False)
                     pol = z["policyTargetsNCMove"][:, 0, :HW].astype(np.float32, copy=False)
                 total_raw += len(bn)
-                bn_chk = bn.copy()
-                bn_chk[:, 0, :] = ON_BOARD_PACKED
-                valid = valid_board_mask(bn_chk) & valid_wld_mask(wld)
+                no_overlap = ~np.any((bn[:, 1, :] & bn[:, 2, :]) != 0, axis=1)
+                valid = valid_board_mask(bn) & no_overlap & valid_wld_mask(wld)
                 if not np.all(valid):
-                    bn_chk, wld, pol = bn_chk[valid], wld[valid], pol[valid]
+                    bn_chk, wld, pol = bn[valid].copy(), wld[valid], pol[valid]
+                else:
+                    bn_chk = bn.copy()
                 if len(bn_chk) == 0:
                     continue
                 cb, cp, stones, _ = canonicalize_boards_and_policies(bn_chk, pol, inv_perms)
@@ -1021,7 +1043,7 @@ def _phase2b_ingest_ab(
 
     try:
         for src_id, ab in enumerate(cfg.raw_ab_sources):
-            files = sorted(glob.glob(os.path.join(ab.src_dir, "*.jsonl.gz")))
+            files = _list_files_literal(ab.src_dir, ".jsonl.gz")
             if not files:
                 raise DatasetAuditError(f"AB source {ab.name!r} has 0 .jsonl.gz files in {ab.src_dir}")
             d_start = total_kept
@@ -1374,6 +1396,7 @@ def _phase3_and_4_blend_and_write(
         gt = np.zeros((n, 27), dtype=np.float32)
         for slot in (0, 4, 8, 12, 16):
             gt[:, slot:slot + 3] = arr["wld"]
+        gt[:, 25:27] = 1.0
         pt = np.zeros((n, 1, HW + 1), dtype=np.int16)
         pt[:, 0, :HW] = arr["qpol"]
         shard_name = f"{cfg.shard_prefix}_{s:04d}.npz"
@@ -1513,7 +1536,7 @@ def audit_dataset_from_disk(
         n = len(bn)
         total_rows += n
 
-        vb = valid_board_mask(bn)
+        vb = valid_board_mask(bn) & (~np.any((bn[:, 1, :] & bn[:, 2, :]) != 0, axis=1))
         vw = valid_wld_mask(gt)
         bad_board_rows += int((~vb).sum())
         bad_wld_rows += int((~vw).sum())
@@ -1696,22 +1719,23 @@ def _publish_staged_with_rollback(
         publish_ok = True
     except BaseException:
         # Roll back: remove partially published new files and restore original backed-up files!
+        unlink_failed: list[tuple[str, str]] = []
         for p in reversed(moved_in):
             try:
                 if p.exists():
                     p.unlink()
-            except OSError:
-                pass
+            except OSError as exc:
+                unlink_failed.append((p.name, str(exc)))
         for orig_p, bak_p in reversed(backed_up):
             try:
                 if bak_p.exists():
                     os.replace(bak_p, orig_p)
             except OSError as exc:
                 rollback_failed.append((orig_p.name, str(exc)))
-        if rollback_failed:
+        if unlink_failed or rollback_failed:
             print(
-                f"ERROR [DATASET]: Publish rollback failed for {rollback_failed}; "
-                f"unrecovered backups preserved in {pub_backup}",
+                f"ERROR [DATASET]: Incomplete publish rollback (unlink_failed={unlink_failed}, "
+                f"restore_failed={rollback_failed}); unrecovered backups preserved in {pub_backup}",
                 file=sys.stderr,
             )
         raise

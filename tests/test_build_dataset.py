@@ -353,8 +353,12 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
             self.assertEqual(bod.main(["audit", "--dir", str(out_dir)]), 2)
             aud_path.write_text(json.dumps(aud_obj), encoding="utf-8")
 
-            # Tampering with a shard fails CLI audit via SHA-256 mismatch
+            # Verify output shards set valid sample weights gt[:, 25:27] == 1.0 (P2-02)
             first_npz = sorted(out_dir.glob("*.npz"))[0]
+            with np.load(first_npz) as zchk:
+                self.assertTrue(np.allclose(zchk["globalTargetsNC"][:, 25:27], 1.0))
+
+            # Tampering with a shard fails CLI audit via SHA-256 mismatch
             first_npz.write_bytes(first_npz.read_bytes() + b"\x00")
             self.assertEqual(bod.main(["audit", "--dir", str(out_dir)]), 2)
 
@@ -390,6 +394,35 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
             res = bod.audit_dataset_from_disk(ds_dir, expected_total_rows=8, exclude_keys=excl_keys)
             self.assertFalse(res["pass"])
             self.assertEqual(res["invariants"]["leak_hits"], 8)
+
+            # P1-01: Empty-board Oracle JSONL (`moves: []`) MUST generate canonical empty key & catch leakage!
+            oracle_jsonl = tdp / "oracle_empty.jsonl"
+            oracle_jsonl.write_text(
+                json.dumps({"moves": []}) + "\n" + json.dumps({"moves": ["7,7", "7,8"]}) + "\n",
+                encoding="utf-8",
+            )
+            excl_empty = bod.load_all_excluded_keys([], [str(oracle_jsonl)], inv_perms)
+            self.assertIn(bod.d4_canonical_board_key_58([], [], inv_perms), excl_empty)
+            self.assertEqual(len(excl_empty), 2)
+
+            empty_ds = tdp / "empty_board_ds"
+            eb, estm = _pack_board_from_moves([])
+            eqpol = np.zeros(225, dtype=np.int16)
+            eqpol[112] = 30000
+            _write_npz_shard(empty_ds / "mix9_ds_0000.npz", [eb], [estm], [[0.5, 0.3, 0.2]], [eqpol], policy_dtype=np.int16)
+            res_empty = bod.audit_dataset_from_disk(empty_ds, expected_total_rows=1, exclude_keys=excl_empty)
+            self.assertFalse(res_empty["pass"])
+            self.assertEqual(res_empty["invariants"]["leak_hits"], 1)
+
+            # P2-01: Overlapping black+white stones on same cell MUST fail reload audit!
+            ov_ds = tdp / "overlap_ds"
+            ob = eb.copy()
+            ob[1, 0] |= 0x80
+            ob[2, 0] |= 0x80
+            _write_npz_shard(ov_ds / "mix9_ds_0000.npz", [ob], [estm], [[0.5, 0.3, 0.2]], [eqpol], policy_dtype=np.int16)
+            res_ov = bod.audit_dataset_from_disk(ov_ds, expected_total_rows=1)
+            self.assertFalse(res_ov["pass"])
+            self.assertEqual(res_ov["invariants"]["bad_board_rows"], 1)
 
     def test_paired_teacher_rejects_mismatched_boards_and_filenames(self):
         """Regression test for R1-02."""
@@ -691,6 +724,28 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
             )
             self.assertFalse(res_drop["pass"])
             self.assertTrue(any("ab_v1" in v for v in res_drop["violations"]))
+
+            # P2-05: Direct Python API rejects stringified booleans on DatasetBuildConfig
+            with self.assertRaises(ValueError):
+                bod.DatasetBuildConfig(
+                    output_dir=str(tdp / "out_bstr"),
+                    teacher_sources=[bod.TeacherSourceSpec(name="t", src_dir=str(tea), mode="evalraw_npz")],
+                    raw_mcts_sources=[bod.RawMctsSourceSpec(name="m", src_dir=str(mcts))],
+                    raw_ab_sources=[],
+                    overwrite="false",
+                )
+
+            # P2-03: Bracketed directory names like v8[1] are treated literally (never glob-expanded to v81)
+            br_good = tdp / "v8[1]"
+            br_sib = tdp / "v81"
+            br_good.mkdir()
+            br_sib.mkdir()
+            (br_sib / "wrong.npz").write_bytes(b"sib")
+            (br_good / "right.npz").write_bytes(b"good")
+            self.assertEqual(
+                [Path(x).name for x in bod._list_files_literal(str(br_good), ".npz")],
+                ["right.npz"],
+            )
 
             locked_dir = tdp / "locked_out"
             with bod._build_lock(locked_dir):
