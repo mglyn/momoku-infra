@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -65,6 +66,77 @@ from unify_dataset import (  # noqa: E402
     d4_canonical_board_key_58,
     load_excluded_book_keys,
 )
+
+
+def quantize_policy_largest_remainder_batch(
+    pols_f32: np.ndarray, occ: np.ndarray, target_sum: int = 30000
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized exact-parity batch version of `clean_npz.quantize_policy_largest_remainder`.
+
+    Guarantees per kept row:
+      - `q[occ].sum() == 0`
+      - `q.min() >= 0`
+      - `int(q.sum()) == target_sum`
+    Returns `(qpols_i16[N, 225], keep_mask[N])`.
+    """
+    if type(target_sum) is not int or target_sum <= 0 or target_sum > 32767:
+        raise ValueError(f"target_sum must be an int in [1, 32767], got {target_sum!r}")
+    n = int(pols_f32.shape[0])
+    if n == 0:
+        return np.empty((0, HW), dtype=np.int16), np.zeros(0, dtype=bool)
+    if pols_f32.shape != (n, HW) or occ.shape != (n, HW):
+        raise ValueError(f"Unexpected shapes pols={pols_f32.shape}, occ={occ.shape}, expected ({n}, {HW})")
+
+    valid = np.isfinite(pols_f32).all(axis=1) & (pols_f32.min(axis=1) >= 0.0)
+    clean = np.where(occ, 0.0, pols_f32.astype(np.float64))
+    mass = clean.sum(axis=1)
+    valid &= np.isfinite(mass) & (mass > 0.0)
+
+    p = np.zeros((n, HW), dtype=np.float32)
+    if np.any(valid):
+        p[valid] = (clean[valid] / mass[valid, None]).astype(np.float32)
+
+    legal_pos = (~occ) & (p > 0.0)
+    valid &= legal_pos.any(axis=1)
+
+    scaled = p.astype(np.float64) * float(target_sum)
+    floored = np.floor(scaled).astype(np.int32)
+    floored[occ] = 0
+    rem = target_sum - floored.sum(axis=1)
+
+    rank = np.arange(HW, dtype=np.int32)[None, :]
+
+    pos_rows = np.nonzero(valid & (rem > 0))[0]
+    if len(pos_rows) > 0:
+        lp_sub = legal_pos[pos_rows]
+        frac = np.where(lp_sub, scaled[pos_rows] - floored[pos_rows], -1.0)
+        order = np.argsort(-frac, axis=1, kind="mergesort")
+        ordered_legal = np.take_along_axis(lp_sub, order, axis=1)
+        take = (rank < rem[pos_rows, None]) & ordered_legal
+        rr, cc = np.nonzero(take)
+        if len(rr) > 0:
+            floored[pos_rows[rr], order[rr, cc]] += 1
+
+    neg_rows = np.nonzero(valid & (rem < 0))[0]
+    if len(neg_rows) > 0:
+        cand_sub = (~occ[neg_rows]) & (floored[neg_rows] > 0)
+        frac = np.where(cand_sub, scaled[neg_rows] - floored[neg_rows], 2.0)
+        order = np.argsort(frac, axis=1, kind="mergesort")
+        ordered_cand = np.take_along_axis(cand_sub, order, axis=1)
+        take = (rank < (-rem[neg_rows])[:, None]) & ordered_cand
+        rr, cc = np.nonzero(take)
+        if len(rr) > 0:
+            floored[neg_rows[rr], order[rr, cc]] -= 1
+
+    ok = (
+        valid
+        & (floored.sum(axis=1) == target_sum)
+        & (floored.min(axis=1) >= 0)
+        & (floored.max(axis=1) <= 32767)
+        & (~((floored != 0) & occ).any(axis=1))
+    )
+    qpols = np.where(ok[:, None], floored, 0).astype(np.int16)
+    return qpols, ok
 
 
 def sha256_file(path: str | Path) -> str:
@@ -1054,12 +1126,23 @@ def _phase2b_ingest_ab(
                         if not line:
                             continue
                         g = json.loads(line)
+                        if not isinstance(g, dict):
+                            continue
                         mvs = g.get("mv")
                         scs = g.get("sc")
                         dps = g.get("dp") or []
-                        op = int(g.get("op", 0))
+                        op = g.get("op", 0)
                         w = g.get("w")
-                        if not mvs or not scs or len(mvs) != op + len(scs) or w not in ("B", "W", "D"):
+                        if (
+                            not isinstance(mvs, list)
+                            or not isinstance(scs, list)
+                            or type(op) is not int
+                            or op < 0
+                            or not mvs
+                            or not scs
+                            or len(mvs) != op + len(scs)
+                            or w not in ("B", "W", "D")
+                        ):
                             continue
                         end_reason = str(g.get("end", "other"))
                         if cfg.ab_draw_cap_policy == "drop_all" and end_reason == "draw_cap":
@@ -1073,10 +1156,23 @@ def _phase2b_ingest_ab(
                         ok = True
                         seen: set[int] = set()
                         for sq in mvs:
+                            if not isinstance(sq, str):
+                                ok = False
+                                break
                             parts = sq.split(",")
-                            x, y = int(parts[0]), int(parts[1])
+                            if len(parts) != 2:
+                                ok = False
+                                break
+                            try:
+                                x, y = int(parts[0]), int(parts[1])
+                            except ValueError:
+                                ok = False
+                                break
+                            if not (0 <= x < BOARD_SIZE and 0 <= y < BOARD_SIZE):
+                                ok = False
+                                break
                             cell = y * BOARD_SIZE + x
-                            if not (0 <= cell < HW) or cell in seen:
+                            if cell in seen:
                                 ok = False
                                 break
                             seen.add(cell)
@@ -1242,14 +1338,7 @@ def _phase3_and_4_blend_and_write(
                     return np.zeros(0, dtype=bool)
                 unp = np.unpackbits(boards, axis=2, bitorder="big")[:, :, :HW]
                 occ = (unp[:, 0, :] | unp[:, 1, :]).astype(bool)
-                qpols = np.empty((n, HW), dtype=np.int16)
-                keep = np.ones(n, dtype=bool)
-                for i in range(n):
-                    q, ok = quantize_policy_largest_remainder(pols_f32[i], occ[i], cfg.policy_sum)
-                    if ok:
-                        qpols[i] = q
-                    else:
-                        keep[i] = False
+                qpols, keep = quantize_policy_largest_remainder_batch(pols_f32, occ, cfg.policy_sum)
                 n_bad = int((~keep).sum())
                 if n_bad:
                     stats["dropped_bad_qpol"] += n_bad
@@ -1377,16 +1466,19 @@ def _phase3_and_4_blend_and_write(
         for fh in shard_fhs:
             fh.close()
 
-    # Phase 4: shuffle each shard & write compressed .npz files into stage_out_dir
-    shard_sha256s: dict[str, str] = {}
-    written_rows = 0
-    for s in range(n_out_shards):
+    # Phase 4: shuffle each shard & write compressed .npz files into stage_out_dir in parallel (deterministic seeds)
+    stage_out_resolved = stage_out_dir.resolve()
+    shard_seeds = rng.integers(0, (1 << 63) - 1, size=n_out_shards, dtype=np.uint64)
+
+    def _write_one_shard(s: int) -> tuple[str, str, int] | None:
         p_bin = shard_tmp_dir / f"s_{s:04d}.bin"
-        arr = np.fromfile(p_bin, dtype=OUT_ROW_DTYPE)
-        if len(arr) == 0:
+        try:
+            arr = np.fromfile(p_bin, dtype=OUT_ROW_DTYPE)
+        finally:
             p_bin.unlink(missing_ok=True)
-            continue
-        perm = rng.permutation(len(arr))
+        if len(arr) == 0:
+            return None
+        perm = np.random.default_rng(int(shard_seeds[s])).permutation(len(arr))
         arr = arr[perm]
         n = len(arr)
         bn = np.empty((n, 3, PACKED_BYTES), dtype=np.uint8)
@@ -1401,7 +1493,7 @@ def _phase3_and_4_blend_and_write(
         pt[:, 0, :HW] = arr["qpol"]
         shard_name = f"{cfg.shard_prefix}_{s:04d}.npz"
         shard_path = stage_out_dir / shard_name
-        if shard_path.parent.resolve() != stage_out_dir.resolve():
+        if shard_path.parent.resolve() != stage_out_resolved:
             raise DatasetAuditError(f"Shard path escaped staging directory: {shard_path}")
         np.savez_compressed(
             shard_path,
@@ -1410,9 +1502,22 @@ def _phase3_and_4_blend_and_write(
             globalTargetsNC=gt,
             policyTargetsNCMove=pt,
         )
-        shard_sha256s[shard_name] = sha256_file(shard_path)
+        return shard_name, sha256_file(shard_path), n
+
+    shard_sha256s: dict[str, str] = {}
+    written_rows = 0
+    max_phase4_workers = min(8, max(1, os.cpu_count() or 1), n_out_shards)
+    if max_phase4_workers <= 1:
+        results = [_write_one_shard(s) for s in range(n_out_shards)]
+    else:
+        with ThreadPoolExecutor(max_workers=max_phase4_workers) as pool:
+            results = list(pool.map(_write_one_shard, range(n_out_shards)))
+    for res in results:
+        if res is None:
+            continue
+        shard_name, digest, n = res
+        shard_sha256s[shard_name] = digest
         written_rows += n
-        p_bin.unlink(missing_ok=True)
 
     mcts_total_kept = stats["mcts_mid_kept"] + stats["mcts_end_kept"]
     ab_total_kept = stats["ab_mid_kept"] + stats["ab_end_kept"]

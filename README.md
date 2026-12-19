@@ -20,9 +20,9 @@ bash scripts/pipeline.sh katagomo-build sm_120a
 KATAGO_BIN=... STARTPOSES_DIR=... MODELS_DIR=... OUTPUT_DIR=... bash scripts/pipeline.sh selfplay
 bash scripts/pipeline.sh ab-datagen --engine ... --openings-dir ... --official-weight ... --output-dir ...
 
-# Stage 3: 8-symmetry b24 teacher labeling on GPU
-bash scripts/pipeline.sh label-stream --katago ... --model ... --in-dir ... --out-dir ...
-bash scripts/pipeline.sh relabel-ab --katago ... --model ... --input-dirs ... --output-dir ...
+# Stage 3: 8-symmetry b24 streaming teacher labeling on GPU (natively reads MCTS .npz and AB .jsonl.gz)
+bash scripts/pipeline.sh label-stream --katago ... --model ... --in-dir <mcts_tdata> --out-dir <teacher_mcts>
+bash scripts/pipeline.sh label-stream --katago ... --model ... --in-dir <ab_raw_dir> --out-dir <teacher_ab>
 
 # Stage 4: Standalone audited dataset build + reload-from-disk SHA-256 / zero-leakage audit
 bash scripts/pipeline.sh build-dataset --config build_config.yaml
@@ -49,8 +49,8 @@ FlashKataGomo MCTS Selfplay (GPU: RTX 5090 / 5090 D v2)
         │   ┌─── Momoku Alpha-Beta Selfplay (CPU cluster/host: datagen/momoku_ab_datagen.py)
         │   │    compact .jsonl.gz shards (50k nodes, 150-ply, perturb=0.10 ply<28)
         ▼   ▼
-8-Symmetry b24 Streaming Teacher Labeling (GPU: label_teacher_stream.py ~32k evals/s; relabel_ab_to_npz.py)
-        │  persistent katago evalraw -stdio (8-sym WLD + legal policy, content-addressed .npz cache)
+8-Symmetry b24 Streaming Teacher Labeling (GPU: label_teacher_stream.py ~32k evals/s)
+        │  persistent katago evalraw -stdio (natively reads MCTS .npz and AB .jsonl.gz, 100% hit rate)
         ▼
 Standalone Audited Dataset Builder (datagen/build_dataset.py)
         │  50% MCTS + 50% AB · NO global hard D4 dedup · uniform soft KD (kd_alpha=0.75)
@@ -89,8 +89,8 @@ runs are historical references; current release decisions use real game clocks.
   - [`EXPERIMENTS.md`](docs/EXPERIMENTS.md): NNUE recipes, historical experiments, Oracle scores, and audited match decisions.
 - `datagen/`:
   - `momoku_ab_datagen.py`: Multi-worker persistent-UCI Momoku Alpha-Beta selfplay generator (`.jsonl.gz`, verified defaults `50k` nodes / `150-ply`).
-  - `label_teacher_stream.py`: Persistent streaming `katago evalraw -stdio` 8-symmetry `b24` teacher labeler for `.npz` board shards (`~32k evals/s` on 1× RTX 5090).
-  - `relabel_ab_to_npz.py`: Multi-GPU KataGomo `analysis` converter for AB `.jsonl.gz` → `.npz` shards.
+  - `label_teacher_stream.py`: Persistent streaming `katago evalraw -stdio` 8-symmetry `b24` teacher labeler natively reading both MCTS `.npz` and AB `.jsonl.gz` shards (`~32k evals/s` on 1× RTX 5090).
+  - `relabel_ab_to_npz.py`: Optional/legacy multi-GPU KataGomo `analysis` converter for AB `.jsonl.gz` → `.npz`.
   - `build_dataset.py`: Standalone audited dataset builder & reload-from-disk auditor (50/50 MCTS+AB, no global hard D4 dedup, uniform soft KD, dynamic AB value lambda, 8-sym holdout exclusion, SHA-256 `audit.json`).
   - `unify_dataset.py`: Legacy D4-dedup harmonizer kept for reference/reproducibility.
 - `patches/`:

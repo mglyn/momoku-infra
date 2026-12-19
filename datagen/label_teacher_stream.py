@@ -1,24 +1,26 @@
 #!/usr/bin/env python3
 """Persistent streaming KataGomo b24 8-symmetry teacher cache labeler.
 
-Streams `.npz` board shards over a single persistent `katago evalraw -stdio`
-process with 3-stage Disk-Read -> CPU/GPU-Eval -> Disk-Write overlap:
+Streams `.npz` (MCTS) or `.jsonl.gz` (Alpha-Beta selfplay) board shards over a single
+persistent `katago evalraw -stdio` process with 3-stage Disk-Read -> CPU/GPU-Eval -> Disk-Write overlap:
 
+  - Native `.npz` and `.jsonl.gz` input support (zero intermediate `relabel-ab` conversion needed)
   - Zero process restarts (model load & CUDA autotune happen strictly once)
   - Zero temporary `/tmp/*.bin` / `/tmp/*.out` intermediate files
   - 100% full GPU batches (`avgB ~ B/B`) via direct-engine `evalraw`
   - Built-in per-shard output accuracy & invariant guard (finite WLD summing to 1,
     finite non-negative policy summing to 1, zero probability mass on occupied cells)
-  - Crash-safe atomic writes + automatic resume (skips valid existing output shards)
+  - Crash-safe atomic writes + automatic provenance-checked resume (fails closed on empty/mismatched dirs)
 
-Output `.npz` schema is directly compatible with `datagen/blend_teacher_npz.py`
-(embeds `binaryInputNCHWPacked` for content-addressed alignment).
+Output `.npz` schema is directly compatible with `datagen/build_dataset.py` (`mode: evalraw_npz`)
+and `datagen/blend_teacher_npz.py` (embeds `binaryInputNCHWPacked` for content-addressed alignment).
 """
 
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
+import gzip
 import hashlib
 import json
 import os
@@ -39,6 +41,7 @@ HW = BOARD_SIZE * BOARD_SIZE
 PACKED_BYTES = (HW + 7) // 8  # 29
 OUT_FLOATS = 3 + HW  # 228
 TEACHER_CACHE_SCHEMA_VERSION = 1
+ON_BOARD_PACKED = np.packbits(np.ones((1, HW), dtype=np.uint8), axis=1, bitorder="big")[0]
 
 
 def _read_exact(stream, nbytes: int) -> bytes:
@@ -153,7 +156,28 @@ def _check_no_dir_overlap(input_dirs: list[Path], output_dir: Path) -> None:
             )
 
 
+def _list_input_files(in_dir: Path) -> list[Path]:
+    if not in_dir.is_dir():
+        raise FileNotFoundError(f"Input directory does not exist: {in_dir}")
+    files = sorted(
+        p
+        for p in in_dir.iterdir()
+        if p.is_file()
+        and (
+            (p.name.endswith(".npz") and not p.name.endswith(".tmp.npz"))
+            or p.name.endswith(".jsonl.gz")
+        )
+    )
+    if not files:
+        raise ValueError(
+            f"No .npz or .jsonl.gz input shards found in {in_dir} "
+            "(for KataGomo selfplay output, point --in-dir to <out>/<model>/tdata)."
+        )
+    return files
+
+
 def _list_npz_files(in_dir: Path) -> list[Path]:
+    """Backward-compatible helper listing top-level `.npz` files in `in_dir`."""
     if not in_dir.is_dir():
         raise FileNotFoundError(f"Input directory does not exist: {in_dir}")
     return sorted(
@@ -161,6 +185,140 @@ def _list_npz_files(in_dir: Path) -> list[Path]:
         for p in in_dir.iterdir()
         if p.is_file() and p.name.endswith(".npz") and not p.name.endswith(".tmp.npz")
     )
+
+
+def _output_name_for_source(src_path: Path) -> str:
+    if src_path.name.endswith(".jsonl.gz"):
+        return src_path.name[: -len(".jsonl.gz")] + ".npz"
+    return src_path.name
+
+
+def load_ab_jsonl_gz_boards_3ch(src_path: Path, *, dedup_within_shard: bool = True) -> np.ndarray:
+    """Deterministically extract `(N, 3, 29)` uint8 packed boards from a Momoku AB `.jsonl.gz` shard.
+
+    Matches `datagen/build_dataset.py::_phase2b_ingest_ab` ply/move/coordinate semantics so every
+    valid AB search position (`3 <= ply < 225`) receives a 100% teacher cache hit.
+    """
+    chunk_size = 65_536
+    buf = np.zeros((chunk_size, 2, HW), dtype=np.uint8)
+    cur = 0
+    packed_chunks: list[np.ndarray] = []
+    seen_keys: set[bytes] = set()
+
+    def _flush() -> None:
+        nonlocal cur
+        if cur == 0:
+            return
+        packed_2ch = np.packbits(buf[:cur], axis=2, bitorder="big")
+        if dedup_within_shard:
+            flat = np.ascontiguousarray(packed_2ch).reshape(cur, 2 * PACKED_BYTES)
+            keep_idx: list[int] = []
+            for i in range(cur):
+                k = flat[i].tobytes()
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    keep_idx.append(i)
+            if keep_idx:
+                packed_chunks.append(packed_2ch[keep_idx].copy())
+        else:
+            packed_chunks.append(packed_2ch.copy())
+        buf[:cur] = 0
+        cur = 0
+
+    with gzip.open(src_path, "rt", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            g = json.loads(line)
+            if not isinstance(g, dict):
+                continue
+            mvs = g.get("mv")
+            scs = g.get("sc")
+            op = g.get("op", 0)
+            w = g.get("w")
+            if (
+                not isinstance(mvs, list)
+                or not isinstance(scs, list)
+                or type(op) is not int
+                or op < 0
+                or not mvs
+                or not scs
+                or len(mvs) != op + len(scs)
+                or w not in ("B", "W", "D")
+            ):
+                continue
+            idxs: list[int] = []
+            ok = True
+            seen_cells: set[int] = set()
+            for sq in mvs:
+                if not isinstance(sq, str):
+                    ok = False
+                    break
+                parts = sq.split(",")
+                if len(parts) != 2:
+                    ok = False
+                    break
+                try:
+                    x, y = int(parts[0]), int(parts[1])
+                except ValueError:
+                    ok = False
+                    break
+                if not (0 <= x < BOARD_SIZE and 0 <= y < BOARD_SIZE):
+                    ok = False
+                    break
+                cell = y * BOARD_SIZE + x
+                if cell in seen_cells:
+                    ok = False
+                    break
+                seen_cells.add(cell)
+                idxs.append(cell)
+            if not ok:
+                continue
+
+            b_pts = idxs[0:op:2]
+            w_pts = idxs[1:op:2]
+            n_sc = len(scs)
+            for step in range(n_sc):
+                ply = op + step
+                if step > 0:
+                    prev = ply - 1
+                    if (prev & 1) == 0:
+                        b_pts.append(idxs[prev])
+                    else:
+                        w_pts.append(idxs[prev])
+                if ply < 3 or ply >= HW:
+                    continue
+                stm_is_b = (ply & 1) == 0
+                own_l = b_pts if stm_is_b else w_pts
+                opp_l = w_pts if stm_is_b else b_pts
+                buf[cur, 0, own_l] = 1
+                buf[cur, 1, opp_l] = 1
+                cur += 1
+                if cur == chunk_size:
+                    _flush()
+    _flush()
+
+    if not packed_chunks:
+        return np.empty((0, 3, PACKED_BYTES), dtype=np.uint8)
+    own_opp = np.concatenate(packed_chunks, axis=0)
+    full = np.empty((own_opp.shape[0], 3, PACKED_BYTES), dtype=np.uint8)
+    full[:, 0, :] = ON_BOARD_PACKED
+    full[:, 1:3, :] = own_opp
+    return full
+
+
+def load_source_boards_3ch(src_path: Path) -> np.ndarray:
+    """Load `(N, 3, 29)` uint8 packed boards from either `.npz` or AB `.jsonl.gz`."""
+    if src_path.name.endswith(".jsonl.gz"):
+        return load_ab_jsonl_gz_boards_3ch(src_path)
+    with np.load(src_path, allow_pickle=False) as sd:
+        if "binaryInputNCHWPacked" not in sd:
+            raise ValueError(f"input shard {src_path} missing binaryInputNCHWPacked")
+        src_full = np.ascontiguousarray(sd["binaryInputNCHWPacked"], dtype=np.uint8)
+    if src_full.ndim != 3 or src_full.shape[1] < 3 or src_full.shape[2] != PACKED_BYTES:
+        raise ValueError(f"unexpected input binaryInputNCHWPacked shape {src_full.shape}")
+    return np.ascontiguousarray(src_full[:, :3, :], dtype=np.uint8)
 
 
 def _check_cached_shard(
@@ -217,13 +375,7 @@ def _check_cached_shard(
             if teacher_pol.dtype not in (np.float16, np.float32):
                 raise ValueError(f"unexpected teacher_pol dtype {teacher_pol.dtype}, expected float16/float32")
 
-            with np.load(src_path, allow_pickle=False) as sd:
-                if "binaryInputNCHWPacked" not in sd:
-                    raise ValueError(f"input shard {src_path} missing binaryInputNCHWPacked")
-                src_full = np.ascontiguousarray(sd["binaryInputNCHWPacked"], dtype=np.uint8)
-            if src_full.ndim != 3 or src_full.shape[1] < 3 or src_full.shape[2] != PACKED_BYTES:
-                raise ValueError(f"unexpected input binaryInputNCHWPacked shape {src_full.shape}")
-            src_packed = np.ascontiguousarray(src_full[:, :3, :], dtype=np.uint8)
+            src_packed = load_source_boards_3ch(src_path)
 
             if dst_packed.shape != src_packed.shape or not np.array_equal(dst_packed, src_packed):
                 raise ValueError(f"cached boards do not match current input shard {src_path.name}")
@@ -279,8 +431,8 @@ def discover_shards(
     seen_dsts: dict[str, Path] = {}
     for in_dir in in_dirs_list:
         group_out = out_root / in_dir.name if multi_dir else out_root
-        for src in _list_npz_files(in_dir):
-            dst = group_out / src.name
+        for src in _list_input_files(in_dir):
+            dst = group_out / _output_name_for_source(src)
             src_real = os.path.realpath(src)
             dst_real = os.path.realpath(dst)
             if src_real == dst_real:
@@ -438,12 +590,11 @@ def run_streaming_label(
             for src, dst in tasks:
                 if stop_evt.is_set():
                     break
-                with np.load(src, allow_pickle=False) as d:
-                    full_packed = np.ascontiguousarray(d["binaryInputNCHWPacked"], dtype=np.uint8)
-                if full_packed.ndim != 3 or full_packed.shape[1] < 3 or full_packed.shape[2] != PACKED_BYTES:
-                    raise ValueError(f"{src}: unexpected binaryInputNCHWPacked shape {full_packed.shape}")
+                full_packed = load_source_boards_3ch(src)
+                if full_packed.shape[0] == 0:
+                    raise ValueError(f"{src}: contains 0 valid board positions")
                 own_opp = np.ascontiguousarray(full_packed[:, 1:3, :], dtype=np.uint8)
-                in_q.put((src, dst, full_packed[:, :3, :].copy(), own_opp))
+                in_q.put((src, dst, full_packed, own_opp))
         except BaseException as exc:
             errors.append(exc)
             stop_evt.set()
@@ -568,7 +719,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Persistent streaming KataGomo b24 teacher cache labeler")
     ap.add_argument("--katago", type=Path, required=True, help="Path to KataGomo binary with streaming evalraw")
     ap.add_argument("--model", type=Path, required=True, help="Path to teacher model (.bin.gz)")
-    ap.add_argument("--in-dir", type=Path, action="append", required=True, help="Input .npz shard directory (repeatable)")
+    ap.add_argument("--in-dir", type=Path, action="append", required=True, help="Input .npz or AB .jsonl.gz shard directory (repeatable)")
     ap.add_argument("--out-dir", type=Path, required=True, help="Output teacher cache root directory")
     ap.add_argument("--symmetries", type=int, default=8, choices=range(1, 9))
     ap.add_argument("--batch-size", type=int, default=170, help="GPU batch size per stream (default 170 for SM120 microB=85)")
@@ -597,6 +748,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"[label_teacher_stream] Found {len(tasks)} pending shard(s) across {len(args.in_dir)} dir(s)", flush=True)
     if not tasks:
+        print("[label_teacher_stream] All shards already verified in cache; nothing to do.", flush=True)
         return 0
 
     stats = run_streaming_label(

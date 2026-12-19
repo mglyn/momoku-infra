@@ -381,5 +381,108 @@ class EvalrawStreamingTests(unittest.TestCase):
                 )
 
 
+    def test_direct_ab_jsonl_gz_streaming_label_dedup_resume_and_empty_dir_fail_closed(self):
+        import gzip
+        import json
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            katago_exe = _make_mock_katago(tdp)
+            model_a = tdp / "b24.bin.gz"
+            model_a.write_bytes(b"fake-katagomo-b24-ab")
+            meta_a = build_teacher_meta(model_path=model_a, symmetries=8, use_vcf=1, shortcircuit=True)
+
+            # 1. Empty input directory must fail closed (never silent exit 0)
+            empty_dir = tdp / "empty_in"
+            empty_dir.mkdir()
+            with self.assertRaisesRegex(ValueError, "No .npz or .jsonl.gz"):
+                discover_shards([empty_dir], tdp / "out_empty", expected_meta=meta_a)
+
+            # 2. Stem collision (foo.npz and foo.jsonl.gz in same dir) must fail closed
+            col_dir = tdp / "col_in"
+            col_dir.mkdir()
+            _write_input_shard(col_dir / "foo.npz", n_random=4, seed=1)
+            with gzip.open(col_dir / "foo.jsonl.gz", "wt", encoding="utf-8") as fh:
+                fh.write("{}\n")
+            with self.assertRaisesRegex(ValueError, "Output path collision"):
+                discover_shards([col_dir], tdp / "out_col", expected_meta=meta_a)
+
+            # 3. Direct AB .jsonl.gz streaming label: duplicate openings deduped within shard,
+            #    out-of-bounds (15,0) & (-1,1) rejected cleanly, resume skips valid cache and catches mutation.
+            ab_dir = tdp / "ab_raw"
+            ab_dir.mkdir()
+            g1 = {
+                "v": 2, "op": 3, "w": "B", "end": "five",
+                "mv": ["7,7", "7,8", "8,8", "6,6", "8,7", "6,8"],
+                "sc": [20, -15, 40], "dp": [10, 10, 10], "pt": [0, 0, 0], "bd": ["", "", ""],
+            }
+            # Shares opening ply=3 ("7,7","7,8","8,8") with g1, diverges at ply=4
+            g2 = {
+                "v": 2, "op": 3, "w": "W", "end": "draw_score",
+                "mv": ["7,7", "7,8", "8,8", "9,9", "5,5"],
+                "sc": [10, -5], "dp": [10, 10], "pt": [0, 0], "bd": ["", ""],
+            }
+            # Out-of-bounds wraparound coordinates (15,0) and (-1,1) must be skipped
+            g_oob = {
+                "v": 2, "op": 3, "w": "B", "end": "five",
+                "mv": ["7,7", "15,0", "8,8", "-1,1"],
+                "sc": [10], "dp": [10], "pt": [0], "bd": [""],
+            }
+            shard_gz = ab_dir / "w00_s0000.jsonl.gz"
+            with gzip.open(shard_gz, "wt", encoding="utf-8") as fh:
+                for rec in (g1, g2, g_oob):
+                    fh.write(json.dumps(rec) + "\n")
+
+            out_dir = tdp / "teacher_ab"
+            tasks = discover_shards([ab_dir], out_dir, expected_meta=meta_a)
+            self.assertEqual(len(tasks), 1)
+            self.assertEqual(tasks[0][0], shard_gz)
+            self.assertEqual(tasks[0][1], out_dir / "w00_s0000.npz")
+
+            stats = run_streaming_label(
+                katago_bin=katago_exe,
+                model_path=model_a,
+                tasks=tasks,
+                symmetries=8,
+                batch_size=170,
+                streams=2,
+                writer_workers=2,
+                teacher_meta=meta_a,
+            )
+            # g1 has 3 plies (3,4,5), g2 has 2 plies (3,4) where ply=3 duplicates g1 -> 4 unique boards
+            self.assertEqual(stats["shards"], 1)
+            self.assertEqual(stats["rows"], 4)
+            self.assertEqual(stats["evals"], 32)
+            with np.load(out_dir / "w00_s0000.npz", allow_pickle=False) as d:
+                self.assertEqual(d["binaryInputNCHWPacked"].shape, (4, 3, PACKED_BYTES))
+                validate_teacher_shard(d["binaryInputNCHWPacked"][:, 1:3, :], d["teacher_wld"], d["teacher_pol"])
+
+            # Resume skips verified cache cleanly
+            self.assertEqual(discover_shards([ab_dir], out_dir, expected_meta=meta_a), [])
+
+            # Mutating source .jsonl.gz fails closed on resume
+            g2_mut = dict(g2, mv=["7,7", "7,8", "8,8", "10,10", "5,5"])
+            with gzip.open(shard_gz, "wt", encoding="utf-8") as fh:
+                for rec in (g1, g2_mut):
+                    fh.write(json.dumps(rec) + "\n")
+            with self.assertRaisesRegex(ValueError, "cached boards do not match"):
+                discover_shards([ab_dir], out_dir, expected_meta=meta_a)
+
+            # 4. A .jsonl.gz shard yielding 0 valid positions fails closed instead of silent skip
+            bad_ab_dir = tdp / "bad_ab"
+            bad_ab_dir.mkdir()
+            with gzip.open(bad_ab_dir / "empty_valid.jsonl.gz", "wt", encoding="utf-8") as fh:
+                fh.write(json.dumps(g_oob) + "\n")
+            bad_tasks = discover_shards([bad_ab_dir], tdp / "out_bad_ab", expected_meta=meta_a)
+            with self.assertRaisesRegex(ValueError, "0 valid board positions"):
+                run_streaming_label(
+                    katago_bin=katago_exe,
+                    model_path=model_a,
+                    tasks=bad_tasks,
+                    symmetries=8,
+                    teacher_meta=meta_a,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
