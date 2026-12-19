@@ -106,7 +106,7 @@ bash scripts/pipeline.sh ab-datagen \
 bash scripts/pipeline.sh label-stream \
   --katago "$KATAGOMO_DIR/build_fastcuda_sm_120a/katago" \
   --model /path/to/teacher_b24.bin.gz \
-  --in-dir /path/to/raw_mcts_out/tdata \
+  --in-dir /path/to/raw_mcts_out/<model_name>/tdata \
   --out-dir /path/to/teacher_mcts_out
 
 # 3b. Alpha-Beta .jsonl.gz shards -> KataGomo-labeled .npz (and optional 8-sym evalraw pass)
@@ -139,12 +139,12 @@ Holdout book exclusion is **opt-in per manifest / audit invocation**: always con
 output_dir: /path/to/audited_dataset
 total_rows: 15000000
 raw_mcts_sources:
-  - { name: mcts_main, src_dir: /path/to/raw_mcts_out/tdata }
+  - { name: mcts_main, src_dir: /path/to/raw_mcts_out/<model_name>/tdata }
 raw_ab_sources:
   - { name: ab_main, src_dir: /path/to/ab_raw_out }
 teacher_sources:
-  - { name: tea_mcts, mode: evalraw_npz, src_dir: /path/to/teacher_mcts_out/tdata }
-  - { name: tea_ab,   mode: evalraw_npz, src_dir: /path/to/teacher_ab_out/ab_relabel_npz }
+  - { name: tea_mcts, mode: evalraw_npz, src_dir: /path/to/teacher_mcts_out }
+  - { name: tea_ab,   mode: evalraw_npz, src_dir: /path/to/teacher_ab_out }
 exclude_json_books:
   - /path/to/momoku/bench/openings/stc_tune_256.json
   - /path/to/momoku/bench/openings/ltc_validate_256.json
