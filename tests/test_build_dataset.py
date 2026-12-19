@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""Unit & parity tests for datagen/build_dataset.py."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import math
+from pathlib import Path
+import random
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(REPO_ROOT / "datagen"), str(REPO_ROOT / "katagomo" / "scripts")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import build_dataset as bod  # noqa: E402
+from clean_npz import _build_d4_tables  # noqa: E402
+from momoku_ab_datagen import check_five  # noqa: E402
+
+
+def _make_strictly_non_terminal_moves(n_moves: int, seed: int) -> list[tuple[int, int]]:
+    """Generate legal 15x15 move sequence verified via check_five() to have ZERO premature 5-in-a-row."""
+    rng = random.Random(seed)
+    cells = list(range(225))
+    rng.shuffle(cells)
+    board = [0] * 225
+    coords: list[tuple[int, int]] = []
+    for idx in cells:
+        y, x = divmod(idx, 15)
+        color = 1 if (len(coords) % 2 == 0) else 2
+        board[idx] = color
+        if check_five(board, x, y, color):
+            board[idx] = 0
+            continue
+        coords.append((x, y))
+        if len(coords) == n_moves:
+            return coords
+    raise RuntimeError(f"Could not construct {n_moves} non-terminal moves for seed={seed}")
+
+
+def _pack_board_from_moves(moves: list[tuple[int, int]]) -> tuple[np.ndarray, int]:
+    """Return packed (3, 29) board in STM-relative planes + stm (-1 Black, +1 White)."""
+    planes = np.zeros((3, 225), dtype=np.uint8)
+    planes[0, :] = 1
+    b_cells = [y * 15 + x for x, y in moves[0::2]]
+    w_cells = [y * 15 + x for x, y in moves[1::2]]
+    stm_is_b = (len(moves) % 2) == 0
+    own = b_cells if stm_is_b else w_cells
+    opp = w_cells if stm_is_b else b_cells
+    if own:
+        planes[1, own] = 1
+    if opp:
+        planes[2, opp] = 1
+    packed = np.packbits(planes, axis=1, bitorder="big")
+    stm = -1 if stm_is_b else 1
+    return packed, stm
+
+
+def _apply_d4_to_packed_board(bn: np.ndarray, sym: int, inv_perms: np.ndarray) -> np.ndarray:
+    unp = np.unpackbits(bn[1:3, :], axis=1, bitorder="big")[:, :225]
+    inv_p = inv_perms[sym]
+    out_planes = np.zeros((3, 225), dtype=np.uint8)
+    out_planes[0, :] = 1
+    out_planes[1, :] = unp[0, inv_p]
+    out_planes[2, :] = unp[1, inv_p]
+    return np.packbits(out_planes, axis=1, bitorder="big")
+
+
+def _write_npz_shard(
+    path: Path,
+    boards: list[np.ndarray],
+    stms: list[int],
+    wlds: list[list[float]],
+    pols: list[np.ndarray],
+    *,
+    policy_dtype=np.float32,
+) -> None:
+    n = len(boards)
+    bn = np.stack(boards, axis=0).astype(np.uint8)
+    gi = np.array(stms, dtype=np.int8).reshape(n, 1)
+    gt = np.zeros((n, 27), dtype=np.float32)
+    w_arr = np.array(wlds, dtype=np.float32)
+    for slot in (0, 4, 8, 12, 16):
+        gt[:, slot:slot + 3] = w_arr
+    pt = np.zeros((n, 1, 226), dtype=policy_dtype)
+    pt[:, 0, :225] = np.stack(pols, axis=0).astype(policy_dtype)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        path,
+        binaryInputNCHWPacked=bn,
+        globalInputNC=gi,
+        globalTargetsNC=gt,
+        policyTargetsNCMove=pt,
+    )
+
+
+def _write_evalraw_teacher(path: Path, boards: list[np.ndarray], wlds: list[list[float]], pols: list[np.ndarray]) -> None:
+    bn = np.stack(boards, axis=0).astype(np.uint8)
+    tv = np.array(wlds, dtype=np.float32)
+    tp = np.stack(pols, axis=0).astype(np.float32)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(path, binaryInputNCHWPacked=bn, teacher_val=tv, teacher_pol=tp)
+
+
+class TestOfficialDatasetBuilder(unittest.TestCase):
+    def test_ab_dynamic_value_lambda_matches_15m_formula_and_bd_policies(self):
+        # 1. v2 exact empty bd="" at step=0 of 11 -> stage=0.0 -> lam=0.75
+        rw, rl, rd, wmc = bod.compute_ab_dynamic_wld(
+            sc=200, dp=10, pt=0, bd="", ver=2, step=0, n_sc=11,
+            winner="B", stm_is_b=True, played_cell=112,
+            ab_cp_temp=200.0, ab_mate_thresh=20000, ab_bd_policy="strict_empty",
+        )
+        ew = 1.0 / (1.0 + math.exp(-1.0))
+        self.assertAlmostEqual(rw, 0.25 * 1.0 + 0.75 * ew, places=6)
+        self.assertAlmostEqual(rl, 0.75 * (1.0 - ew), places=6)
+        self.assertAlmostEqual(rd, 0.0, places=6)
+        self.assertEqual(wmc, -1)
+
+        # 2. v2 winning mate >= 20000 returns played_cell; losing mate <= -20000 returns -1
+        rw_m, _, _, wmc_m = bod.compute_ab_dynamic_wld(
+            sc=25000, dp=10, pt=0, bd="", ver=2, step=5, n_sc=11,
+            winner="B", stm_is_b=True, played_cell=112,
+            ab_cp_temp=200.0, ab_mate_thresh=20000, ab_bd_policy="strict_empty",
+        )
+        self.assertAlmostEqual(rw_m, 1.0, places=6)
+        self.assertEqual(wmc_m, 112)
+
+        _, _, _, wmc_loss = bod.compute_ab_dynamic_wld(
+            sc=-25000, dp=10, pt=0, bd="", ver=2, step=5, n_sc=11,
+            winner="W", stm_is_b=True, played_cell=112,
+            ab_cp_temp=200.0, ab_mate_thresh=20000, ab_bd_policy="strict_empty",
+        )
+        self.assertEqual(wmc_loss, -1)
+
+        # 3. v2 bd="E" differs strictly between strict_empty (15M parity) and include_fallback_e
+        _, _, rd_strict, _ = bod.compute_ab_dynamic_wld(
+            sc=200, dp=10, pt=0, bd="E", ver=2, step=0, n_sc=11,
+            winner="D", stm_is_b=True, played_cell=112,
+            ab_cp_temp=200.0, ab_mate_thresh=20000, ab_bd_policy="strict_empty",
+        )
+        self.assertAlmostEqual(rd_strict, 1.0, places=6)
+
+        rw_inc, _, rd_inc, _ = bod.compute_ab_dynamic_wld(
+            sc=200, dp=10, pt=0, bd="E", ver=2, step=0, n_sc=11,
+            winner="D", stm_is_b=True, played_cell=112,
+            ab_cp_temp=200.0, ab_mate_thresh=20000, ab_bd_policy="include_fallback_e",
+        )
+        self.assertAlmostEqual(rd_inc, 0.25, places=6)
+        self.assertAlmostEqual(rw_inc, 0.75 * ew, places=6)
+
+        # 4. v1 uses lam = 0.50 * (1 - stage) & default_version=1 for historical unversioned shards (R1-03 / R2-05)
+        rw_v1, rl_v1, rd_v1, _ = bod.compute_ab_dynamic_wld(
+            sc=0, dp=10, pt=0, bd="?", ver=1, step=0, n_sc=11,
+            winner="D", stm_is_b=True, played_cell=112,
+            ab_cp_temp=200.0, ab_mate_thresh=20000, ab_bd_policy="strict_empty",
+        )
+        self.assertAlmostEqual(rw_v1, 0.25, places=6)
+        self.assertAlmostEqual(rl_v1, 0.25, places=6)
+        self.assertAlmostEqual(rd_v1, 0.50, places=6)
+        self.assertEqual(bod.RawAbSourceSpec(name="ab_v1", src_dir="/tmp").default_version, 1)
+
+    def test_end_to_end_non_terminal_build_duplicates_vdata_pruning_legacy_v1_and_audit(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            _, inv_perms = _build_d4_tables()
+
+            mcts_boards, mcts_stms, mcts_wlds, mcts_pols = [], [], [], []
+            tea_boards, tea_wlds, tea_pols = [], [], []
+
+            # 20 unique non-terminal midgame MCTS boards + 4 exact duplicates (proves NO hard D4 dedup)
+            dup_mvs = _make_strictly_non_terminal_moves(10, seed=1000)
+            dup_bn, dup_stm = _pack_board_from_moves(dup_mvs)
+            dup_occ = {y * 15 + x for x, y in dup_mvs}
+            dup_leg = [c for c in range(225) if c not in dup_occ]
+            dup_mp = np.zeros(225, dtype=np.float32)
+            dup_mp[dup_leg[0]] = 1.0
+            dup_tp = np.zeros(225, dtype=np.float32)
+            dup_tp[dup_leg[0]] = 0.2
+            dup_tp[dup_leg[1]] = 0.8
+            for _ in range(5):
+                mcts_boards.append(dup_bn)
+                mcts_stms.append(dup_stm)
+                mcts_wlds.append([0.8, 0.1, 0.1])
+                mcts_pols.append(dup_mp)
+            tea_boards.append(dup_bn)
+            tea_wlds.append([0.4, 0.4, 0.2])
+            tea_pols.append(dup_tp)
+
+            for idx in range(19):
+                mvs = _make_strictly_non_terminal_moves(8 + (idx % 14), seed=2000 + idx)
+                bn, stm = _pack_board_from_moves(mvs)
+                occ = {y * 15 + x for x, y in mvs}
+                leg = [c for c in range(225) if c not in occ]
+                mpol = np.zeros(225, dtype=np.float32)
+                mpol[leg[0]] = 0.6
+                mpol[leg[1]] = 0.4
+                tpol = np.zeros(225, dtype=np.float32)
+                tpol[leg[0]] = 0.2
+                tpol[leg[1]] = 0.8
+                mcts_boards.append(bn)
+                mcts_stms.append(stm)
+                mcts_wlds.append([0.8, 0.1, 0.1])
+                mcts_pols.append(mpol)
+                tea_boards.append(bn)
+                tea_wlds.append([0.4, 0.4, 0.2])
+                tea_pols.append(tpol)
+
+            for idx in range(6):
+                mvs = _make_strictly_non_terminal_moves(56 + (idx % 4), seed=3000 + idx)
+                bn, stm = _pack_board_from_moves(mvs)
+                occ = {y * 15 + x for x, y in mvs}
+                leg = [c for c in range(225) if c not in occ]
+                mpol = np.zeros(225, dtype=np.float32)
+                mpol[leg[0]] = 1.0
+                tpol = np.zeros(225, dtype=np.float32)
+                tpol[leg[0]] = 0.5
+                tpol[leg[1]] = 0.5
+                mcts_boards.append(bn)
+                mcts_stms.append(stm)
+                mcts_wlds.append([0.2, 0.2, 0.6])
+                mcts_pols.append(mpol)
+                tea_boards.append(bn)
+                tea_wlds.append([0.3, 0.3, 0.4])
+                tea_pols.append(tpol)
+
+            # Valid, distinct, teacher-backed vdata shard (proves pruning — not invalid WLD — excludes vdata!)
+            val_mvs = _make_strictly_non_terminal_moves(12, seed=4001)
+            val_bn, val_stm = _pack_board_from_moves(val_mvs)
+            val_occ = {y * 15 + x for x, y in val_mvs}
+            val_leg = [c for c in range(225) if c not in val_occ]
+            val_pol = np.zeros(225, dtype=np.float32)
+            val_pol[val_leg[0]] = 1.0
+            tea_boards.append(val_bn)
+            tea_wlds.append([0.9, 0.05, 0.05])
+            tea_pols.append(val_pol)
+
+            # Holdout position included in MCTS to verify build-time exclusion
+            holdout_mvs = _make_strictly_non_terminal_moves(10, seed=5001)
+            h_bn, h_stm = _pack_board_from_moves(holdout_mvs)
+            h_occ = {y * 15 + x for x, y in holdout_mvs}
+            h_leg = [c for c in range(225) if c not in h_occ]
+            h_pol = np.zeros(225, dtype=np.float32)
+            h_pol[h_leg[0]] = 1.0
+            mcts_boards.append(h_bn)
+            mcts_stms.append(h_stm)
+            mcts_wlds.append([0.5, 0.5, 0.0])
+            mcts_pols.append(h_pol)
+            tea_boards.append(h_bn)
+            tea_wlds.append([0.5, 0.5, 0.0])
+            tea_pols.append(h_pol)
+
+            mcts_dir = tdp / "raw_mcts"
+            _write_npz_shard(mcts_dir / "tdata" / "s0.npz", mcts_boards, mcts_stms, mcts_wlds, mcts_pols)
+            _write_npz_shard(mcts_dir / "vdata" / "val_valid.npz", [val_bn], [val_stm], [[0.9, 0.05, 0.05]], [val_pol])
+
+            # AB source 1: REAL historical v1 format (NO `v`, NO `bd`!) using default_version=1 (R1-03)
+            ab_v1_dir = tdp / "ab_v1"
+            ab_v2_dir = tdp / "ab_v2"
+            ab_v1_dir.mkdir()
+            ab_v2_dir.mkdir()
+            for s_idx, (ab_dir, is_legacy_v1) in enumerate([(ab_v1_dir, True), (ab_v2_dir, False)]):
+                games = []
+                for g_i in range(2):
+                    mvs = _make_strictly_non_terminal_moves(62, seed=6000 + s_idx * 100 + g_i)
+                    op = 4
+                    n_sc = len(mvs) - op
+                    mv_strs = [f"{x},{y}" for x, y in mvs]
+                    scs = [120] * n_sc
+                    dps = [10] * n_sc
+                    rec = {
+                        "op": op, "mv": mv_strs, "sc": scs, "dp": dps,
+                        "w": "D", "end": "draw_cap" if g_i == 1 else "draw_score",
+                    }
+                    if not is_legacy_v1:
+                        rec["v"] = 2
+                        rec["bd"] = ["" if (k % 2 == 0) else "E" for k in range(n_sc)]
+                        rec["pt"] = [0] * n_sc
+                    games.append(rec)
+                    for step in range(n_sc):
+                        ply = op + step
+                        b_p, _ = _pack_board_from_moves(mvs[:ply])
+                        occ = {y * 15 + x for x, y in mvs[:ply]}
+                        leg = [c for c in range(225) if c not in occ]
+                        tp = np.zeros(225, dtype=np.float32)
+                        tp[leg[0]] = 0.7
+                        tp[leg[1]] = 0.3
+                        tea_boards.append(b_p)
+                        tea_wlds.append([0.55, 0.25, 0.20])
+                        tea_pols.append(tp)
+                with gzip.open(ab_dir / "w00_s0000.jsonl.gz", "wt", encoding="utf-8") as gz:
+                    for g in games:
+                        gz.write(json.dumps(g) + "\n")
+
+            tea_dir = tdp / "teacher_evalraw"
+            _write_evalraw_teacher(tea_dir / "t0.npz", tea_boards, tea_wlds, tea_pols)
+
+            holdout_jsonl = tdp / "holdout.jsonl"
+            holdout_jsonl.write_text(
+                json.dumps({"moves": [f"{x},{y}" for x, y in holdout_mvs]}) + "\n",
+                encoding="utf-8",
+            )
+
+            out_dir = tdp / "out_ds"
+            cfg = bod.DatasetBuildConfig(
+                output_dir=str(out_dir),
+                teacher_sources=[bod.TeacherSourceSpec(name="tea_all", src_dir=str(tea_dir), mode="evalraw_npz")],
+                raw_mcts_sources=[bod.RawMctsSourceSpec(name="mcts_gold", src_dir=str(mcts_dir))],
+                raw_ab_sources=[
+                    bod.RawAbSourceSpec(name="ab_v1", src_dir=str(ab_v1_dir)),  # default_version=1!
+                    bod.RawAbSourceSpec(name="ab_v2", src_dir=str(ab_v2_dir)),
+                ],
+                exclude_jsonl_bench=[str(holdout_jsonl)],
+                shard_size=12,
+                num_buckets=4,
+                total_rows=48,
+                mcts_rows=24,
+                ab_rows=24,
+                ply_lt55_frac=0.89,
+                ply_ge55_frac=0.11,
+                min_source_frac=0.10,
+                max_row_deficit=0,
+                            )
+            manifest = bod.run_build(cfg)
+            self.assertTrue(manifest["audit_pass"])
+            self.assertEqual(manifest["total_written"], 48)
+            self.assertEqual(manifest["mcts"]["total_kept"], 24)
+            self.assertEqual(manifest["ab"]["total_kept"], 24)
+            # Duplicate MCTS board preserved (NO global hard D4 dedup)
+            self.assertGreater(manifest["mcts"]["natural_dup_factor"], 1.0)
+            # Both AB sources are represented (no silent 0% drop) (R2-05)
+            self.assertGreater(manifest["ab"]["per_source_kept"]["ab_v1"], 0)
+            self.assertGreater(manifest["ab"]["per_source_kept"]["ab_v2"], 0)
+            # vdata valid board was NEVER ingested (mcts raw_in == 31, not 32)
+            self.assertEqual(manifest["phase2a_mcts"]["raw_rows"], 31)
+            self.assertEqual(manifest["phase2a_mcts"]["leak_excluded"], 1)
+
+            # Verify valid CLI audit passes
+            self.assertEqual(bod.main(["audit", "--dir", str(out_dir), "--exclude-jsonl", str(holdout_jsonl)]), 0)
+
+            # R1-06: removing shard_sha256s from audit.json MUST fail CLI audit!
+            aud_path = out_dir / bod.AUDIT_FILENAME
+            aud_obj = json.loads(aud_path.read_text(encoding="utf-8"))
+            aud_no_sha = dict(aud_obj)
+            aud_no_sha.pop("shard_sha256s")
+            aud_path.write_text(json.dumps(aud_no_sha), encoding="utf-8")
+            self.assertEqual(bod.main(["audit", "--dir", str(out_dir)]), 2)
+            aud_path.write_text(json.dumps(aud_obj), encoding="utf-8")
+
+            # Tampering with a shard fails CLI audit via SHA-256 mismatch
+            first_npz = sorted(out_dir.glob("*.npz"))[0]
+            first_npz.write_bytes(first_npz.read_bytes() + b"\x00")
+            self.assertEqual(bod.main(["audit", "--dir", str(out_dir)]), 2)
+
+            # Missing audit.json MUST fail CLI audit (R2-05)
+            aud_path.unlink()
+            self.assertEqual(bod.main(["audit", "--dir", str(out_dir)]), 2)
+
+    def test_reload_from_disk_audit_catches_all_8_d4_holdout_orientations(self):
+        """Regression test for R1-01: audit_dataset_from_disk must match 58-byte canonical D4 keys across all 8 symmetries."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            _, inv_perms = _build_d4_tables()
+            mvs = _make_strictly_non_terminal_moves(10, seed=7777)
+            base_bn, stm = _pack_board_from_moves(mvs)
+            boards, stms, wlds, pols = [], [], [], []
+            for s in range(8):
+                rot_bn = _apply_d4_to_packed_board(base_bn, s, inv_perms)
+                unp = np.unpackbits(rot_bn[1:3, :], axis=1, bitorder="big")[:, :225]
+                occ = (unp[0] | unp[1]).astype(bool)
+                leg = int(np.nonzero(~occ)[0][0])
+                qpol = np.zeros(225, dtype=np.int16)
+                qpol[leg] = 30000
+                boards.append(rot_bn)
+                stms.append(stm)
+                wlds.append([0.5, 0.3, 0.2])
+                pols.append(qpol)
+            ds_dir = tdp / "leaked_ds"
+            _write_npz_shard(ds_dir / "mix9_ds_0000.npz", boards, stms, wlds, pols, policy_dtype=np.int16)
+
+            excl_jsonl = tdp / "oracle.jsonl"
+            excl_jsonl.write_text(json.dumps({"moves": [f"{x},{y}" for x, y in mvs]}) + "\n", encoding="utf-8")
+            excl_keys = bod.load_all_excluded_keys([], [str(excl_jsonl)], inv_perms)
+            res = bod.audit_dataset_from_disk(ds_dir, expected_total_rows=8, exclude_keys=excl_keys)
+            self.assertFalse(res["pass"])
+            self.assertEqual(res["invariants"]["leak_hits"], 8)
+
+    def test_paired_teacher_rejects_mismatched_boards_and_filenames(self):
+        """Regression test for R1-02."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            _, inv_perms = _build_d4_tables()
+            m1 = _make_strictly_non_terminal_moves(8, seed=8001)
+            m2 = _make_strictly_non_terminal_moves(8, seed=8002)
+            b1, s1 = _pack_board_from_moves(m1)
+            b2, _ = _pack_board_from_moves(m2)
+            p = np.zeros(225, dtype=np.float32)
+            p[0] = 1.0
+
+            src_dir = tdp / "src"
+            tea_dir = tdp / "tea"
+            _write_npz_shard(src_dir / "shard_0000.npz", [b1], [s1], [[1.0, 0.0, 0.0]], [p])
+            # Embedded board in teacher shard does NOT match src shard!
+            _write_evalraw_teacher(tea_dir / "shard_0000.npz", [b2], [[0.0, 1.0, 0.0]], [p])
+
+            cfg = bod.DatasetBuildConfig(
+                output_dir=str(tdp / "out"),
+                teacher_sources=[
+                    bod.TeacherSourceSpec(name="bad_pair", src_dir=str(src_dir), teacher_dir=str(tea_dir), mode="paired_teacher")
+                ],
+                raw_mcts_sources=[],
+                raw_ab_sources=[],
+                total_rows=1, mcts_rows=1, ab_rows=0, num_buckets=2,
+            )
+            work = tdp / "work"
+            work.mkdir()
+            with self.assertRaises(bod.DatasetAuditError) as ctx:
+                bod._phase1_index_teachers(cfg, work, inv_perms)
+            self.assertIn("paired board mismatch", str(ctx.exception))
+
+            # Unmatched teacher filename also fails closed
+            tea_dir2 = tdp / "tea2"
+            _write_evalraw_teacher(tea_dir2 / "completely_other.npz", [b1], [[0.0, 1.0, 0.0]], [p])
+            with self.assertRaises(bod.DatasetAuditError) as ctx2:
+                bod._pair_teacher_files(
+                    bod.TeacherSourceSpec(name="bad_name", src_dir=str(src_dir), teacher_dir=str(tea_dir2), mode="paired_teacher")
+                )
+            self.assertIn("cannot unambiguously match", str(ctx2.exception))
+
+            # R2-01 / R3-01 / R3-02: Boardless teacher WITHOUT manifest fails closed; post_hoc_unverified manifest fails closed;
+            # string "false" for allow_unverified_legacy_teacher fails closed; ONLY generated_during_inference passes!
+            import blend_teacher_npz as btn
+
+            tea_boardless = tdp / "tea_boardless"
+            tea_boardless.mkdir()
+            tb_file = tea_boardless / "shard_0000.npz"
+            np.savez_compressed(tb_file, teacher_wld=np.array([[0.6, 0.2, 0.2]], dtype=np.float32), teacher_pol=p.reshape(1, 225))
+
+            with self.assertRaises(ValueError):
+                bod.TeacherSourceSpec(
+                    name="bl", src_dir=str(src_dir), teacher_dir=str(tea_boardless),
+                    mode="paired_teacher", allow_unverified_legacy_teacher="false",
+                )
+
+            cfg_no_man = bod.DatasetBuildConfig(
+                output_dir=str(tdp / "out_bl"),
+                teacher_sources=[
+                    bod.TeacherSourceSpec(name="bl", src_dir=str(src_dir), teacher_dir=str(tea_boardless), mode="paired_teacher")
+                ],
+                raw_mcts_sources=[], raw_ab_sources=[], total_rows=1, mcts_rows=1, ab_rows=0, num_buckets=2,
+            )
+            work2 = tdp / "work2"
+            work2.mkdir()
+            with self.assertRaises(bod.DatasetAuditError) as ctx_bl:
+                bod._phase1_index_teachers(cfg_no_man, work2, inv_perms)
+            self.assertIn("lacks embedded binaryInputNCHWPacked", str(ctx_bl.exception))
+
+            # R3-01: real write_teacher_manifest() default provenance="post_hoc_unverified" MUST be rejected!
+            man_path = tea_boardless / "manifest.json"
+            btn.write_teacher_manifest(str(man_path), [(str(tb_file), str(src_dir / "shard_0000.npz"))])
+            with self.assertRaises(bod.DatasetAuditError) as ctx_posthoc:
+                bod._phase1_index_teachers(cfg_no_man, work2, inv_perms)
+            self.assertIn("generated_during_inference", str(ctx_posthoc.exception))
+
+            # Explicit provenance="generated_during_inference" with matching SHA-256 + rows passes!
+            btn.write_teacher_manifest(
+                str(man_path),
+                [(str(tb_file), str(src_dir / "shard_0000.npz"))],
+                provenance="generated_during_inference",
+            )
+            res_p1 = bod._phase1_index_teachers(cfg_no_man, work2, inv_perms)
+            self.assertEqual(res_p1["total_indexed"], 1)
+
+            # Mutating src shard (e.g. reshuffling rows) invalidates input_sha256 and MUST fail closed!
+            _write_npz_shard(src_dir / "shard_0000.npz", [b2], [s1], [[1.0, 0.0, 0.0]], [p])
+            with self.assertRaises(bod.DatasetAuditError) as ctx_sha:
+                bod._pair_teacher_files(
+                    bod.TeacherSourceSpec(name="bl", src_dir=str(src_dir), teacher_dir=str(tea_boardless), mode="paired_teacher")
+                )
+            self.assertIn("SHA-256 differs", str(ctx_sha.exception))
+
+    def test_guards_bool_strings_nested_overwrite_vdata_root_rollback_and_prefix(self):
+        """Regression tests for R1-04, R1-05, R1-07, R1-09, R1-10, R1-11."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            tea = tdp / "tea"
+            mcts = tdp / "mcts"
+            ab = tdp / "ab"
+            for d in (tea, mcts, ab):
+                d.mkdir()
+
+            # R1-04: string "false" for boolean fields MUST raise ValueError (never silently coerce to True!)
+            bad_yaml = tdp / "bad_bool.yaml"
+            bad_yaml.write_text(
+                yaml.safe_dump({
+                    "output_dir": str(tdp / "out"),
+                    "overwrite": "false",
+                    "teacher_sources": [{"name": "t", "src_dir": str(tea), "mode": "evalraw_npz"}],
+                    "raw_mcts_sources": [{"name": "m", "src_dir": str(mcts)}],
+                    "raw_ab_sources": [{"name": "a", "src_dir": str(ab)}],
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx_bool:
+                bod.load_build_config(bad_yaml)
+            self.assertIn("YAML boolean", str(ctx_bool.exception))
+
+            # R1-05: overwrite into directory with nested .npz MUST be refused without deleting existing files!
+            out_nested = tdp / "out_nested"
+            (out_nested / "old_ab").mkdir(parents=True)
+            nested_f = out_nested / "old_ab" / "old.npz"
+            nested_f.write_bytes(b"nested")
+            top_f = out_nested / "mix9_ds_0000.npz"
+            top_f.write_bytes(b"top")
+            # Put minimal dummy files in sources so preflight reaches output dir check
+            _write_evalraw_teacher(tea / "t0.npz", [_pack_board_from_moves(_make_strictly_non_terminal_moves(6, 9001))[0]], [[0.5, 0.3, 0.2]], [np.ones(225, dtype=np.float32) / 225])
+            _write_npz_shard(mcts / "s0.npz", [_pack_board_from_moves(_make_strictly_non_terminal_moves(6, 9001))[0]], [-1], [[0.5, 0.3, 0.2]], [np.ones(225, dtype=np.float32) / 225])
+            cfg_ow = bod.DatasetBuildConfig(
+                output_dir=str(out_nested),
+                teacher_sources=[bod.TeacherSourceSpec(name="t", src_dir=str(tea), mode="evalraw_npz")],
+                raw_mcts_sources=[bod.RawMctsSourceSpec(name="m", src_dir=str(mcts))],
+                raw_ab_sources=[],
+                total_rows=10, mcts_rows=10, ab_rows=0, overwrite=True,
+            )
+            with self.assertRaises(bod.DatasetAuditError) as ctx_nest:
+                bod._preflight_inputs_and_output_dir(cfg_ow, out_nested)
+            self.assertIn("foreign or nested data shards", str(ctx_nest.exception))
+            self.assertTrue(top_f.is_file())
+            self.assertTrue(nested_f.is_file())
+
+            # R1-09: pointing MCTS src_dir directly at a vdata/ dir MUST fail closed
+            vdata_root = tdp / "run" / "vdata"
+            vdata_root.mkdir(parents=True)
+            with self.assertRaises(bod.DatasetAuditError):
+                bod.discover_mcts_train_npz_files(str(vdata_root))
+
+            # Path-traversal shard_prefix MUST fail closed
+            cfg_pfx = bod.DatasetBuildConfig(
+                output_dir=str(tdp / "out_pfx"),
+                shard_prefix="../escape",
+                teacher_sources=[bod.TeacherSourceSpec(name="t", src_dir=str(tea), mode="evalraw_npz")],
+                raw_mcts_sources=[bod.RawMctsSourceSpec(name="m", src_dir=str(mcts))],
+                raw_ab_sources=[],
+                total_rows=10, mcts_rows=10, ab_rows=0,
+            )
+            with self.assertRaises(ValueError) as ctx_pfx:
+                bod.validate_build_config(cfg_pfx)
+            self.assertIn("shard_prefix", str(ctx_pfx.exception))
+
+            # R1-07: proportional bucket apportionment yields exact total even under heavy bucket skew!
+            skewed_avail = [3257, 361, 373, 527, 473, 418, 462, 403, 524, 399, 426, 435, 501, 492, 500, 449]
+            alloc = bod._apportion_quotas_by_availability(9000, skewed_avail)
+            self.assertEqual(sum(alloc), 9000)
+            for a_i, c_i in zip(alloc, skewed_avail):
+                self.assertLessEqual(a_i, c_i)
+
+            # R2-03: non-numeric same-prefix backup file MUST NOT be treated as managed on overwrite!
+            out_bak = tdp / "out_bak"
+            out_bak.mkdir()
+            bak_f = out_bak / "mix9_ds_backup_0000.npz"
+            bak_f.write_bytes(b"backup")
+            cfg_bak = bod.DatasetBuildConfig(
+                output_dir=str(out_bak),
+                teacher_sources=[bod.TeacherSourceSpec(name="t", src_dir=str(tea), mode="evalraw_npz")],
+                raw_mcts_sources=[bod.RawMctsSourceSpec(name="m", src_dir=str(mcts))],
+                raw_ab_sources=[], total_rows=10, mcts_rows=10, ab_rows=0, overwrite=True,
+            )
+            with self.assertRaises(bod.DatasetAuditError) as ctx_bak:
+                bod._preflight_inputs_and_output_dir(cfg_bak, out_bak)
+            self.assertIn("mix9_ds_backup_0000.npz", str(ctx_bak.exception))
+
+            # R2-04: temp_root inside output_dir MUST be rejected!
+            cfg_tmp_in = bod.DatasetBuildConfig(
+                output_dir=str(tdp / "out_tmp"),
+                temp_root=str(tdp / "out_tmp" / "scratch"),
+                teacher_sources=[bod.TeacherSourceSpec(name="t", src_dir=str(tea), mode="evalraw_npz")],
+                raw_mcts_sources=[bod.RawMctsSourceSpec(name="m", src_dir=str(mcts))],
+                raw_ab_sources=[], total_rows=10, mcts_rows=10, ab_rows=0,
+            )
+            with self.assertRaises(ValueError):
+                bod.validate_build_config(cfg_tmp_in)
+
+            # R2-02: publish rollback restores ALL original shards + audit.json on mid-publish failure!
+            pub_out = tdp / "pub_out"
+            pub_out.mkdir()
+            orig0 = pub_out / "mix9_ds_0000.npz"
+            orig1 = pub_out / "mix9_ds_0001.npz"
+            orig_aud = pub_out / bod.AUDIT_FILENAME
+            orig0.write_bytes(b"orig-0")
+            orig1.write_bytes(b"orig-1")
+            orig_aud.write_text(json.dumps({"pass": True, "shard_sha256s": {"mix9_ds_0000.npz": "a", "mix9_ds_0001.npz": "b"}}), encoding="utf-8")
+
+            stg = tdp / "stg"
+            stg.mkdir()
+            (stg / "mix9_ds_0000.npz").write_bytes(b"new-0")
+            (stg / "mix9_ds_0001.npz").write_bytes(b"new-1")
+            shas = {
+                "mix9_ds_0000.npz": bod.sha256_file(stg / "mix9_ds_0000.npz"),
+                "mix9_ds_0001.npz": bod.sha256_file(stg / "mix9_ds_0001.npz"),
+            }
+            real_replace = bod.os.replace
+            calls = {"n": 0}
+
+            def _flaky_replace(src, dst):
+                # Allow backup moves (into .backup_pub_*) to succeed, fail on 2nd publish move into pub_out!
+                if Path(dst).parent == pub_out:
+                    calls["n"] += 1
+                    if calls["n"] == 2:
+                        raise OSError("simulated ENOSPC")
+                return real_replace(src, dst)
+
+            from unittest import mock
+            with mock.patch.object(bod.os, "replace", side_effect=_flaky_replace):
+                with self.assertRaises(OSError):
+                    bod._publish_staged_with_rollback(
+                        stg, pub_out, build_id="testfail", shard_prefix="mix9_ds",
+                        expected_shas=shas, audit_payload={"pass": True}, manifest_payload={}, overwrite=True,
+                    )
+            self.assertEqual(orig0.read_bytes(), b"orig-0")
+            self.assertEqual(orig1.read_bytes(), b"orig-1")
+            self.assertTrue(orig_aud.is_file())
+
+            # R3-03: Persistent target error on mix9_ds_0001.npz during BOTH publish AND rollback MUST preserve backup dir!
+            def _persistent_fail_replace(src, dst):
+                if Path(dst) == orig1:
+                    raise OSError("persistent target EIO")
+                return real_replace(src, dst)
+
+            with mock.patch.object(bod.os, "replace", side_effect=_persistent_fail_replace):
+                with self.assertRaises(OSError):
+                    bod._publish_staged_with_rollback(
+                        stg, pub_out, build_id="persistfail", shard_prefix="mix9_ds",
+                        expected_shas=shas, audit_payload={"pass": True}, manifest_payload={}, overwrite=True,
+                    )
+            preserved_bak = pub_out.parent / ".backup_pub_persistfail" / "mix9_ds_0001.npz"
+            self.assertTrue(preserved_bak.is_file())
+            self.assertEqual(preserved_bak.read_bytes(), b"orig-1")
+            # Restore manually so subsequent checks see clean pub_out
+            bod.os.replace(preserved_bak, orig1)
+
+            # R3-04: Missing staged shard vs expected_shas MUST abort BEFORE touching out_dir!
+            shas_missing = dict(shas)
+            shas_missing["mix9_ds_0002.npz"] = "deadbeef"
+            with self.assertRaises(bod.DatasetAuditError):
+                bod._publish_staged_with_rollback(
+                    stg, pub_out, build_id="missing_stg", shard_prefix="mix9_ds",
+                    expected_shas=shas_missing, audit_payload={"pass": True}, manifest_payload={}, overwrite=True,
+                )
+            self.assertEqual(orig0.read_bytes(), b"orig-0")
+            self.assertEqual(orig1.read_bytes(), b"orig-1")
+
+            # R3-02: YAML string "false" for teacher_sources[].allow_unverified_legacy_teacher MUST raise ValueError!
+            bad_tea_yaml = tdp / "bad_tea_bool.yaml"
+            bad_tea_yaml.write_text(
+                yaml.safe_dump({
+                    "output_dir": str(tdp / "out_tb"),
+                    "teacher_sources": [{
+                        "name": "t", "src_dir": str(tea), "teacher_dir": str(tea),
+                        "mode": "paired_teacher", "allow_unverified_legacy_teacher": "false",
+                    }],
+                    "raw_mcts_sources": [{"name": "m", "src_dir": str(mcts)}],
+                    "raw_ab_sources": [{"name": "a", "src_dir": str(ab)}],
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                bod.load_build_config(bad_tea_yaml)
+
+            # Verified default recipe values live directly on DatasetBuildConfig
+            cfg_def = bod.DatasetBuildConfig(
+                output_dir=str(tdp / "out_d"),
+                teacher_sources=[bod.TeacherSourceSpec(name="t", src_dir=str(tea), mode="evalraw_npz")],
+                raw_mcts_sources=[bod.RawMctsSourceSpec(name="m", src_dir=str(mcts))],
+                raw_ab_sources=[bod.RawAbSourceSpec(name="a", src_dir=str(ab))],
+            )
+            bod.validate_build_config(cfg_def)
+            self.assertAlmostEqual(cfg_def.kd_alpha, 0.75)
+            self.assertAlmostEqual(cfg_def.ab_cp_temp, 200.0)
+            self.assertEqual(cfg_def.ab_mate_thresh, 20000)
+            self.assertAlmostEqual(cfg_def.ply_ge55_frac, 0.11)
+
+            res_drop = bod.audit_dataset_from_disk(
+                tdp / "empty_dir", expected_total_rows=100,
+                ab_per_source_kept={"ab_main": 100, "ab_v1": 0}, min_source_frac=0.01,
+            )
+            self.assertFalse(res_drop["pass"])
+            self.assertTrue(any("ab_v1" in v for v in res_drop["violations"]))
+
+            locked_dir = tdp / "locked_out"
+            with bod._build_lock(locked_dir):
+                with self.assertRaises(bod.DatasetAuditError):
+                    with bod._build_lock(locked_dir):
+                        pass
+
+
+if __name__ == "__main__":
+    unittest.main()
