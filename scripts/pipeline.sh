@@ -64,7 +64,7 @@ Stage 2 — Datagen, Teacher Labeling, & Dataset Build (Independent Stages)
       exclude_json_books / exclude_jsonl_bench in cfg.yaml to enforce zero holdout leakage).
   audit-dataset --dir <dataset_dir> [extra args...]
       Re-run independent reload-from-disk cryptographic & invariant audit via datagen/build_dataset.py audit
-      (pass --exclude-json-books / --exclude-jsonl-bench to verify zero holdout leakage).
+      (pass --exclude-json / --exclude-jsonl to verify zero holdout leakage).
   clean <raw_npz_dir> <clean_out_dir> [--source-stage raw_mcts|already_blended|kd_blended]
       Legacy single-directory NPZ cleaner (clean_npz.py + audit_npz.py).
   unify --config <manifest.yaml|json> [extra unify_dataset.py args...]
