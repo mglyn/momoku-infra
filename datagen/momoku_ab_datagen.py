@@ -836,7 +836,7 @@ def main():
         extra=manifest_extra,
         require_clean_git=req_clean,
         allow_overwrite=args.overwrite,
-        allow_existing_shards_on_overwrite=args.overwrite,
+        expected_removed_shards=existing if args.overwrite else None,
         allow_classical=args.allow_classical,
     )
 

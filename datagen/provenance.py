@@ -212,15 +212,27 @@ def validate_katago_cfg_against_preset(
         elif not _values_equal(parsed[key], expected):
             mismatches.append(f"{key}: got {parsed[key]!r}, expected {expected!r}")
 
+    forbid_start_poses = bool(mcts_spec.get("forbid_start_poses", False))
     req_start_prob = req.get("startPosesProb", 0.0)
     parsed_start_prob = _parse_cfg_scalar(parsed.get("startPosesProb", "0.0"))
+    parsed_start_dir = parsed.get("startPosesFromSgfDir", "").strip()
+    if forbid_start_poses:
+        if isinstance(parsed_start_prob, (int, float)) and not isinstance(parsed_start_prob, bool) and float(parsed_start_prob) > 0.0:
+            mismatches.append(
+                f"startPosesProb: got {parsed.get('startPosesProb')!r}, but preset {preset.get('preset_name')!r} forbids external SGF startposes (must be omitted or 0.0)"
+            )
+        if parsed_start_dir:
+            mismatches.append(
+                f"startPosesFromSgfDir: got {parsed_start_dir!r}, but preset {preset.get('preset_name')!r} forbids external SGF startposes"
+            )
+
     needs_start_poses = (
         (isinstance(req_start_prob, (int, float)) and not isinstance(req_start_prob, bool) and float(req_start_prob) > 0.0)
         or (isinstance(parsed_start_prob, (int, float)) and not isinstance(parsed_start_prob, bool) and float(parsed_start_prob) > 0.0)
     )
 
-    if not allow_placeholder_paths:
-        start_dir = parsed.get("startPosesFromSgfDir", "").strip()
+    if not allow_placeholder_paths and not forbid_start_poses:
+        start_dir = parsed_start_dir
         if needs_start_poses:
             if not start_dir:
                 mismatches.append(
@@ -344,16 +356,28 @@ def collect_model_hashes(
     return out
 
 
-def find_existing_data_shards(output_dir: str | Path, *, limit: int = 8) -> list[str]:
+def find_existing_data_shards(
+    output_dir: str | Path,
+    *,
+    limit: int = 8,
+    ignore_paths: Sequence[str | Path] | None = None,
+) -> list[str]:
     root = Path(output_dir)
     if not root.is_dir():
         return []
+    ignored_norm: set[str] = set()
+    if ignore_paths:
+        for ip in ignore_paths:
+            ignored_norm.add(os.path.normcase(os.path.abspath(str(ip))))
     found: list[str] = []
     for cur_root, _dirs, files in os.walk(root):
         for fn in sorted(files):
             low = fn.lower()
             if low.endswith(_DATA_SHARD_SUFFIXES):
-                rel = os.path.relpath(os.path.join(cur_root, fn), root)
+                full_p = os.path.join(cur_root, fn)
+                if os.path.normcase(os.path.abspath(full_p)) in ignored_norm:
+                    continue
+                rel = os.path.relpath(full_p, root)
                 found.append(rel)
                 if len(found) >= limit:
                     return found
@@ -449,13 +473,14 @@ def _validate_existing_dir_state(
     new_manifest: dict[str, Any],
     *,
     allow_overwrite: bool,
-    allow_existing_shards_on_overwrite: bool = False,
+    expected_removed_shards: Sequence[str | Path] | None = None,
 ) -> dict[str, Any] | None:
     manifest_path = out_dir / MANIFEST_FILENAME
-    existing_shards = find_existing_data_shards(out_dir)
+    ignore = expected_removed_shards if allow_overwrite else None
+    existing_shards = find_existing_data_shards(out_dir, ignore_paths=ignore)
 
     if allow_overwrite:
-        if existing_shards and not allow_existing_shards_on_overwrite:
+        if existing_shards:
             raise ProvenanceError(
                 f"Refusing to overwrite {MANIFEST_FILENAME} in {out_dir} while pre-existing data shards remain "
                 f"({', '.join(existing_shards[:4])}). Clear old shards first or use a fresh output directory."
@@ -501,7 +526,7 @@ def check_run_manifest_compatibility(
     require_clean_git: bool = True,
     repo_root: str | Path | None = None,
     allow_overwrite: bool = False,
-    allow_existing_shards_on_overwrite: bool = False,
+    expected_removed_shards: Sequence[str | Path] | None = None,
     allow_classical: bool = False,
 ) -> dict[str, Any]:
     """Validate git, inputs, existing manifest compatibility, and directory writability without mutating shards."""
@@ -524,7 +549,7 @@ def check_run_manifest_compatibility(
         out_dir,
         new_manifest,
         allow_overwrite=allow_overwrite,
-        allow_existing_shards_on_overwrite=allow_existing_shards_on_overwrite,
+        expected_removed_shards=expected_removed_shards,
     )
     # Probe directory writability before any destructive cleanup or long engine probe
     try:
@@ -574,7 +599,7 @@ def write_run_manifest(
             out_dir,
             new_manifest,
             allow_overwrite=allow_overwrite,
-            allow_existing_shards_on_overwrite=False,
+            expected_removed_shards=None,
         )
         if existing is not None:
             # Preserve initial creation provenance (including any original git_dirty flag)

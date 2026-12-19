@@ -104,13 +104,27 @@ class TestPresetsAndProvenance(unittest.TestCase):
         self.assertAlmostEqual(tr["stage2"]["ema_decay"], 0.9999)
         self.assertIs(tr["stage2"]["rotation_trick"], False)
 
-    def test_mcts_policy_init_v2_preset_matches_v2_cfg(self):
+    def test_mcts_policy_init_v2_preset_matches_v2_cfg_and_forbids_sgf_startposes(self):
         preset, _, _ = prov.load_preset("mcts_policy_init_v2", repo_root=REPO_ROOT)
         v2_cfg = REPO_ROOT / preset["mcts"]["config"]
         parsed = prov.validate_katago_cfg_against_preset(v2_cfg, preset)
         self.assertEqual(parsed["maxMovesPerGame"], "225")
         self.assertEqual(parsed["cheapSearchProb"], "0.75")
         self.assertEqual(parsed["earlyDrawProbSelfplay"], "0.90")
+
+        # Uncommenting optional SGF startposes under pure policy-init preset must fail closed (R2-02)
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            openings = _make_valid_openings_dir(tdp)
+            v2_with_sgf = tdp / "v2_with_sgf.cfg"
+            v2_with_sgf.write_text(
+                v2_cfg.read_text(encoding="utf-8")
+                + f"\nstartPosesFromSgfDir = {openings}\nstartPosesProb = 0.35\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(prov.ProvenanceError) as ctx:
+                prov.validate_katago_cfg_against_preset(v2_with_sgf, preset)
+            self.assertIn("forbids external SGF startposes", str(ctx.exception))
 
     def test_rejects_drifted_katago_cfg_and_missing_or_empty_sgf_pool(self):
         preset, _, _ = prov.load_preset("official_15m_baseline", repo_root=REPO_ROOT)
@@ -208,6 +222,36 @@ class TestPresetsAndProvenance(unittest.TestCase):
                     ab_dg.main()
             self.assertIn("--nodes", str(ctx_main.exception))
             self.assertFalse((tdp / "out").exists())
+
+            # R2-01 regression: --overwrite with non-target nested .npz must reject BEFORE deleting AB shards!
+            ab_out = tdp / "ab_out"
+            ab_out.mkdir()
+            ab_shard = ab_out / "w00_s0000.jsonl.gz"
+            ab_shard.write_bytes(b"keep-me")
+            (ab_out / "relabeled").mkdir()
+            nested_npz = ab_out / "relabeled" / "batch001.npz"
+            nested_npz.write_bytes(b"relabeled-npz")
+            fake_eng = tdp / "momoku_eng"
+            fake_eng.write_bytes(b"eng")
+            fake_w = tdp / "off.bin.lz4"
+            fake_w.write_bytes(b"weights")
+            argv_ow = [
+                "momoku_ab_datagen.py",
+                "--preset", "official_15m_baseline",
+                "--allow-dirty",
+                "--overwrite",
+                "--engine", str(fake_eng),
+                "--openings-dir", str(tdp / "openings"),
+                "--official-weight", str(fake_w),
+                "--output-dir", str(ab_out),
+            ]
+            with mock.patch.object(sys, "argv", argv_ow):
+                with self.assertRaises(prov.ProvenanceError) as ctx_ow:
+                    ab_dg.main()
+            self.assertIn("relabeled", str(ctx_ow.exception))
+            # Original AB shard and nested npz MUST remain untouched
+            self.assertTrue(ab_shard.is_file())
+            self.assertTrue(nested_npz.is_file())
 
     def test_role_keyed_model_hashes_and_classical_tokens(self):
         with tempfile.TemporaryDirectory() as td:

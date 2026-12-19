@@ -12,6 +12,7 @@ description: >-
 
 mcts:
   config: katagomo/configs/selfplay_f15_5090dv2_v2.cfg
+  forbid_start_poses: true
   required_keys:
     basicRules: FREESTYLE
     VCNRules: NOVC
