@@ -315,6 +315,53 @@ class Mix9PreflightGuardrailTests(unittest.TestCase):
             self.assertEqual(validate_parity_stamp(stamp, expected_batch_size=4096), [])
             self.assertEqual(validate_training_plan(s1, s2, env, profile="5090", parity_stamp=stamp), [])
 
+    def test_preset_parity_batch_sizes_and_conflict_rejection(self):
+        import argparse
+        from training.models.mix9.__main__ import launch, DEFAULT_TRAINER
+
+        # 1. verify-parity --preset official_15m_baseline passes S1=2048 & S2=8192 to verify_mix9_parity.py
+        captured_cmds = []
+        with patch("training.models.mix9.__main__.resolve_trainer_tools", return_value=(Path("py"), Path("acc"))), \
+             patch("training.models.mix9.__main__.subprocess.run", side_effect=lambda cmd, **kw: captured_cmds.append(cmd)):
+            ns = argparse.Namespace(
+                action="verify-parity", trainer=DEFAULT_TRAINER, profile="5090",
+                preset="official_15m_baseline", data=None, batch_size=None,
+                stage1_batch_size=None, stage2_batch_size=None, steps=5, vq=None, stamp=None,
+            )
+            launch(ns)
+        self.assertEqual(len(captured_cmds), 1)
+        cmd = captured_cmds[0]
+        self.assertIn("--stage1-batch-size", cmd)
+        self.assertEqual(cmd[cmd.index("--stage1-batch-size") + 1], "2048")
+        self.assertIn("--stage2-batch-size", cmd)
+        self.assertEqual(cmd[cmd.index("--stage2-batch-size") + 1], "8192")
+
+        # 2. train --preset rejects conflicting --batch-size / --lr-scheduler overrides
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            with patch("training.models.mix9.__main__.resolve_trainer_tools", return_value=(Path("py"), Path("acc"))):
+                ns_bad = argparse.Namespace(
+                    action="train", trainer=DEFAULT_TRAINER, profile="5090",
+                    preset="official_15m_baseline", mode="pilot", data=p, output=p / "out",
+                    batch_size=4096, backend=None, vq=None, dynamo_mode="reduce-overhead",
+                    dataset_type="gpu_katago_tensor", seed=42, lr_scheduler=None,
+                    s1_iterations=None, wsd_warmup_iters=None, wsd_min_stable_iters=None,
+                    wsd_decay_iters=None, wsd_patience=None, wsd_min_delta=None,
+                    wsd_val_ema_alpha=None, train_dirs=None, val_dirs=None, resume=False,
+                    require_parity=False, require_dataset_audit=False, allow_unaudited_dataset=False,
+                    allow_inefficient=False,
+                )
+                with self.assertRaisesRegex(ValueError, "forbids conflicting CLI overrides"):
+                    launch(ns_bad)
+
+            # 3. Parity stamp covering [2048, 8192] satisfies official_15m_baseline (S1=2048, S2=8192)
+            stamp = p / ".mix9_parity_ok.json"
+            stamp.write_text(
+                json.dumps({"pass": True, "code_sha256": code_fingerprint(), "batch_sizes": [2048, 8192]}),
+                encoding="utf-8",
+            )
+            self.assertEqual(validate_parity_stamp(stamp, expected_batch_sizes=[2048, 8192]), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -305,6 +305,119 @@ class Mix9FullStepCpuTests(unittest.TestCase):
         }
         self.assertNotIn("fullstep_runner", referenced)
 
+    def test_eval_forward_model_bypasses_reduce_overhead_when_fullstep_active(self):
+        from trainer.supervised import SupervisedTrainer
+
+        eager_mod = object()
+        compiled_mod = object()
+        stub = SimpleNamespace(model=compiled_mod, _train_forward_model=eager_mod, _fullstep_active=False)
+        self.assertIs(SupervisedTrainer._eval_forward_model(stub), compiled_mod)
+        stub._fullstep_active = True
+        self.assertIs(SupervisedTrainer._eval_forward_model(stub), eager_mod)
+
+    def test_pause_and_resume_restore_orig_rotate_to(self):
+        from trainer.fullstep_graph import FullStepGraphRunner
+
+        orig_fn = lambda x, y: y
+        compiled_fn = lambda x, y: x
+        fake_table = SimpleNamespace(_fullstep_ctx={"cap1": 64})
+        fake_model = SimpleNamespace(_line_table=fake_table, _rotate_to=compiled_fn)
+        fake_trainer = SimpleNamespace(_wait_for_ema_before_optimizer=lambda: None, _ema_update_done=None)
+        runner = object.__new__(FullStepGraphRunner)
+        runner.trainer = fake_trainer
+        runner.unwrapped_model = fake_model
+        runner.device = torch.device("cpu")
+        runner._orig_rotate_to = orig_fn
+        runner._opt_plan = None
+        runner._fullstep_ctx = {"cap1": 64}
+
+        runner.pause_for_eager()
+        self.assertIsNone(fake_table._fullstep_ctx)
+        self.assertIs(fake_model._rotate_to, orig_fn)
+
+        fake_model._rotate_to = compiled_fn
+        runner.resume_from_eager()
+        self.assertEqual(fake_table._fullstep_ctx, {"cap1": 64})
+        self.assertIs(fake_model._rotate_to, orig_fn)
+
+    def test_official_15m_preset_recipe_and_dataset_audit_preflight(self):
+        from training.models.mix9.__main__ import build_launch_env, recipe
+        from training.models.mix9.preflight import (
+            PreflightError,
+            _sha256_file,
+            validate_dataset_audit,
+            validate_training_plan,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ds_dir = t / "ds_flat"
+            ds_dir.mkdir()
+            shard = ds_dir / "official_b_0000.npz"
+            shard.write_bytes(b"fake-npz-bytes")
+            val_dir = t / "vdata_mcts"
+            val_dir.mkdir()
+            (val_dir / "v0.npz").write_bytes(b"fake-val")
+
+            # Flat directory without explicit val_dirs raises clear ValueError
+            with self.assertRaisesRegex(ValueError, "pass explicit --val-dirs"):
+                recipe("5090", "full", None, None, ds_dir, t / "out", preset="official_15m_baseline")
+
+            settings, (s1, s2) = recipe(
+                "5090", "full", None, None, ds_dir, t / "out",
+                preset="official_15m_baseline",
+                val_dirs=[str(val_dir)],
+            )
+            # Verify 1:1 parity with verified 15M champion (v9_official_b_15m)
+            self.assertEqual(settings["preset"], "official_15m_baseline")
+            self.assertEqual(s1["batch_size"], 2048)
+            self.assertEqual(s1["iterations"], 400000)
+            self.assertAlmostEqual(s1["learning_rate"], 0.001)
+            self.assertAlmostEqual(s1["ema_decay"], 0.9999)
+            self.assertEqual(s1["lr_scheduler_type"], "step")
+            self.assertEqual(s1["lr_scheduler_args"], {"step_size": 10000, "step_gamma": 0.9})
+            self.assertEqual(s1["val_interval"], 20000)
+            self.assertEqual(s1["save_interval"], 40000)
+
+            self.assertEqual(s2["batch_size"], 8192)
+            self.assertEqual(s2["iterations"], 40000)
+            self.assertAlmostEqual(s2["learning_rate"], 0.001)
+            self.assertAlmostEqual(s2["ema_decay"], 0.9999)
+            self.assertAlmostEqual(s2["model_args"]["ema_decay"], 0.995)
+            self.assertIs(s2["model_args"]["rotation_trick"], False)
+            self.assertEqual(s2["lr_scheduler_type"], "step")
+            self.assertEqual(s2["lr_scheduler_args"], {"step_size": 2000, "step_gamma": 0.9})
+            self.assertEqual(s2["val_interval"], 4000)
+            self.assertEqual(s2["save_interval"], 8000)
+
+            env = build_launch_env({}, t, t / "out", t / "out/m.bin.lz4", settings)
+            # Missing audit.json fails closed when require_dataset_audit=True
+            with self.assertRaisesRegex(PreflightError, "Missing dataset audit stamp"):
+                validate_training_plan(s1, s2, env, profile="5090", require_dataset_audit=True)
+
+            # Valid passing audit.json passes
+            audit_path = ds_dir / "audit.json"
+            audit_path.write_text(
+                json.dumps({"pass": True, "shard_sha256s": {shard.name: _sha256_file(shard)}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(validate_dataset_audit(ds_dir), [])
+            self.assertEqual(
+                validate_training_plan(s1, s2, env, profile="5090", require_dataset_audit=True), []
+            )
+
+            # Tampering with shard fails closed via SHA-256 mismatch
+            shard.write_bytes(b"tampered")
+            errs = validate_dataset_audit(ds_dir)
+            self.assertTrue(any("SHA-256 mismatch" in e for e in errs))
+
+            # Restoring shard but injecting nested shard fails closed
+            shard.write_bytes(b"fake-npz-bytes")
+            (ds_dir / "nested").mkdir()
+            (ds_dir / "nested" / "sneaky.npz").write_bytes(b"sneaky")
+            errs_nest = validate_dataset_audit(ds_dir)
+            self.assertTrue(any("Unexpected nested" in e for e in errs_nest))
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA GPU required for FullStepGraph GPU tests")
 class Mix9FullStepGpuParityTests(unittest.TestCase):

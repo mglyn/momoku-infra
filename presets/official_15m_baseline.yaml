@@ -77,7 +77,7 @@ train:
   stage1:
     model_type: mix9s
     batch_size: 2048
-    learning_rate: 0.0028
+    learning_rate: 0.001
     weight_decay: 1.0e-7
     clip_grad_norm: 1.0
     lr_scheduler_type: step
@@ -91,7 +91,7 @@ train:
   stage2:
     model_type: mix9svq
     batch_size: 8192
-    learning_rate: 0.0007
+    learning_rate: 0.001
     weight_decay: 1.0e-7
     clip_grad_norm: 1.0
     lr_scheduler_type: step
@@ -99,6 +99,7 @@ train:
     step_gamma: 0.9
     iterations: 40000
     ema_decay: 0.9999
+    vq_ema_decay: 0.995
     rotation_trick: false
     value_policy_ratio: 4
     policy_reg_lambda: 0.001

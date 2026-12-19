@@ -76,11 +76,14 @@ def resolve_data_dirs(
     train_dirs: list[str] | None = None,
     val_dirs: list[str] | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Resolve train/val shard directories (v7 4+2 layout, train/val layout, or explicit)."""
+    """Resolve train/val shard directories (v7 4+2, train/val, flat audited dir, or explicit)."""
+    flat_npz = data.is_dir() and any(data.glob("*.npz")) and not (data / V7_TRAIN_SUBDIRS[0]).is_dir()
     if train_dirs is not None:
         trains = [str(Path(d) if Path(d).is_absolute() else data / d) for d in train_dirs]
     elif (data / "train").is_dir() and not (data / V7_TRAIN_SUBDIRS[0]).is_dir():
         trains = [str(data / "train")]
+    elif flat_npz:
+        trains = [str(data)]
     else:
         trains = [str(data / d) for d in V7_TRAIN_SUBDIRS]
 
@@ -88,9 +91,135 @@ def resolve_data_dirs(
         vals = [str(Path(d) if Path(d).is_absolute() else data / d) for d in val_dirs]
     elif (data / "val").is_dir() and not (data / V7_VAL_SUBDIRS[0]).is_dir():
         vals = [str(data / "val")]
+    elif flat_npz:
+        raise ValueError(
+            f"Flat dataset directory {data} contains top-level .npz shards without a val/ subdir; "
+            "pass explicit --val-dirs (e.g., --val-dirs /path/to/vdata_mcts /path/to/vdata_ab)."
+        )
     else:
         vals = [str(data / d) for d in V7_VAL_SUBDIRS]
     return trains, vals
+
+
+def _load_train_preset(preset: str) -> tuple[dict, str]:
+    datagen_dir = str(ROOT / "datagen")
+    if datagen_dir not in sys.path:
+        sys.path.insert(0, datagen_dir)
+    import provenance as _prov
+
+    preset_data, _path, preset_sha = _prov.load_preset(preset, repo_root=ROOT)
+    train_spec = preset_data.get("train")
+    if not isinstance(train_spec, dict) or "stage1" not in train_spec or "stage2" not in train_spec:
+        raise ValueError(f"Preset {preset!r} defines no train.stage1 / train.stage2 contract.")
+    return preset_data, preset_sha
+
+
+def build_preset_stage_config(
+    data: Path,
+    out: Path,
+    stage: int,
+    profile_name: str,
+    mode: str,
+    preset_data: dict,
+    *,
+    dataset_type: str = "gpu_katago_tensor",
+    train_dirs: list[str] | None = None,
+    val_dirs: list[str] | None = None,
+    seed: int | None = None,
+) -> dict:
+    """Build a frozen official-preset Stage 1 / Stage 2 config (1:1 aligned with official_15m_baseline)."""
+    if profile_name not in PROFILES:
+        raise ValueError(f"Unsupported profile {profile_name!r}. Supported: {sorted(PROFILES)}")
+    if dataset_type not in ("gpu_katago_tensor", "batched_katago_numpy"):
+        raise ValueError(f"Unsupported dataset_type {dataset_type!r}")
+    prof = PROFILES[profile_name]
+    st_spec = dict(preset_data["train"][f"stage{stage}"])
+    model = str(st_spec["model_type"])
+    template = ROOT / "training" / "configs" / f"{model}_f15_stage{stage}.yaml"
+    cfg = yaml.safe_load(template.read_text(encoding="utf-8"))
+    cfg.pop("load_from", None)
+
+    trains, vals = resolve_data_dirs(data, train_dirs, val_dirs)
+    cfg["dataset_type"] = dataset_type
+    cfg["train_datas"] = trains
+    cfg["val_datas"] = vals
+    cfg["val_dataset_type"] = "batched_katago_numpy"
+    cfg["data_pipelines"] = {}
+    cfg["dataset_args"]["apply_symmetry"] = True
+    cfg["val_dataset_args"]["apply_symmetry"] = False
+    cfg["num_worker"] = 0
+    if dataset_type == "gpu_katago_tensor":
+        cfg["dataset_args"].pop("shuffle_window_size", None)
+        cfg.pop("data_pipeline", None)
+        cfg["cuda_prefetch_batches"] = 0
+    else:
+        cfg["dataset_args"]["shuffle_window_size"] = 524288
+        cfg["cuda_prefetch_batches"] = 4
+        cfg["data_pipeline"] = {
+            "host_memory_budget": prof.host_memory_budget,
+            "data_cpu_budget": prof.data_cpu_budget,
+            "adaptation": "manual",
+            "advanced": {
+                "decoded_cache_bytes": prof.decoded_cache_bytes,
+                "decode_workers": prof.decode_workers,
+                "decode_chunk_batches": prof.decode_chunk_batches,
+                "ready_queue_batches": prof.ready_queue_batches,
+                "pin_memory": True,
+            },
+        }
+
+    batch_size = int(st_spec["batch_size"])
+    if mode == "full":
+        steps = int(st_spec["iterations"])
+        if stage == 1:
+            val_interval = 20000 if steps % 20000 == 0 else steps
+            save_interval = 40000 if steps % 40000 == 0 else steps
+            log_interval = 1000
+        else:
+            val_interval = 4000 if steps % 4000 == 0 else steps
+            save_interval = 8000 if steps % 8000 == 0 else steps
+            log_interval = 250
+    elif mode == "pilot":
+        steps = 128 if stage == 1 else 64
+        val_interval = steps // 2
+        save_interval = steps // 2
+        log_interval = max(16, steps // 4)
+    else:
+        raise ValueError(f"Unknown mode: {mode!r}")
+
+    cfg["loss_args"]["policy_reg_lambda"] = float(st_spec["policy_reg_lambda"])
+    cfg["loss_args"]["value_policy_ratio"] = st_spec["value_policy_ratio"]
+    if stage == 2:
+        cfg["loss_args"]["vq_lambda"] = float(st_spec["vq_lambda"])
+        cfg["model_args"]["rotation_trick"] = bool(st_spec["rotation_trick"])
+        cfg["model_args"]["ema_decay"] = float(st_spec.get("vq_ema_decay", 0.995))
+
+    sched_type = str(st_spec["lr_scheduler_type"])
+    cfg["lr_scheduler_type"] = sched_type
+    if sched_type == "step":
+        cfg["lr_scheduler_args"] = {
+            "step_size": int(st_spec["step_size"]),
+            "step_gamma": float(st_spec["step_gamma"]),
+        }
+    else:
+        cfg.pop("lr_scheduler_args", None)
+
+    cfg.update(
+        rundir=str(out / model),
+        batch_size=batch_size,
+        iterations=steps,
+        learning_rate=float(st_spec["learning_rate"]),
+        weight_decay=float(st_spec["weight_decay"]),
+        clip_grad_norm=float(st_spec["clip_grad_norm"]),
+        ema_decay=float(st_spec["ema_decay"]),
+        random_seed=int(st_spec["random_seed"] if seed is None else seed),
+        log_interval=log_interval,
+        show_interval=log_interval,
+        val_interval=val_interval,
+        save_interval=save_interval,
+        temp_save_interval=save_interval,
+    )
+    return cfg
 
 
 def build_stage_config(
@@ -215,6 +344,7 @@ def recipe(
     data: Path,
     output: Path,
     *,
+    preset: str | None = None,
     batch_size: int = 4096,
     dynamo_mode: str = "reduce-overhead",
     seed: int = 42,
@@ -230,6 +360,42 @@ def recipe(
     prof = PROFILES[profile]
     backend = backend or prof.backend
     vq = vq or prof.vq
+    if preset:
+        preset_data, preset_sha = _load_train_preset(preset)
+        configs = [
+            build_preset_stage_config(
+                data,
+                output,
+                stage,
+                profile,
+                mode,
+                preset_data,
+                dataset_type=dataset_type,
+                train_dirs=train_dirs,
+                val_dirs=val_dirs,
+                seed=seed,
+            )
+            for stage in (1, 2)
+        ]
+        settings = {
+            "profile": profile,
+            "mode": mode,
+            "preset": str(preset_data["preset_name"]),
+            "preset_sha256": preset_sha,
+            "s1_batch_size": configs[0]["batch_size"],
+            "s2_batch_size": configs[1]["batch_size"],
+            "backend": backend,
+            "vq": vq,
+            "dynamo_mode": dynamo_mode,
+            "dataset_type": dataset_type,
+            "seed": seed,
+            "trainer": "native",
+            "code_sha256": code_fingerprint(),
+            "data": str(data),
+        }
+        configs[1]["model_args"]["accelerated_search"] = vq in ("flash", "triton")
+        return settings, configs
+
     settings = {
         "profile": profile,
         "mode": mode,
@@ -326,15 +492,35 @@ def launch(args) -> None:
         prof = PROFILES[args.profile]
         vq = args.vq or prof.vq
         stamp = args.stamp.resolve() if args.stamp else (trainer / ".mix9_parity_ok.json")
+        preset_arg = getattr(args, "preset", None)
+        s1_bs = getattr(args, "stage1_batch_size", None)
+        s2_bs = getattr(args, "stage2_batch_size", None)
+        raw_bs = getattr(args, "batch_size", None)
+        if preset_arg:
+            if raw_bs is not None or s1_bs is not None or s2_bs is not None:
+                raise ValueError(
+                    "verify-parity --preset freezes stage batch sizes; do not combine with "
+                    "--batch-size / --stage1-batch-size / --stage2-batch-size."
+                )
+            pdata, _ = _load_train_preset(preset_arg)
+            s1_bs = int(pdata["train"]["stage1"]["batch_size"])
+            s2_bs = int(pdata["train"]["stage2"]["batch_size"])
+            base_bs = s1_bs
+        else:
+            base_bs = 4096 if raw_bs is None else int(raw_bs)
         cmd = [
             str(py), str(ROOT / "tests/verify_mix9_parity.py"),
             "--trainer", str(trainer),
-            "--batch-size", str(args.batch_size),
+            "--batch-size", str(base_bs),
             "--steps", str(args.steps),
             "--vq", vq,
             "--graph" if prof.backend.startswith("graph") else "--no-graph",
             "--stamp", str(stamp),
         ]
+        if s1_bs is not None:
+            cmd.extend(["--stage1-batch-size", str(s1_bs)])
+        if s2_bs is not None:
+            cmd.extend(["--stage2-batch-size", str(s2_bs)])
         if args.data is not None:
             cmd.extend(["--data", str(args.data.resolve())])
         env = os.environ.copy()
@@ -344,13 +530,14 @@ def launch(args) -> None:
         subprocess.run(cmd, env=env, check=True)
         return
     out = args.output.resolve()
-    batch_size = getattr(args, "batch_size", 4096)
+    preset_arg = getattr(args, "preset", None)
+    raw_batch_size = getattr(args, "batch_size", None)
+    raw_lr_scheduler = getattr(args, "lr_scheduler", None)
     dynamo_mode = getattr(args, "dynamo_mode", "reduce-overhead")
     seed = getattr(args, "seed", 42)
     dataset_type = getattr(args, "dataset_type", "gpu_katago_tensor")
     train_dirs = getattr(args, "train_dirs", None)
     val_dirs = getattr(args, "val_dirs", None)
-    lr_scheduler = getattr(args, "lr_scheduler", "cosine")
     s1_iterations = getattr(args, "s1_iterations", None)
     wsd_args = {
         "warmup_iters": getattr(args, "wsd_warmup_iters", None),
@@ -361,6 +548,23 @@ def launch(args) -> None:
         "val_ema_alpha": getattr(args, "wsd_val_ema_alpha", None),
     }
     wsd_args = {k: v for k, v in wsd_args.items() if v is not None} or None
+    if preset_arg:
+        conflicts: list[str] = []
+        if raw_batch_size is not None:
+            conflicts.append("--batch-size")
+        if raw_lr_scheduler is not None:
+            conflicts.append("--lr-scheduler")
+        if s1_iterations is not None:
+            conflicts.append("--s1-iterations")
+        if wsd_args is not None:
+            conflicts.append("--wsd-*")
+        if conflicts:
+            raise ValueError(
+                f"Frozen --preset {preset_arg!r} forbids conflicting CLI overrides: {', '.join(conflicts)}. "
+                "Create a new preset YAML instead of mutating hyperparameters on the CLI."
+            )
+    batch_size = 4096 if raw_batch_size is None else int(raw_batch_size)
+    lr_scheduler = "cosine" if raw_lr_scheduler is None else str(raw_lr_scheduler)
     allow_inefficient = bool(getattr(args, "allow_inefficient", False)) or (
         os.environ.get("MOMOKU_ALLOW_INEFFICIENT") == "1"
     )
@@ -372,6 +576,7 @@ def launch(args) -> None:
         args.vq,
         args.data.resolve(),
         out,
+        preset=getattr(args, "preset", None),
         batch_size=batch_size,
         dynamo_mode=dynamo_mode,
         seed=seed,
@@ -402,7 +607,16 @@ def launch(args) -> None:
     if parity_stamp is not None:
         env["MOMOKU_PARITY_STAMP"] = str(parity_stamp)
 
-    # Static + shard preflight BEFORE touching disk or launching subprocesses.
+    preset_active = bool(getattr(args, "preset", None))
+    allow_unaudited = bool(getattr(args, "allow_unaudited_dataset", False))
+    require_dataset_audit = (
+        bool(getattr(args, "require_dataset_audit", False))
+        or os.environ.get("MOMOKU_REQUIRE_DATASET_AUDIT") == "1"
+        or (preset_active and not allow_unaudited)
+    )
+    env["MOMOKU_REQUIRE_DATASET_AUDIT"] = str(int(require_dataset_audit))
+
+    # Static + shard + dataset-audit preflight BEFORE touching disk or launching subprocesses.
     warnings = validate_training_plan(
         configs[0],
         configs[1],
@@ -411,6 +625,7 @@ def launch(args) -> None:
         stage1_only=False,
         check_shards_exist=True,
         parity_stamp=parity_stamp,
+        require_dataset_audit=require_dataset_audit,
         allow_inefficient=allow_inefficient,
     )
     for w in warnings:
@@ -453,16 +668,20 @@ def main() -> None:
     for cmd in (prepare, parity, train):
         cmd.add_argument("--trainer", type=Path, default=DEFAULT_TRAINER)
     parity.add_argument("--profile", choices=sorted(PROFILES), required=True)
+    parity.add_argument("--preset", help="Frozen preset name/YAML (runs parity at preset S1 & S2 batch sizes)")
     parity.add_argument("--data", type=Path, help="Optional real .npz shard directory")
-    parity.add_argument("--batch-size", type=int, default=4096)
+    parity.add_argument("--batch-size", type=int, default=None, help="Shared batch size (default: 4096)")
+    parity.add_argument("--stage1-batch-size", type=int, default=None, help="Override Stage 1 batch size")
+    parity.add_argument("--stage2-batch-size", type=int, default=None, help="Override Stage 2 batch size")
     parity.add_argument("--steps", type=int, default=5)
     parity.add_argument("--vq", choices=("flash", "keops", "triton"))
     parity.add_argument("--stamp", type=Path, help="Output parity stamp path (default: TRAINER/.mix9_parity_ok.json)")
     train.add_argument("--data", type=Path, required=True)
     train.add_argument("--output", type=Path, required=True)
     train.add_argument("--profile", choices=sorted(PROFILES), required=True)
+    train.add_argument("--preset", help="Frozen preset name (e.g. official_15m_baseline) or YAML path")
     train.add_argument("--mode", choices=("pilot", "full"), default="full")
-    train.add_argument("--batch-size", type=int, default=4096)
+    train.add_argument("--batch-size", type=int, default=None, help="Shared batch size for non-preset runs (default: 4096)")
     train.add_argument("--backend", choices=BACKENDS)
     train.add_argument("--vq", choices=("flash", "keops", "triton"))
     train.add_argument("--dynamo-mode", default="reduce-overhead")
@@ -472,7 +691,7 @@ def main() -> None:
         default="gpu_katago_tensor",
     )
     train.add_argument("--seed", type=int, default=42)
-    train.add_argument("--lr-scheduler", choices=("cosine", "wsd"), default="cosine")
+    train.add_argument("--lr-scheduler", choices=("cosine", "wsd"), default=None, help="LR scheduler for non-preset runs (default: cosine)")
     train.add_argument("--s1-iterations", type=int, help="Override Stage 1 max iterations")
     train.add_argument("--wsd-warmup-iters", type=int, help="WSD warmup iterations")
     train.add_argument("--wsd-min-stable-iters", type=int, help="WSD minimum stable steps before auto-stop")
@@ -484,6 +703,8 @@ def main() -> None:
     train.add_argument("--val-dirs", nargs="+", help="Override val shard subdirs under --data")
     train.add_argument("--resume", action="store_true")
     train.add_argument("--require-parity", action="store_true", help="Fail unless TRAINER/.mix9_parity_ok.json matches current code")
+    train.add_argument("--require-dataset-audit", action="store_true", help="Fail unless train_datas contain passing audit.json matching on-disk SHA-256")
+    train.add_argument("--allow-unaudited-dataset", action="store_true", help="Explicitly allow legacy train_datas lacking audit.json under --preset")
     train.add_argument(
         "--allow-inefficient",
         action="store_true",

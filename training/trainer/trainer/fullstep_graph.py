@@ -90,6 +90,9 @@ class FullStepGraphRunner:
         self._vq_modules: list[tuple[VectorQuantize, int]] = []
         self._vq_graph_scratches: list[dict[str, torch.Tensor]] = []
         self.total_replays: int = 0
+        # Prevent validate_step/test_step from launching Accelerate's reduce-overhead
+        # CUDAGraphTrees wrapper, which conflicts with the outer FullStep CUDAGraph pool.
+        trainer._fullstep_active = True
 
     @classmethod
     def is_eligible(cls, trainer) -> bool:
@@ -344,13 +347,18 @@ class FullStepGraphRunner:
                 for vq in layer.vq_modules
             ]
             # Compile rotation_trick with fixed static shape [CAP, 64] & mode='default'
+            # ONLY while capturing the graph; always restore _orig_rotate_to afterward so
+            # eager dead-code / validation steps with dynamic unique-line counts never hit
+            # Dynamo's recompile_limit=8.
             if self._orig_rotate_to is None:
                 self._orig_rotate_to = self.unwrapped_model._rotate_to
             from model.vq import rotate_to
 
-            self.unwrapped_model._rotate_to = torch.compile(
+            compiled_rotate_to = torch.compile(
                 rotate_to, backend="inductor", mode="default", fullgraph=True, dynamic=False
             )
+        else:
+            compiled_rotate_to = None
 
         # Build mode='default' compiled forward+loss (no nested CUDAGraphTrees!)
         inductor_cfg = model_inductor_config(self.unwrapped_model)
@@ -371,131 +379,137 @@ class FullStepGraphRunner:
         dummy_lrs = [[float(g["lr"]) for g in self.optimizer.param_groups]]
         self._opt_plan.prepare_chunk_hparams(dummy_lrs)
 
-        # Activate fullstep context on LineTable
+        # Activate fullstep context on LineTable (and static _rotate_to during capture only)
         table._fullstep_ctx = self._fullstep_ctx
         self.unwrapped_model.train()
+        if compiled_rotate_to is not None:
+            self.unwrapped_model._rotate_to = compiled_rotate_to
 
-        # Probe 1 step eagerly on capture_stream (triggers Inductor compile + discovers metric schema)
-        capture_stream = torch.cuda.Stream(device=self.device)
-        capture_stream.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(capture_stream):
-            self._batch_offset_gpu.fill_(int(batch_offset))
-            self._opt_plan.chunk_step_gpu.zero_()
-            self._opt_plan.zero_grads_inplace()
-            scratch1["overflow"].zero_()
-            scratch2["overflow"].zero_()
-            self.dataset.gather_into_static_batch(
-                self._static_batch, self._perm_buf, self._sym_buf, self._batch_offset_gpu, advance_offset=False
-            )
-            with trainer.accelerator.autocast():
-                probe_loss, probe_loss_dict, probe_aux_dict = self._compiled_fwd(self._static_batch, None)
-        torch.cuda.current_stream(self.device).wait_stream(capture_stream)
-        if (
-            (int(scratch1["overflow"].item()) != 0 or int(scratch2["overflow"].item()) != 0)
-            and self._tier_index + 1 < len(tiers)
-        ):
-            # Dataset (e.g. dense synthetic random boards) exceeds tight tier -> promote before capture!
-            del probe_loss, probe_loss_dict, probe_aux_dict
-            self._restore_mutable_state(snap)
-            self._tier_index += 1
-            self._build_and_capture(epoch, batch_offset)
-            return
-        norm_loss, loss_schema, loss_errs = trainer._normalize_train_metrics(probe_loss_dict, "loss")
-        norm_aux, aux_schema, aux_errs = trainer._normalize_train_metrics(probe_aux_dict, "aux")
-        if loss_errs or aux_errs:
-            raise RuntimeError(f"FullStepGraph metric validation failed: {loss_errs + aux_errs}")
-        if getattr(trainer, "_train_metric_schema", None) is None:
-            trainer._train_metric_schema = loss_schema + aux_schema
-        self._loss_keys = list(norm_loss.keys())
-        self._aux_keys = list(norm_aux.keys())
-        self._has_grad_norm_aux = trainer.clip_grad_norm is not None
-        if self._has_grad_norm_aux and "grad_norm" not in self._aux_keys:
-            self._aux_keys.append("grad_norm")
-
-        self._loss_sum_buf = torch.zeros(len(self._loss_keys), dtype=torch.float32, device=self.device)
-        self._aux_sum_buf = torch.zeros(len(self._aux_keys), dtype=torch.float32, device=self.device)
-        self._all_finite_buf = torch.ones((), dtype=torch.bool, device=self.device)
-
-        def _one_captured_step():
-            if trainer._weight_clip_groups:
-                apply_weight_clipping(trainer._weight_clip_groups)
-            self.dataset.gather_into_static_batch(
-                self._static_batch,
-                self._perm_buf,
-                self._sym_buf,
-                self._batch_offset_gpu,
-                advance_offset=True,
-            )
-            with trainer.accelerator.autocast():
-                loss, ldict, adict = self._compiled_fwd(self._static_batch, None)
-            loss.backward()
-            grad_norm = self._opt_plan.record_in_graph()
-
-            # Accumulate scalar metrics & finite check in-graph (zero D2H sync)
-            l_vals = [ldict[k].detach().float() for k in self._loss_keys]
-            a_vals = [
-                (grad_norm.detach().float() if k == "grad_norm" else adict[k].detach().float())
-                for k in self._aux_keys
-            ]
-            if l_vals:
-                l_vec = torch.stack(l_vals)
-                self._loss_sum_buf.add_(l_vec)
-                self._all_finite_buf.logical_and_(torch.isfinite(l_vec).all())
-            if a_vals:
-                a_vec = torch.stack(a_vals)
-                self._aux_sum_buf.add_(a_vec)
-                self._all_finite_buf.logical_and_(torch.isfinite(a_vec).all())
-            self._all_finite_buf.logical_and_(torch.isfinite(loss.detach()))
-            self._all_finite_buf.logical_and_(torch.isfinite(grad_norm.detach()))
-            self._overflow_buf.bitwise_or_(scratch1["overflow"])
-            self._overflow_buf.bitwise_or_(scratch2["overflow"])
-
-        # Complete probe step backward + warmup on the dedicated capture stream
-        with torch.cuda.stream(capture_stream):
-            probe_loss.backward()
-            self._opt_plan.zero_grads_inplace()
-            del probe_loss, probe_loss_dict, probe_aux_dict
-            for _ in range(3):
-                self._batch_offset_gpu.fill_(0)
+        try:
+            # Probe 1 step eagerly on capture_stream (triggers Inductor compile + discovers metric schema)
+            capture_stream = torch.cuda.Stream(device=self.device)
+            capture_stream.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(capture_stream):
+                self._batch_offset_gpu.fill_(int(batch_offset))
                 self._opt_plan.chunk_step_gpu.zero_()
+                self._opt_plan.zero_grads_inplace()
                 scratch1["overflow"].zero_()
                 scratch2["overflow"].zero_()
-                self._overflow_buf.zero_()
-                _one_captured_step()
-        torch.cuda.current_stream(self.device).wait_stream(capture_stream)
-        torch.cuda.synchronize(self.device)
+                self.dataset.gather_into_static_batch(
+                    self._static_batch, self._perm_buf, self._sym_buf, self._batch_offset_gpu, advance_offset=False
+                )
+                with trainer.accelerator.autocast():
+                    probe_loss, probe_loss_dict, probe_aux_dict = self._compiled_fwd(self._static_batch, None)
+            torch.cuda.current_stream(self.device).wait_stream(capture_stream)
+            if (
+                (int(scratch1["overflow"].item()) != 0 or int(scratch2["overflow"].item()) != 0)
+                and self._tier_index + 1 < len(tiers)
+            ):
+                # Dataset (e.g. dense synthetic random boards) exceeds tight tier -> promote before capture!
+                del probe_loss, probe_loss_dict, probe_aux_dict
+                self._restore_mutable_state(snap)
+                self._tier_index += 1
+                self._build_and_capture(epoch, batch_offset)
+                return
+            norm_loss, loss_schema, loss_errs = trainer._normalize_train_metrics(probe_loss_dict, "loss")
+            norm_aux, aux_schema, aux_errs = trainer._normalize_train_metrics(probe_aux_dict, "aux")
+            if loss_errs or aux_errs:
+                raise RuntimeError(f"FullStepGraph metric validation failed: {loss_errs + aux_errs}")
+            if getattr(trainer, "_train_metric_schema", None) is None:
+                trainer._train_metric_schema = loss_schema + aux_schema
+            self._loss_keys = list(norm_loss.keys())
+            self._aux_keys = list(norm_aux.keys())
+            self._has_grad_norm_aux = trainer.clip_grad_norm is not None
+            if self._has_grad_norm_aux and "grad_norm" not in self._aux_keys:
+                self._aux_keys.append("grad_norm")
 
-        # Capture the entire step into ONE CUDA Graph
-        self._batch_offset_gpu.fill_(0)
-        self._opt_plan.chunk_step_gpu.zero_()
-        scratch1["overflow"].zero_()
-        scratch2["overflow"].zero_()
-        self._overflow_buf.zero_()
-        graph = torch.cuda.CUDAGraph()
-        override_fn = getattr(torch.autograd.graph, "set_override_stale_capture_stream", None)
-        warn_fn = getattr(torch.autograd.graph, "set_warn_on_accumulate_grad_stream_mismatch", None)
-        if override_fn is not None:
-            override_fn(True)
-        if warn_fn is not None:
-            warn_fn(False)
-        try:
-            with torch.cuda.graph(graph, stream=capture_stream):
-                _one_captured_step()
-        finally:
+            self._loss_sum_buf = torch.zeros(len(self._loss_keys), dtype=torch.float32, device=self.device)
+            self._aux_sum_buf = torch.zeros(len(self._aux_keys), dtype=torch.float32, device=self.device)
+            self._all_finite_buf = torch.ones((), dtype=torch.bool, device=self.device)
+
+            def _one_captured_step():
+                if trainer._weight_clip_groups:
+                    apply_weight_clipping(trainer._weight_clip_groups)
+                self.dataset.gather_into_static_batch(
+                    self._static_batch,
+                    self._perm_buf,
+                    self._sym_buf,
+                    self._batch_offset_gpu,
+                    advance_offset=True,
+                )
+                with trainer.accelerator.autocast():
+                    loss, ldict, adict = self._compiled_fwd(self._static_batch, None)
+                loss.backward()
+                grad_norm = self._opt_plan.record_in_graph()
+
+                # Accumulate scalar metrics & finite check in-graph (zero D2H sync)
+                l_vals = [ldict[k].detach().float() for k in self._loss_keys]
+                a_vals = [
+                    (grad_norm.detach().float() if k == "grad_norm" else adict[k].detach().float())
+                    for k in self._aux_keys
+                ]
+                if l_vals:
+                    l_vec = torch.stack(l_vals)
+                    self._loss_sum_buf.add_(l_vec)
+                    self._all_finite_buf.logical_and_(torch.isfinite(l_vec).all())
+                if a_vals:
+                    a_vec = torch.stack(a_vals)
+                    self._aux_sum_buf.add_(a_vec)
+                    self._all_finite_buf.logical_and_(torch.isfinite(a_vec).all())
+                self._all_finite_buf.logical_and_(torch.isfinite(loss.detach()))
+                self._all_finite_buf.logical_and_(torch.isfinite(grad_norm.detach()))
+                self._overflow_buf.bitwise_or_(scratch1["overflow"])
+                self._overflow_buf.bitwise_or_(scratch2["overflow"])
+
+            # Complete probe step backward + warmup on the dedicated capture stream
+            with torch.cuda.stream(capture_stream):
+                probe_loss.backward()
+                self._opt_plan.zero_grads_inplace()
+                del probe_loss, probe_loss_dict, probe_aux_dict
+                for _ in range(3):
+                    self._batch_offset_gpu.fill_(0)
+                    self._opt_plan.chunk_step_gpu.zero_()
+                    scratch1["overflow"].zero_()
+                    scratch2["overflow"].zero_()
+                    self._overflow_buf.zero_()
+                    _one_captured_step()
+            torch.cuda.current_stream(self.device).wait_stream(capture_stream)
+            torch.cuda.synchronize(self.device)
+
+            # Capture the entire step into ONE CUDA Graph
+            self._batch_offset_gpu.fill_(0)
+            self._opt_plan.chunk_step_gpu.zero_()
+            scratch1["overflow"].zero_()
+            scratch2["overflow"].zero_()
+            self._overflow_buf.zero_()
+            graph = torch.cuda.CUDAGraph()
+            override_fn = getattr(torch.autograd.graph, "set_override_stale_capture_stream", None)
+            warn_fn = getattr(torch.autograd.graph, "set_warn_on_accumulate_grad_stream_mismatch", None)
             if override_fn is not None:
-                override_fn(False)
+                override_fn(True)
             if warn_fn is not None:
-                warn_fn(True)
-        torch.cuda.synchronize(self.device)
-        self._graph = graph
-        self._captured = True
-        if self.is_stage2:
-            # Pin strong references to every fixed-bucket Flash-VQ scratch dict/tensor
-            # referenced by the captured graph so eager/validation can never invalidate them.
-            self._vq_graph_scratches = [
-                dict(getattr(vq, "_flash_vq_graph_scratch", {}))
-                for vq, _ in self._vq_modules
-            ]
+                warn_fn(False)
+            try:
+                with torch.cuda.graph(graph, stream=capture_stream):
+                    _one_captured_step()
+            finally:
+                if override_fn is not None:
+                    override_fn(False)
+                if warn_fn is not None:
+                    warn_fn(True)
+            torch.cuda.synchronize(self.device)
+            self._graph = graph
+            self._captured = True
+            if self.is_stage2:
+                # Pin strong references to every fixed-bucket Flash-VQ scratch dict/tensor
+                # referenced by the captured graph so eager/validation can never invalidate them.
+                self._vq_graph_scratches = [
+                    dict(getattr(vq, "_flash_vq_graph_scratch", {}))
+                    for vq, _ in self._vq_modules
+                ]
+        finally:
+            if self._orig_rotate_to is not None:
+                self.unwrapped_model._rotate_to = self._orig_rotate_to
 
         # Restore exact pre-warmup state & set real starting data cursor!
         self._restore_mutable_state(snap)
@@ -519,8 +533,12 @@ class FullStepGraphRunner:
         table = getattr(self.unwrapped_model, "_line_table", None)
         if table is not None:
             table._fullstep_ctx = None
+        if self._orig_rotate_to is not None:
+            self.unwrapped_model._rotate_to = self._orig_rotate_to
         if self._opt_plan is not None:
             self._opt_plan.zero_grads_inplace()
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
 
     def resume_from_eager(self) -> None:
         """Re-attach fullstep context and static grad buffers after validation or an eager step."""
@@ -531,8 +549,12 @@ class FullStepGraphRunner:
         table = getattr(self.unwrapped_model, "_line_table", None)
         if table is not None and self._fullstep_ctx is not None:
             table._fullstep_ctx = self._fullstep_ctx
+        if self._orig_rotate_to is not None:
+            self.unwrapped_model._rotate_to = self._orig_rotate_to
         if self._opt_plan is not None:
             self._opt_plan.zero_grads_inplace()
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
 
     def run_chunk(
         self,

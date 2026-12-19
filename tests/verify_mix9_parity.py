@@ -754,6 +754,8 @@ def main(argv=None) -> int:
     p.add_argument("--trainer", type=Path, default=DEFAULT_TRAINER)
     p.add_argument("--data", type=Path, help="Directory with real .npz shards (optional; falls back to synthetic)")
     p.add_argument("--batch-size", type=int, default=4096)
+    p.add_argument("--stage1-batch-size", type=int, help="Override Stage 1 batch size (defaults to --batch-size)")
+    p.add_argument("--stage2-batch-size", type=int, help="Override Stage 2 batch size (defaults to --batch-size)")
     p.add_argument("--steps", type=int, default=5)
     p.add_argument("--fused", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--graph", action=argparse.BooleanOptionalAction, default=True)
@@ -769,11 +771,16 @@ def main(argv=None) -> int:
     if not torch.cuda.is_available():
         raise SystemExit("ERROR: GPU parity gate requires CUDA.")
 
+    stage_bs = {
+        1: int(args.stage1_batch_size or args.batch_size),
+        2: int(args.stage2_batch_size or args.batch_size),
+    }
+    bs_list = sorted({stage_bs[st] for st in args.stages})
     t0 = time.time()
     props = torch.cuda.get_device_properties(0)
     print(
         f"[PARITY GATE] GPU={props.name} ({props.total_memory / 1024**3:.1f} GiB) "
-        f"torch={torch.__version__} BS={args.batch_size} steps={args.steps} "
+        f"torch={torch.__version__} BS={bs_list} steps={args.steps} "
         f"fused={int(args.fused)} graph={int(args.graph)} dynamo={args.dynamo_mode} vq={args.vq}",
         flush=True,
     )
@@ -786,15 +793,20 @@ def main(argv=None) -> int:
         chunked_vq_res = check_chunked_triton_vq(check_flash=(args.vq == "flash"))
         print(f"[PARITY GATE] VQ exactness (>65k) PASS: {chunked_vq_res}", flush=True)
 
-    batches = _load_real_batches(args.data.resolve() if args.data else None, args.batch_size, args.steps, seed=20261217)
+    batch_cache: dict[int, list[dict[str, torch.Tensor]]] = {}
     stage_results = {}
     all_pass = True
     for st in args.stages:
         torch._dynamo.reset()
         torch.cuda.empty_cache()
+        bs = stage_bs[st]
+        if bs not in batch_cache:
+            batch_cache[bs] = _load_real_batches(
+                args.data.resolve() if args.data else None, bs, args.steps, seed=20261217
+            )
         res = run_stage_parity(
             st,
-            batches,
+            batch_cache[bs],
             fused=args.fused,
             graph=args.graph,
             dynamo_mode=args.dynamo_mode,
@@ -829,7 +841,9 @@ def main(argv=None) -> int:
         "gpu": props.name,
         "vram_gib": round(props.total_memory / 1024**3, 2),
         "torch": torch.__version__,
-        "batch_size": args.batch_size,
+        "batch_size": bs_list[0] if len(bs_list) == 1 else int(args.batch_size),
+        "batch_sizes": bs_list,
+        "stage_batch_sizes": {f"stage{st}": stage_bs[st] for st in args.stages},
         "steps": args.steps,
         "fused": args.fused,
         "graph": args.graph,

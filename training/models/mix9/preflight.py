@@ -37,6 +37,8 @@ PARITY_HASH_FILES = (
     ROOT / "training/trainer/model/mixnet_vq.py",
     ROOT / "training/trainer/model/vq.py",
     ROOT / "training/trainer/model/ops/vector_quantization.py",
+    ROOT / "training/trainer/trainer/fullstep_graph.py",
+    ROOT / "training/trainer/trainer/supervised.py",
 )
 
 
@@ -49,6 +51,60 @@ def code_fingerprint() -> str:
         h.update(p.read_bytes())
         h.update(b"\0")
     return h.hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def validate_dataset_audit(train_dir: Path, *, verify_hashes: bool = True) -> list[str]:
+    """Verify a training dataset directory carries a passing audit.json matching on-disk `.npz` shards."""
+    errors: list[str] = []
+    if not train_dir.is_dir():
+        return [f"Training dataset directory does not exist: {train_dir}"]
+    audit_path = train_dir / "audit.json"
+    if not audit_path.is_file():
+        return [
+            f"Missing dataset audit stamp {audit_path}. Build via datagen/build_official_dataset.py "
+            f"or pass --allow-unaudited-dataset explicitly for legacy directories."
+        ]
+    try:
+        data = json.loads(audit_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f"Unreadable dataset audit {audit_path}: {exc}"]
+    if data.get("pass") is not True:
+        errors.append(
+            f"Dataset audit {audit_path} did not pass (pass={data.get('pass')!r}, violations={data.get('violations')})."
+        )
+    shard_shas = data.get("shard_sha256s")
+    if not isinstance(shard_shas, Mapping) or not shard_shas:
+        errors.append(f"Dataset audit {audit_path} is missing non-empty 'shard_sha256s'.")
+        return errors
+
+    actual_files = sorted(p for p in train_dir.rglob("*.npz") if p.is_file())
+    actual_rel = [p.relative_to(train_dir).as_posix() for p in actual_files]
+    nested = [rn for rn in actual_rel if "/" in rn]
+    if nested:
+        errors.append(f"Unexpected nested .npz shard(s) under {train_dir}: {nested[:4]}")
+    if set(actual_rel) != set(shard_shas.keys()):
+        extra = sorted(set(actual_rel) - set(shard_shas.keys()))
+        missing = sorted(set(shard_shas.keys()) - set(actual_rel))
+        errors.append(
+            f"Dataset shard set in {train_dir} differs from {audit_path}: extra={extra[:4]}, missing={missing[:4]}"
+        )
+    elif verify_hashes:
+        for sp, rel in zip(actual_files, actual_rel):
+            if _sha256_file(sp) != shard_shas[rel]:
+                errors.append(f"SHA-256 mismatch on training shard {sp} vs {audit_path}")
+                break
+    return errors
 
 
 def validate_parity_stamp(
@@ -437,6 +493,8 @@ def validate_training_plan(
     gpu_info: Mapping | None = None,
     meminfo_gib: Mapping[str, float] | None = None,
     parity_stamp: Path | None = None,
+    require_dataset_audit: bool = False,
+    verify_dataset_hashes: bool = True,
     allow_inefficient: bool = False,
 ) -> list[str]:
     """Validate configs, launch env, GPU hardware, and Linux MemFree.
@@ -558,6 +616,17 @@ def validate_training_plan(
             )
         )
 
+    if require_dataset_audit:
+        checked_dirs: set[str] = set()
+        for td in list(stage1_cfg.get("train_datas") or []) + (
+            list((stage2_cfg or {}).get("train_datas") or []) if not stage1_only else []
+        ):
+            norm = os.path.normcase(os.path.normpath(str(td)))
+            if norm in checked_dirs:
+                continue
+            checked_dirs.add(norm)
+            safety_errors.extend(validate_dataset_audit(Path(td), verify_hashes=verify_dataset_hashes))
+
     # Hardware validation (when live CUDA info is supplied)
     if gpu_info is not None:
         if not gpu_info.get("cuda_available"):
@@ -650,12 +719,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--check-shards", action="store_true")
     p.add_argument("--skip-hardware", action="store_true")
     p.add_argument("--parity-stamp", type=Path, help="Require a matching passed GPU parity gate stamp JSON")
+    p.add_argument("--require-dataset-audit", action="store_true", help="Require passing audit.json & SHA-256 match in train_datas")
     p.add_argument("--allow-inefficient", action="store_true")
     args = p.parse_args(argv)
 
     env = os.environ
     stage1_only = args.stage1_only or env.get("STAGE1_ONLY") == "1"
     allow_inefficient = args.allow_inefficient or env.get("MOMOKU_ALLOW_INEFFICIENT") == "1"
+    require_dataset_audit = args.require_dataset_audit or env.get("MOMOKU_REQUIRE_DATASET_AUDIT") == "1"
     profile = args.profile or env.get("MOMOKU_GPU_PROFILE") or None
     skip_hw = args.skip_hardware or env.get("MOMOKU_SKIP_HARDWARE_CHECK") == "1"
     parity_stamp = args.parity_stamp or (Path(env["MOMOKU_PARITY_STAMP"]) if env.get("MOMOKU_PARITY_STAMP") else None)
@@ -676,6 +747,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             gpu_info=gpu_info,
             meminfo_gib=meminfo,
             parity_stamp=parity_stamp,
+            require_dataset_audit=require_dataset_audit,
             allow_inefficient=allow_inefficient,
         )
     except PreflightError as exc:
