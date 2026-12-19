@@ -440,17 +440,17 @@ def _get_lib(device: torch.device) -> ctypes.CDLL | None:
     with _LIB_LOCK:
         if cc in _LIB_CACHE:
             return _LIB_CACHE[cc]
-        nvcc = _find_nvcc()
-        if nvcc is None:
-            _warn_fallback_once("nvcc not found in MOMOKU_NVCC, CUDA_HOME, PATH, or site-packages/nvidia/cu*")
-            _LIB_CACHE[cc] = None
-            return None
         arch = f"sm_{cc[0]}{cc[1]}"
         src_hash = hashlib.sha256(_CUDA_SOURCE.encode("utf-8")).hexdigest()[:12]
         cache_dir = Path(os.environ.get("MOMOKU_FLASH_VQ_CACHE", Path.home() / ".cache" / "momoku_flash_vq"))
-        cache_dir.mkdir(parents=True, exist_ok=True)
         so_path = cache_dir / f"libflash_vq_{arch}_{src_hash}.so"
         if not so_path.is_file():
+            nvcc = _find_nvcc()
+            if nvcc is None:
+                _warn_fallback_once("nvcc not found in MOMOKU_NVCC, CUDA_HOME, PATH, or site-packages/nvidia/cu*")
+                _LIB_CACHE[cc] = None
+                return None
+            cache_dir.mkdir(parents=True, exist_ok=True)
             cu_path = cache_dir / f"flash_vq_{arch}_{src_hash}.cu"
             tmp_so = cache_dir / f"libflash_vq_{arch}_{src_hash}.{os.getpid()}.tmp.so"
             cu_path.write_text(_CUDA_SOURCE, encoding="utf-8")
@@ -482,7 +482,12 @@ def _get_lib(device: torch.device) -> ctypes.CDLL | None:
                 _warn_fallback_once(f"nvcc compile failed ({nvcc}): {detail.strip()[:240]}")
                 _LIB_CACHE[cc] = None
                 return None
-        lib = ctypes.CDLL(str(so_path))
+        try:
+            lib = ctypes.CDLL(str(so_path))
+        except OSError as exc:
+            _warn_fallback_once(f"failed to load cached Flash-VQ library ({so_path}): {exc}")
+            _LIB_CACHE[cc] = None
+            return None
         lib.launch_flash_vq_f16_bn128.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,

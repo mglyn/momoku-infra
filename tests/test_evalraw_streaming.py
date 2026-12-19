@@ -483,6 +483,46 @@ class EvalrawStreamingTests(unittest.TestCase):
                     teacher_meta=meta_a,
                 )
 
+    def test_write_shard_atomic_uses_non_npz_temp_and_cleans_up_on_error(self):
+        import os
+        from unittest import mock
+        from datagen.label_teacher_stream import _write_shard_atomic
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            boards, _ = make_synthetic_test_boards(n_random=6, seed=99)
+            n = len(boards)
+            full = np.empty((n, 3, PACKED_BYTES), dtype=np.uint8)
+            full[:, 0, :] = np.packbits(np.ones((1, HW), dtype=np.uint8), axis=1, bitorder="big")[0]
+            full[:, 1:3, :] = boards
+            wld = np.tile(np.array([[0.5, 0.3, 0.2]], dtype=np.float32), (n, 1))
+            occ = np.unpackbits(boards[:, 0, :] | boards[:, 1, :], axis=1, count=HW, bitorder="big").astype(bool)
+            pol = (~occ).astype(np.float32)
+            pol /= pol.sum(axis=1, keepdims=True)
+            pol_f16 = pol.astype(np.float16)
+
+            dst = tdp / "shard_0000.npz"
+            seen_temp_names: list[str] = []
+            real_replace = os.replace
+
+            def _spy_replace(src, target):
+                seen_temp_names.append(Path(src).name)
+                return real_replace(src, target)
+
+            with mock.patch("datagen.label_teacher_stream.os.replace", side_effect=_spy_replace):
+                n_written = _write_shard_atomic(dst, full, wld, pol_f16, teacher_meta={"model_sha256": "abc"})
+            self.assertEqual(n_written, n)
+            self.assertEqual(seen_temp_names, ["shard_0000.npz.tmp"])
+            self.assertFalse(seen_temp_names[0].endswith(".npz"))
+            self.assertEqual(sorted(p.name for p in tdp.iterdir()), ["shard_0000.npz"])
+
+            # On failure mid-write, temp file must be cleaned up with zero leftover .tmp or .tmp.npz files
+            dst_fail = tdp / "shard_fail.npz"
+            with mock.patch("datagen.label_teacher_stream.os.replace", side_effect=OSError("simulated crash")):
+                with self.assertRaises(OSError):
+                    _write_shard_atomic(dst_fail, full, wld, pol_f16, teacher_meta={"model_sha256": "abc"})
+            self.assertEqual(sorted(p.name for p in tdp.iterdir()), ["shard_0000.npz"])
+
 
 if __name__ == "__main__":
     unittest.main()
