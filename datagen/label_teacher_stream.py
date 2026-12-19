@@ -470,16 +470,24 @@ def _write_shard_atomic(
         "input_boards_sha256": _boards_sha256(full_packed[:, :3, :]),
     }
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(dst.name + ".tmp.npz")
+    tmp = dst.with_name(dst.name + ".tmp")
     save_fn = np.savez_compressed if compress else np.savez
-    save_fn(
-        tmp,
-        binaryInputNCHWPacked=full_packed,
-        teacher_wld=teacher_wld,
-        teacher_pol=teacher_pol,
-        teacher_meta_json=np.asarray(json.dumps(shard_meta, sort_keys=True)),
-    )
-    os.replace(tmp, dst)
+    try:
+        with open(tmp, "wb") as fh:
+            save_fn(
+                fh,
+                binaryInputNCHWPacked=full_packed,
+                teacher_wld=teacher_wld,
+                teacher_pol=teacher_pol,
+                teacher_meta_json=np.asarray(json.dumps(shard_meta, sort_keys=True)),
+            )
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return int(teacher_wld.shape[0])
 
 

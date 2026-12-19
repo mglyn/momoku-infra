@@ -81,6 +81,7 @@ def _write_npz_shard(
     pols: list[np.ndarray],
     *,
     policy_dtype=np.float32,
+    target_weights: list[tuple[float, float]] | None = None,
 ) -> None:
     n = len(boards)
     bn = np.stack(boards, axis=0).astype(np.uint8)
@@ -89,6 +90,10 @@ def _write_npz_shard(
     w_arr = np.array(wlds, dtype=np.float32)
     for slot in (0, 4, 8, 12, 16):
         gt[:, slot:slot + 3] = w_arr
+    if target_weights is None:
+        gt[:, 25:27] = 1.0
+    else:
+        gt[:, 25:27] = np.array(target_weights, dtype=np.float32)
     pt = np.zeros((n, 1, 226), dtype=policy_dtype)
     pt[:, 0, :225] = np.stack(pols, axis=0).astype(policy_dtype)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -101,12 +106,22 @@ def _write_npz_shard(
     )
 
 
-def _write_evalraw_teacher(path: Path, boards: list[np.ndarray], wlds: list[list[float]], pols: list[np.ndarray]) -> None:
+def _write_evalraw_teacher(
+    path: Path,
+    boards: list[np.ndarray],
+    wlds: list[list[float]],
+    pols: list[np.ndarray],
+    *,
+    teacher_meta: dict | None = None,
+) -> None:
     bn = np.stack(boards, axis=0).astype(np.uint8)
     tv = np.array(wlds, dtype=np.float32)
     tp = np.stack(pols, axis=0).astype(np.float32)
     path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(path, binaryInputNCHWPacked=bn, teacher_val=tv, teacher_pol=tp)
+    kwargs = {"binaryInputNCHWPacked": bn, "teacher_val": tv, "teacher_pol": tp}
+    if teacher_meta is not None:
+        kwargs["teacher_meta_json"] = np.asarray(json.dumps(teacher_meta, sort_keys=True))
+    np.savez_compressed(path, **kwargs)
 
 
 class TestOfficialDatasetBuilder(unittest.TestCase):
@@ -847,6 +862,163 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
             self.assertEqual(man["ab"]["hit_rate"], 1.0)
             self.assertEqual(man["phase2b_ab"]["games"], 6)
             self.assertEqual(man["total_written"], 100)
+
+    def test_pr23_hardening_provenance_mcts_filter_parity_cleanup_and_hardlink(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            _, inv_perms = _build_d4_tables()
+
+            # Build 8 clean boards + 4 malformed MCTS rows (wt25=0, wt26=0, neg pol, NaN pol)
+            boards, stms, wlds, pols, weights = [], [], [], [], []
+            for idx in range(12):
+                mvs = _make_strictly_non_terminal_moves(8 + (idx % 6), seed=8100 + idx)
+                bn, stm = _pack_board_from_moves(mvs)
+                occ = {y * 15 + x for x, y in mvs}
+                leg = [c for c in range(225) if c not in occ]
+                pol = np.zeros(225, dtype=np.float32)
+                pol[leg[0]] = 0.7
+                pol[leg[1]] = 0.3
+                w_pair = (1.0, 1.0)
+                if idx == 8:
+                    w_pair = (0.0, 1.0)  # cheapSearchTargetWeight == 0
+                elif idx == 9:
+                    w_pair = (1.0, 0.0)  # hasPolicyTarget0 == 0
+                elif idx == 10:
+                    pol[leg[2]] = -0.1   # negative policy
+                elif idx == 11:
+                    pol[leg[2]] = np.nan  # NaN policy
+                boards.append(bn)
+                stms.append(stm)
+                wlds.append([0.6, 0.3, 0.1])
+                pols.append(pol)
+                weights.append(w_pair)
+
+            mcts_dir = tdp / "mcts_run" / "tdata"
+            _write_npz_shard(mcts_dir / "s0.npz", boards, stms, wlds, pols, target_weights=weights)
+
+            # 1. Interrupted *.tmp.npz must fail closed in both MCTS and teacher dirs
+            tmp_bad_m = mcts_dir / "interrupted.tmp.npz"
+            tmp_bad_m.write_bytes(b"partial")
+            with self.assertRaises(bod.DatasetAuditError):
+                bod.discover_mcts_train_npz_files(str(mcts_dir))
+            tmp_bad_m.unlink()
+
+            tea_dir = tdp / "tea_ok"
+            meta_v1 = {"model_sha256": "aaa111", "symmetries": 8, "vcf": 1, "shortcircuit": True, "fastcuda_mode": ""}
+            meta_v2 = {"model_sha256": "bbb222", "symmetries": 8, "vcf": 1, "shortcircuit": True, "fastcuda_mode": ""}
+            clean_pols = []
+            for bn in boards[:8]:
+                unp = np.unpackbits(bn[1:3, :], axis=1, bitorder="big")[:, :225]
+                occ_b = (unp[0] | unp[1]).astype(bool)
+                tp = (~occ_b).astype(np.float32)
+                tp /= tp.sum()
+                clean_pols.append(tp)
+            _write_evalraw_teacher(tea_dir / "t0.npz", boards[:4], wlds[:4], clean_pols[:4], teacher_meta=meta_v1)
+            _write_evalraw_teacher(tea_dir / "t1.npz", boards[4:8], wlds[4:8], clean_pols[4:8], teacher_meta=meta_v1)
+
+            tmp_bad_t = tea_dir / "partial.tmp.npz"
+            tmp_bad_t.write_bytes(b"partial")
+            with self.assertRaises(bod.DatasetAuditError):
+                bod._pair_teacher_files(bod.TeacherSourceSpec(name="tea", src_dir=str(tea_dir), mode="evalraw_npz"))
+            tmp_bad_t.unlink()
+
+            # 2. Mismatched teacher_meta_json across shards must fail closed
+            tea_mismatch = tdp / "tea_mismatch"
+            _write_evalraw_teacher(tea_mismatch / "t0.npz", boards[:4], wlds[:4], clean_pols[:4], teacher_meta=meta_v1)
+            _write_evalraw_teacher(tea_mismatch / "t1.npz", boards[4:8], wlds[4:8], clean_pols[4:8], teacher_meta=meta_v2)
+            cfg_mm = bod.DatasetBuildConfig(
+                output_dir=str(tdp / "out_mm"),
+                teacher_sources=[bod.TeacherSourceSpec(name="tea", src_dir=str(tea_mismatch), mode="evalraw_npz")],
+                raw_mcts_sources=[bod.RawMctsSourceSpec(name="m", src_dir=str(mcts_dir))],
+                raw_ab_sources=[], total_rows=8, mcts_rows=8, ab_rows=0, ply_lt55_frac=1.0, ply_ge55_frac=0.0,
+            )
+            with self.assertRaisesRegex(bod.DatasetAuditError, "provenance mismatch"):
+                bod.run_build(cfg_mm)
+
+            # 3. Mixing metadata-verified shard with metadata-less shard must fail closed
+            tea_mixed = tdp / "tea_mixed"
+            _write_evalraw_teacher(tea_mixed / "t0.npz", boards[:4], wlds[:4], clean_pols[:4], teacher_meta=meta_v1)
+            _write_evalraw_teacher(tea_mixed / "t1.npz", boards[4:8], wlds[4:8], clean_pols[4:8], teacher_meta=None)
+            cfg_mx = bod.DatasetBuildConfig(
+                output_dir=str(tdp / "out_mx"),
+                teacher_sources=[bod.TeacherSourceSpec(name="tea", src_dir=str(tea_mixed), mode="evalraw_npz")],
+                raw_mcts_sources=[bod.RawMctsSourceSpec(name="m", src_dir=str(mcts_dir))],
+                raw_ab_sources=[], total_rows=8, mcts_rows=8, ab_rows=0, ply_lt55_frac=1.0, ply_ge55_frac=0.0,
+            )
+            with self.assertRaisesRegex(bod.DatasetAuditError, "Mixed teacher_meta_json"):
+                bod.run_build(cfg_mx)
+
+            # 4. Valid run filters out all 4 malformed MCTS rows, records evalraw_provenance,
+            #    and unlinks per-bucket work .bin files during Phase 3
+            work_probe = tdp / "work_probe"
+            work_probe.mkdir()
+            p1 = bod._phase1_index_teachers(
+                bod.DatasetBuildConfig(
+                    output_dir=str(tdp / "out_ok"),
+                    teacher_sources=[bod.TeacherSourceSpec(name="tea", src_dir=str(tea_dir), mode="evalraw_npz")],
+                    raw_mcts_sources=[bod.RawMctsSourceSpec(name="m", src_dir=str(mcts_dir))],
+                    raw_ab_sources=[], total_rows=8, mcts_rows=8, ab_rows=0,
+                    ply_lt55_frac=1.0, ply_ge55_frac=0.0, num_buckets=4,
+                ),
+                work_probe,
+                inv_perms,
+            )
+            self.assertEqual(p1["evalraw_provenance"], meta_v1)
+            cfg_ok = bod.DatasetBuildConfig(
+                output_dir=str(tdp / "out_ok"),
+                teacher_sources=[bod.TeacherSourceSpec(name="tea", src_dir=str(tea_dir), mode="evalraw_npz")],
+                raw_mcts_sources=[bod.RawMctsSourceSpec(name="m", src_dir=str(mcts_dir))],
+                raw_ab_sources=[], total_rows=8, mcts_rows=8, ab_rows=0,
+                ply_lt55_frac=1.0, ply_ge55_frac=0.0, shard_size=8, num_buckets=4,
+            )
+            p2a = bod._phase2a_ingest_mcts(cfg_ok, work_probe, set(), inv_perms)
+            self.assertEqual(p2a["raw_rows"], 12)
+            self.assertEqual(p2a["kept_rows"], 8)  # dropped wt25=0, wt26=0, neg pol, NaN pol
+            bod._phase3_and_4_blend_and_write(cfg_ok, work_probe, work_probe / "stage_out")
+            self.assertEqual(list(work_probe.glob("tea_b*.bin")), [])
+            self.assertEqual(list(work_probe.glob("raw_mcts_b*.bin")), [])
+            self.assertEqual(list(work_probe.glob("raw_ab_b*.bin")), [])
+
+            # 5. Same-FS publish uses zero-copy os.link (same inode) and falls back cleanly on EXDEV
+            pub_a = tdp / "pub_link"
+            pub_a.mkdir()
+            stg_dir = work_probe / "stage_out"
+            shard_p = next(stg_dir.glob("*.npz"))
+            exp_shas = {shard_p.name: bod.sha256_file(shard_p)}
+            bod._publish_staged_with_rollback(
+                stg_dir, pub_a, build_id="linktest", shard_prefix="mix9_ds",
+                expected_shas=exp_shas, audit_payload={"pass": True}, manifest_payload={}, overwrite=False,
+            )
+            self.assertEqual((pub_a / shard_p.name).stat().st_ino, shard_p.stat().st_ino)
+
+            pub_b = tdp / "pub_fallback"
+            pub_b.mkdir()
+            with mock.patch.object(bod.os, "link", side_effect=OSError("simulated EXDEV")):
+                bod._publish_staged_with_rollback(
+                    stg_dir, pub_b, build_id="copytest", shard_prefix="mix9_ds",
+                    expected_shas=exp_shas, audit_payload={"pass": True}, manifest_payload={}, overwrite=False,
+                )
+            self.assertEqual(bod.sha256_file(pub_b / shard_p.name), exp_shas[shard_p.name])
+            self.assertNotEqual((pub_b / shard_p.name).stat().st_ino, shard_p.stat().st_ino)
+
+            # 6. audit_dataset_from_disk detects swapped own/opp stone-count parity (own=2, opp=1 at ply=3)
+            bad_parity_dir = tdp / "bad_parity"
+            planes = np.zeros((1, 3, 225), dtype=np.uint8)
+            planes[0, 0, :] = 1
+            planes[0, 1, [0, 1]] = 1  # own=2 (illegal for ply=3; must be own=1, opp=2)
+            planes[0, 2, [2]] = 1     # opp=1
+            bn_bad = np.packbits(planes, axis=2, bitorder="big")
+            pol_bad = np.zeros((1, 225), dtype=np.int16)
+            pol_bad[0, 10] = 30000
+            _write_npz_shard(
+                bad_parity_dir / "mix9_ds_0000.npz",
+                [bn_bad[0]], [1], [[0.5, 0.3, 0.2]], [pol_bad[0]], policy_dtype=np.int16,
+            )
+            aud_bad = bod.audit_dataset_from_disk(bad_parity_dir, expected_total_rows=1)
+            self.assertFalse(aud_bad["pass"])
+            self.assertEqual(aud_bad["invariants"]["bad_board_rows"], 1)
 
 
 if __name__ == "__main__":

@@ -70,6 +70,7 @@ class TestDatagenStageDefaults(unittest.TestCase):
         self.assertEqual(args.draw_max_cp, 20)
         self.assertEqual(args.draw_max_ply, 150)
         self.assertEqual(args.draw_grace_max_ply, 185)
+        self.assertEqual(args.shard_games, 100)
         self.assertGreaterEqual(args.workers, 1)
         self.assertLessEqual(args.workers, 16)
 

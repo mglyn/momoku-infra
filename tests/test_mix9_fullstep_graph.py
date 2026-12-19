@@ -305,6 +305,35 @@ class Mix9FullStepCpuTests(unittest.TestCase):
         }
         self.assertNotIn("fullstep_runner", referenced)
 
+    def test_flash_vq_loads_cached_so_without_nvcc(self):
+        import hashlib
+        from training.models.mix9 import flash_vq
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            src_hash = hashlib.sha256(flash_vq._CUDA_SOURCE.encode("utf-8")).hexdigest()[:12]
+            so_path = cache_dir / f"libflash_vq_sm_120_{src_hash}.so"
+            so_path.write_bytes(b"fake-cached-so")
+            fake_lib = SimpleNamespace(
+                launch_flash_vq_f16_bn128=SimpleNamespace(argtypes=None, restype=None)
+            )
+            orig_cache = dict(flash_vq._LIB_CACHE)
+            try:
+                flash_vq._LIB_CACHE.clear()
+                with (
+                    patch.dict(os.environ, {"MOMOKU_FLASH_VQ_CACHE": str(cache_dir)}),
+                    patch("torch.cuda.get_device_capability", return_value=(12, 0)),
+                    patch.object(flash_vq, "_find_nvcc", return_value=None) as mock_nvcc,
+                    patch("ctypes.CDLL", return_value=fake_lib) as mock_cdll,
+                ):
+                    lib = flash_vq._get_lib(torch.device("cuda", 0))
+                self.assertIs(lib, fake_lib)
+                mock_cdll.assert_called_once_with(str(so_path))
+                mock_nvcc.assert_not_called()
+            finally:
+                flash_vq._LIB_CACHE.clear()
+                flash_vq._LIB_CACHE.update(orig_cache)
+
     def test_eval_forward_model_bypasses_reduce_overhead_when_fullstep_active(self):
         from trainer.supervised import SupervisedTrainer
 

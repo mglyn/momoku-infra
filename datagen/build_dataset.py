@@ -528,9 +528,16 @@ def discover_mcts_train_npz_files(src_dir: str) -> list[str]:
                 if fn.lower().endswith(".npz"):
                     tdata_files.append(os.path.join(cur_root, fn))
     if tdata_files:
-        return sorted(tdata_files)
-    flat = sorted(str(p) for p in root.glob("*.npz") if p.is_file())
-    return flat
+        found = sorted(tdata_files)
+    else:
+        found = sorted(str(p) for p in root.glob("*.npz") if p.is_file())
+    tmp_leftovers = [p for p in found if p.lower().endswith(".tmp.npz")]
+    if tmp_leftovers:
+        raise DatasetAuditError(
+            f"MCTS source {src_dir!r} contains interrupted temporary shard(s): "
+            f"{[os.path.basename(p) for p in tmp_leftovers[:4]]}. Clean up incomplete writes before building."
+        )
+    return found
 
 
 def compute_ab_dynamic_wld(
@@ -604,12 +611,24 @@ def _list_files_literal(dir_path: str, suffix: str) -> list[str]:
 def _pair_teacher_files(ts: TeacherSourceSpec) -> list[tuple[str, str, dict[str, Any] | None]]:
     """Pair (src_npz, teacher_npz, manifest_meta) strictly via verified manifest or matching filename."""
     src_files = _list_files_literal(ts.src_dir, ".npz")
+    tmp_src = [p for p in src_files if p.lower().endswith(".tmp.npz")]
+    if tmp_src:
+        raise DatasetAuditError(
+            f"Teacher source {ts.name!r}: found interrupted temporary shard(s) in {ts.src_dir}: "
+            f"{[os.path.basename(p) for p in tmp_src[:4]]}. Remove incomplete writes before building."
+        )
     if not src_files:
         raise DatasetAuditError(f"Teacher source {ts.name!r} has 0 .npz files in {ts.src_dir}")
     if ts.mode != "paired_teacher":
         return [(sf, "", None) for sf in src_files]
 
     tea_files = _list_files_literal(ts.teacher_dir, ".npz")
+    tmp_tea = [p for p in tea_files if p.lower().endswith(".tmp.npz")]
+    if tmp_tea:
+        raise DatasetAuditError(
+            f"Teacher source {ts.name!r}: found interrupted temporary shard(s) in {ts.teacher_dir}: "
+            f"{[os.path.basename(p) for p in tmp_tea[:4]]}. Remove incomplete writes before building."
+        )
     if len(src_files) != len(tea_files):
         raise DatasetAuditError(
             f"Teacher source {ts.name!r}: src shards ({len(src_files)}) != teacher shards ({len(tea_files)})"
@@ -867,6 +886,8 @@ def _phase1_index_teachers(cfg: DatasetBuildConfig, work_dir: Path, inv_perms: n
     tea_fhs = [open(work_dir / f"tea_b{b:02d}.bin", "wb") for b in range(cfg.num_buckets)]
     per_source: dict[str, int] = {}
     total = 0
+    evalraw_meta_ref: tuple[str, dict[str, Any]] | None = None
+    evalraw_no_meta_src: str | None = None
     try:
         for ts in cfg.teacher_sources:
             pairs = _pair_teacher_files(ts)
@@ -881,6 +902,57 @@ def _phase1_index_teachers(cfg: DatasetBuildConfig, work_dir: Path, inv_perms: n
                         wld_key = "teacher_val" if "teacher_val" in zs else "teacher_wld"
                         wld = zs[wld_key].astype(np.float32, copy=False)
                         pol = zs["teacher_pol"].astype(np.float32, copy=False)
+                        shard_label = f"{ts.name}:{os.path.basename(sf)}"
+                        if "teacher_meta_json" in zs:
+                            if evalraw_no_meta_src is not None:
+                                raise DatasetAuditError(
+                                    f"Mixed teacher_meta_json presence across evalraw_npz shards: "
+                                    f"{evalraw_no_meta_src} lacks teacher_meta_json while {shard_label} provides it."
+                                )
+                            try:
+                                raw_meta = zs["teacher_meta_json"]
+                                meta_str = str(raw_meta.item()) if raw_meta.ndim == 0 else str(raw_meta)
+                                meta_obj = json.loads(meta_str)
+                            except Exception as exc:
+                                raise DatasetAuditError(
+                                    f"Teacher shard {shard_label} has malformed teacher_meta_json: {exc}"
+                                ) from exc
+                            if not isinstance(meta_obj, dict):
+                                raise DatasetAuditError(
+                                    f"Teacher shard {shard_label} teacher_meta_json must be a JSON object."
+                                )
+                            model_sha = meta_obj.get("model_sha256")
+                            syms_val = meta_obj.get("symmetries")
+                            if not isinstance(model_sha, str) or not model_sha.strip():
+                                raise DatasetAuditError(
+                                    f"Teacher shard {shard_label} teacher_meta_json missing non-empty 'model_sha256'."
+                                )
+                            if type(syms_val) is not int or syms_val <= 0:
+                                raise DatasetAuditError(
+                                    f"Teacher shard {shard_label} teacher_meta_json has invalid 'symmetries': {syms_val!r}."
+                                )
+                            prov_sig = {
+                                "model_sha256": model_sha,
+                                "symmetries": syms_val,
+                                "vcf": meta_obj.get("vcf"),
+                                "shortcircuit": meta_obj.get("shortcircuit"),
+                                "fastcuda_mode": meta_obj.get("fastcuda_mode"),
+                            }
+                            if evalraw_meta_ref is None:
+                                evalraw_meta_ref = (shard_label, prov_sig)
+                            elif prov_sig != evalraw_meta_ref[1]:
+                                raise DatasetAuditError(
+                                    f"Teacher provenance mismatch between {evalraw_meta_ref[0]} ({evalraw_meta_ref[1]}) "
+                                    f"and {shard_label} ({prov_sig}). Refusing to mix incompatible teacher caches."
+                                )
+                        else:
+                            if evalraw_meta_ref is not None:
+                                raise DatasetAuditError(
+                                    f"Mixed teacher_meta_json presence across evalraw_npz shards: "
+                                    f"{evalraw_meta_ref[0]} provides teacher_meta_json while {shard_label} lacks it."
+                                )
+                            if evalraw_no_meta_src is None:
+                                evalraw_no_meta_src = shard_label
                 if ts.mode == "paired_teacher":
                     with np.load(tf) as zt:
                         wld_key = "teacher_val" if "teacher_val" in zt else "teacher_wld"
@@ -953,7 +1025,12 @@ def _phase1_index_teachers(cfg: DatasetBuildConfig, work_dir: Path, inv_perms: n
     finally:
         for fh in tea_fhs:
             fh.close()
-    return {"total_indexed": total, "per_source": per_source, "elapsed_s": round(time.time() - t0, 2)}
+    return {
+        "total_indexed": total,
+        "per_source": per_source,
+        "evalraw_provenance": evalraw_meta_ref[1] if evalraw_meta_ref is not None else None,
+        "elapsed_s": round(time.time() - t0, 2),
+    }
 
 
 def _phase2a_ingest_mcts(
@@ -974,11 +1051,20 @@ def _phase2a_ingest_mcts(
             for sf in files:
                 with np.load(sf) as z:
                     bn = z["binaryInputNCHWPacked"][:, :3, :].astype(np.uint8, copy=False)
-                    wld = z["globalTargetsNC"][:, 16:19].astype(np.float32, copy=False)
+                    gt_all = z["globalTargetsNC"].astype(np.float32, copy=False)
+                    wld = gt_all[:, 16:19]
                     pol = z["policyTargetsNCMove"][:, 0, :HW].astype(np.float32, copy=False)
                 total_raw += len(bn)
                 no_overlap = ~np.any((bn[:, 1, :] & bn[:, 2, :]) != 0, axis=1)
-                valid = valid_board_mask(bn) & no_overlap & valid_wld_mask(wld)
+                wt_ok = (
+                    np.isfinite(gt_all[:, 25:27]).all(axis=1)
+                    & (gt_all[:, 25] > 0.0)
+                    & (gt_all[:, 26] > 0.0)
+                    if gt_all.shape[1] >= 27
+                    else np.ones(len(bn), dtype=bool)
+                )
+                pol_ok = np.isfinite(pol).all(axis=1) & (pol >= 0.0).all(axis=1) & (pol.sum(axis=1) > 0.0)
+                valid = valid_board_mask(bn) & no_overlap & valid_wld_mask(wld) & wt_ok & pol_ok
                 if not np.all(valid):
                     bn_chk, wld, pol = bn[valid].copy(), wld[valid], pol[valid]
                 else:
@@ -1461,6 +1547,9 @@ def _phase3_and_4_blend_and_write(
                 del a_arr, a_keys, t_idx
 
             del tea_arr, tea_keys, tea_map, tea_wld, tea_pol
+            (work_dir / f"tea_b{b:02d}.bin").unlink(missing_ok=True)
+            (work_dir / f"raw_mcts_b{b:02d}.bin").unlink(missing_ok=True)
+            (work_dir / f"raw_ab_b{b:02d}.bin").unlink(missing_ok=True)
             gc.collect()
     finally:
         for fh in shard_fhs:
@@ -1643,7 +1732,6 @@ def audit_dataset_from_disk(
 
         vb = valid_board_mask(bn) & (~np.any((bn[:, 1, :] & bn[:, 2, :]) != 0, axis=1))
         vw = valid_wld_mask(gt)
-        bad_board_rows += int((~vb).sum())
         bad_wld_rows += int((~vw).sum())
 
         wld_sum += gt.sum(axis=0, dtype=np.float64)
@@ -1653,8 +1741,12 @@ def audit_dataset_from_disk(
             bad_wld_rows += int((np.abs(gt_all[:, 0:3] - gt).max(axis=1) > 1e-6).sum())
 
         unp = np.unpackbits(bn[:, 1:3, :], axis=2, bitorder="big")[:, :, :HW]
+        own_cnt = unp[:, 0, :].sum(axis=1)
+        opp_cnt = unp[:, 1, :].sum(axis=1)
         occ = (unp[:, 0, :] | unp[:, 1, :]).astype(bool)
         stones = occ.sum(axis=1)
+        bad_parity = (own_cnt != (stones // 2)) | (opp_cnt != ((stones + 1) // 2))
+        bad_board_rows += int(((~vb) | bad_parity).sum())
         expected_stm = np.where((stones & 1) == 0, -1, 1).astype(np.int8)
         bad_stm_rows += int((gi != expected_stm).sum())
         np.add.at(ply_hist, np.minimum(stones, 225), 1)
@@ -1791,9 +1883,18 @@ def _publish_staged_with_rollback(
                 f"Staged shard set differs from expected_shas before publish: missing={missing[:4]}, extra={extra[:4]}"
             )
         staged_names: list[str] = []
+        pub_stage_dev = pub_stage.stat().st_dev
         for src_npz in stage_npzs:
             dst_stage = pub_stage / src_npz.name
-            shutil.copy2(str(src_npz), str(dst_stage))
+            linked = False
+            try:
+                if src_npz.stat().st_dev == pub_stage_dev:
+                    os.link(str(src_npz), str(dst_stage))
+                    linked = True
+            except OSError:
+                linked = False
+            if not linked:
+                shutil.copy2(str(src_npz), str(dst_stage))
             if sha256_file(dst_stage) != expected_shas[src_npz.name]:
                 raise DatasetAuditError(f"Target-FS staging SHA-256 mismatch for {src_npz.name}")
             staged_names.append(src_npz.name)

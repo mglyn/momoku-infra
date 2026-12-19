@@ -752,7 +752,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--draw-max-cp", type=int, default=20)
     ap.add_argument("--draw-max-ply", type=int, default=150)
     ap.add_argument("--draw-grace-max-ply", type=int, default=185)
-    ap.add_argument("--shard-games", type=int, default=500)
+    ap.add_argument("--shard-games", type=int, default=100)
     ap.add_argument("--max-consec-errors", type=int, default=5)
     ap.add_argument("--stop-epoch", type=float, default=0.0, help="Unix timestamp to stop cleanly (0=run forever)")
     ap.add_argument("--max-plies", type=int, default=0, help="Optional global search-ply cap (0=unlimited)")
@@ -906,6 +906,8 @@ def main(argv=None):
         "weights": probe_results,
         "workers": args.workers,
         "nodes": args.nodes,
+        "seed": args.seed,
+        "shard_games": args.shard_games,
         "roles": role_counts,
         "total_games": tot_g,
         "total_search_plies": tot_p,
