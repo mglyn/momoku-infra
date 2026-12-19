@@ -39,7 +39,24 @@ LOG_FILE="${LOG_FILE:-$OUTPUT_DIR/selfplay.log}"
 mkdir -p "$OUTPUT_DIR"
 
 EFFECTIVE_CFG="$OUTPUT_DIR/effective_selfplay.cfg"
-python3 - "$SELFPLAY_CFG" "$EFFECTIVE_CFG" "${STARTPOSES_DIR:-}" <<'PY'
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+if [[ -n "${PYTHON_BIN:-}" && -x "$PYTHON_BIN" ]]; then
+  PY_CMD="$PYTHON_BIN"
+elif [[ -x "$REPO_ROOT/training/trainer/.venv/bin/python" ]]; then
+  PY_CMD="$REPO_ROOT/training/trainer/.venv/bin/python"
+elif [[ -x "/opt/momoku-venv/bin/python" ]]; then
+  PY_CMD="/opt/momoku-venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+  PY_CMD="$(command -v python3)"
+elif command -v python >/dev/null 2>&1; then
+  PY_CMD="$(command -v python)"
+else
+  echo "ERROR: No Python interpreter found (set PYTHON_BIN or install training/trainer/.venv)." >&2
+  exit 2
+fi
+
+"$PY_CMD" - "$SELFPLAY_CFG" "$EFFECTIVE_CFG" "${STARTPOSES_DIR:-}" <<'PY'
 import os, re, sys
 from pathlib import Path
 
