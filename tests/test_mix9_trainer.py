@@ -52,6 +52,8 @@ class NativeMix9TrainerLayoutTests(unittest.TestCase):
                 "training/trainer/model/mixnet_vq.py",
                 "training/trainer/model/vq.py",
                 "training/trainer/model/ops/vector_quantization.py",
+                "training/trainer/trainer/fullstep_graph.py",
+                "training/trainer/trainer/supervised.py",
             },
         )
         for p in PARITY_HASH_FILES:
