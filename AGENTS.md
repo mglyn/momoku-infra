@@ -69,10 +69,13 @@ PY=training/trainer/.venv/bin/python
 
 Update `startPosesFromSgfDir` in a copy of [`katagomo/configs/selfplay_f15_5090dv2_gold.cfg`](katagomo/configs/selfplay_f15_5090dv2_gold.cfg) (or use [`selfplay_f15_5090dv2_v2.cfg`](katagomo/configs/selfplay_f15_5090dv2_v2.cfg) for pure policy-init selfplay without SGF startposes).
 
-#### 2c. Run FlashKataGomo MCTS Selfplay (400v/100v)
+#### 2c. Run FlashKataGomo MCTS Selfplay (Preset-Guarded)
+
+All production selfplay runs validate `SELFPLAY_CFG` against a frozen preset (`presets/official_15m_baseline.yaml` by default) and write `run_manifest.json`:
 
 ```bash
-# Dedicated GPU (e.g. RTX 5090)
+# Dedicated GPU (e.g. RTX 5090) — validated against presets/official_15m_baseline.yaml
+SELFPLAY_PRESET=official_15m_baseline \
 KATAGO_BIN="$KATAGOMO_DIR/build_fastcuda_sm_120a/katago" \
 SELFPLAY_CFG=/path/to/selfplay_f15_5090dv2_gold.cfg \
 MODELS_DIR=/path/to/models_dir \
@@ -82,6 +85,7 @@ DURATION_SECONDS=36000 \
 
 # Shared GPU managed by canhazgpu (e.g. RTX 5090 D v2)
 USE_CANHAZGPU=1 GPUS=1 TIMEOUT=355m \
+SELFPLAY_PRESET=official_15m_baseline \
 KATAGO_BIN="$KATAGOMO_DIR/build_fastcuda_sm_120a/katago" \
 SELFPLAY_CFG=/path/to/selfplay_f15_5090dv2_gold.cfg \
 MODELS_DIR=/path/to/models_dir \
@@ -90,20 +94,34 @@ DURATION_SECONDS=21000 \
   bash scripts/pipeline.sh selfplay
 ```
 
-#### 2d. Clean & Audit Raw `.npz` Shards
+#### 2d. Alpha-Beta Selfplay, Streaming Teacher Labeling, Official Dataset Build & Direct Sync
 
 ```bash
-# D4 canonical dedup + draw cap (<=35%) + TD4/TD0 MCTS soft value blend + policy quantization + audit
-bash scripts/pipeline.sh clean /path/to/raw_selfplay_out/tdata /path/to/clean_mcts/train --source-stage raw_mcts
-bash scripts/pipeline.sh clean /path/to/raw_selfplay_out/vdata /path/to/clean_mcts/val   --source-stage raw_mcts
+# 1. AB Selfplay (CPU cluster — cap workers <= physical_cores; enforces preset & provenance)
+bash scripts/pipeline.sh ab-datagen --preset official_15m_baseline \
+  --engine "$MOMOKU_ENGINE" --official-nnue "$OFFICIAL_NNUE" --out /path/to/ab_raw --games 10000 --workers 30
+
+# 2. Streaming b24 Teacher Labeling (GPU)
+bash scripts/pipeline.sh label-stream --help
+
+# 3. Official Dataset Build (no global hard D4 dedup, dynamic AB lambda, 8-sym KD, 0 holdout leak, audit.json)
+bash scripts/pipeline.sh build-dataset --config /path/to/build_15m.yaml
+bash scripts/pipeline.sh audit-dataset --dir /path/to/audited_dataset
+
+# 4. Direct Host-to-Host Sync (forbids ProxyJump/relays, verifies every shard SHA-256 end-to-end)
+MOMOKU_SYNC_FORBID_HOSTS="<metered_relay_host>" \
+  bash scripts/pipeline.sh sync-direct \
+    --src /path/to/audited_dataset \
+    --dest-host root@<gpu_host_ip> --dest-port <port> --identity /root/.ssh/id_ed25519_direct \
+    --dest-dir /path/to/remote_dataset
 ```
 
-#### 2e. Optional: Alpha-Beta + Teacher KD Data Branch
+#### 2e. Legacy Single-Dir Cleaning & Scaling Utilities
 
-1. **AB Selfplay (CPU cluster)**: `python3 datagen/momoku_ab_datagen.py --help` (generates `.jsonl.gz` using Momoku NNUE; cap CPU workers `<= physical_cores`).
-2. **KataGomo Relabeling (GPU)**: `python3 datagen/relabel_ab_to_npz.py --help` (converts `.jsonl.gz` → `.npz` with D4 dedup & holdout exclusion).
-3. **Teacher KD Blending**: `python3 datagen/blend_teacher_npz.py --help` (content-addressed teacher cache blending).
-4. **Deterministic Scaling Subsets**: `python3 datagen/scale_subsets.py --data <v7_root> --output <subsets_root> --seed 20261216` (creates nested `quarter` / `half` arms sharing `vdata_mcts` / `vdata_ab`).
+```bash
+# Legacy D4-dedup cleaner (deprecated for official training; keep for legacy inspection only)
+bash scripts/pipeline.sh clean /path/to/raw_selfplay_out/tdata /path/to/clean_mcts/train --source-stage raw_mcts
+```
 
 ---
 
@@ -121,14 +139,14 @@ Full `v7`-exposure two-stage run (`48k` S1 + `14k` S2 + EMA validation + export)
 #### 3a. Run Zero-KeOps GPU Parity Gate (Once After Code Changes)
 
 ```bash
-# Dedicated RTX 5090
-bash scripts/pipeline.sh parity 5090
+# Dedicated RTX 5090 — verifies S1 (BS=2048) & S2 (BS=8192) for official_15m_baseline
+bash scripts/pipeline.sh parity 5090 --preset official_15m_baseline
 
 # Shared RTX 5090 D v2 (canhazgpu)
-gpu run -g 1 -n mix9-parity -- bash scripts/pipeline.sh parity 5090dv2
+gpu run -g 1 -n mix9-parity -- bash scripts/pipeline.sh parity 5090dv2 --preset official_15m_baseline
 ```
 
-Writes the code-fingerprinted stamp `training/trainer/.mix9_parity_ok.json` (required by `--require-parity`).
+Writes the code-fingerprinted stamp `training/trainer/.mix9_parity_ok.json` covering the preset's stage batch sizes (required by `--require-parity`).
 
 #### 3b. Drop Linux Page Cache (Prevent `PipelineCapacityError`)
 
@@ -138,20 +156,23 @@ Writes the code-fingerprinted stamp `training/trainer/.mix9_parity_ok.json` (req
 sync && echo 3 > /proc/sys/vm/drop_caches
 ```
 
-#### 3c. Launch End-to-End Two-Stage Training (S1 `Mix9s` → S2 `Mix9sVQ` → `model.bin.lz4`)
+#### 3c. Launch End-to-End Two-Stage Training (Frozen Preset: S1 `Mix9s` → S2 `Mix9sVQ` → `model.bin.lz4`)
 
 Dataset layouts accepted by `--data`:
+- Flat audited directory (official builder output): `<data>/*.npz` + `<data>/audit.json` (pass `--val-dirs /path/to/vdata_mcts /path/to/vdata_ab`)
 - Simple layout: `<data>/train/*.npz` + `<data>/val/*.npz` (auto-detected)
 - v7 4+2 layout: `<data>/{mcts_v5,mcts_inc,ab_w1,ab_w2}` + `<data>/{vdata_mcts,vdata_ab}` (auto-detected)
-- Custom layout: pass `--train-dirs ... --val-dirs ...`
 
 ```bash
-# Dedicated RTX 5090 — fast smoke test (128 + 64 steps) or full production (48k + 14k steps)
-bash scripts/pipeline.sh train 5090 /path/to/dataset /path/to/run_out pilot
-bash scripts/pipeline.sh train 5090 /path/to/dataset /path/to/run_out full
+# Dedicated RTX 5090 — frozen official_15m_baseline (enforces parity stamp + audit.json SHA-256!)
+bash scripts/pipeline.sh train-preset 5090 official_15m_baseline \
+  /path/to/audited_dataset /path/to/run_out pilot --val-dirs /path/to/vdata_mcts /path/to/vdata_ab
+bash scripts/pipeline.sh train-preset 5090 official_15m_baseline \
+  /path/to/audited_dataset /path/to/run_out full  --val-dirs /path/to/vdata_mcts /path/to/vdata_ab
 
 # Shared RTX 5090 D v2 (canhazgpu)
-gpu run -g 1 -n mix9-full -- bash scripts/pipeline.sh train 5090dv2 /path/to/dataset /path/to/run_out full
+gpu run -g 1 -n mix9-full -- bash scripts/pipeline.sh train-preset 5090dv2 official_15m_baseline \
+  /path/to/audited_dataset /path/to/run_out full  --val-dirs /path/to/vdata_mcts /path/to/vdata_ab
 ```
 
 Outputs in `/path/to/run_out`:
@@ -180,7 +201,9 @@ training/trainer/.venv/bin/python -m eval.nnue_bench \
 
 ## 2. Hard Guardrails for Agents
 
-1. **PR-Only into `main`**: Direct pushes to `mglyn/momoku-infra` `main` are blocked by GitHub Rulesets. Always develop on a feature branch/worktree and open a PR; `Python Unit & Parity Tests (CPU)` CI must pass before merge.
+1. **Frozen Preset & Zero Ad-Hoc Scripts**: Production datagen, dataset builds, direct transfers, and training MUST invoke `scripts/pipeline.sh` against a committed `presets/*.yaml` file (default: `official_15m_baseline`). Never write ad-hoc one-off datagen/build/train scripts on remote hosts or silently alter hyperparameters (`cheapSearchProb`, AB `nodes`, `kd_alpha`, `ema_decay`, etc.) without creating an explicit single-variable preset/override.
+2. **Direct Transfer Only (Zero Relay Traffic Burn)**: Always transfer large datasets between compute hosts via `bash scripts/pipeline.sh sync-direct` with `MOMOKU_SYNC_FORBID_HOSTS` set to any metered bastion/coordinator. Never route multi-GB `.npz` transfers through `ProxyJump` or a local workstation.
+3. **PR-Only into `main`**: Direct pushes to `mglyn/momoku-infra` `main` are blocked by GitHub Rulesets. Always develop on a feature branch/worktree and open a PR; `Python Unit & Parity Tests (CPU)` CI must pass before merge.
 2. **Never use `--system-site-packages`**: Host/conda images often carry stale `torch 2.7` / `cu128` that breaks SM120 Triton VQ. Always create an isolated venv via `scripts/setup_env.sh`.
 3. **Never combine legacy unfused `MOMOKU_FUSE_LINES=0` with `MOMOKU_GRAPH_LINES=1` under `reduce-overhead`**: On unified `torch==2.14.0+cu132` (`>= 2.10`), legacy `make_graphed_callables` inside Inductor `CUDAGraphTrees` triggers `CUDA_ERROR_ILLEGAL_ADDRESS`. Both profiles use `MOMOKU_FUSE_LINES=1` + `MOMOKU_GRAPH_LINES=1` (`backend="graph-fused"`), which compiles both towers through `@torch.library.custom_op` + native Inductor `CUDAGraphTrees` (`_CompiledDualTower`) with zero nested graph conflicts (`preflight.py` hard-blocks the unsafe unfused combination).
 4. **Never leak held-out books**: Exclude `stc_tune_256.json` and `ltc_validate_256.json` from all opening pools and training/validation datasets (`preflight.py` hard-blocks references to them).

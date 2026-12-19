@@ -33,6 +33,10 @@ jobs:
       - name: Run Official Dataset Builder & Reload-From-Disk Audit tests
         run: |
           CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD:$PWD/datagen:$PWD/katagomo/scripts" python -m unittest tests/test_official_dataset_builder.py -v
+      - name: Run Direct Sync & Pipeline Orchestrator tests
+        run: |
+          bash -n scripts/pipeline.sh
+          CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD" python -m unittest tests/test_pipeline_and_sync.py -v
       - name: Run Unified Dataset Cleaning & Harmonization tests
         run: |
           CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD:$PWD/training/trainer" python -m unittest tests/test_unify_dataset.py -v

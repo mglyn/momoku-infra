@@ -40,15 +40,27 @@ Stage 1 — Environment (Python 3.12 + torch==2.14.0+cu132 + triton 3.8.0, no py
   doctor
       Print Python/PyTorch/CUDA/Triton/GPU/MemFree/extension health check.
 
-Stage 2 — KataGomo Selfplay Datagen & Cleaning
+Stage 2 — KataGomo & Alpha-Beta Datagen, Teacher Labeling, & Dataset Build
   katagomo-build [sm_120a]
       Clone pinned KataGomo, apply SM 12.0 FASTCUDA & streaming evalraw patches, and compile katago binary.
       Env: KATAGOMO_DIR (default: $PWD/KataGomo), CUDA_HOME (default: /usr/local/cuda).
   selfplay
-      Launch FlashKataGomo MCTS selfplay (400v/100v Freestyle 15x15).
+      Launch FlashKataGomo MCTS selfplay validated against a frozen preset.
       Required env: KATAGO_BIN, MODELS_DIR, OUTPUT_DIR
-      Optional env: SELFPLAY_CFG (default: katagomo/configs/selfplay_f15_5090dv2_gold.cfg),
+      Optional env: SELFPLAY_PRESET (default: official_15m_baseline),
+                    SELFPLAY_CFG (default: katagomo/configs/selfplay_f15_5090dv2_gold.cfg),
                     DURATION_SECONDS, MAX_GAMES_TOTAL, USE_CANHAZGPU=1, GPUS=1, TIMEOUT=355m.
+  ab-datagen [args...]
+      Run Momoku Alpha-Beta selfplay (datagen/momoku_ab_datagen.py) with frozen preset & provenance guards.
+  label-stream [args...]
+      Run streaming b24 teacher labeling (datagen/label_teacher_stream.py).
+  build-dataset --config <cfg.yaml> [extra build_official_dataset.py args...]
+      Build an audited dataset via datagen/build_official_dataset.py (no global hard D4 dedup,
+      dynamic AB value lambda, 8-sym b24 KD, zero holdout leakage, reload-from-disk audit.json).
+  audit-dataset --dir <dataset_dir> [extra args...]
+      Run independent reload-from-disk cryptographic & invariant audit via build_official_dataset.py audit.
+  sync-direct --src <audited_dir> --dest-host <user@host> --dest-port <port> --dest-dir <abs_dir> [args...]
+      Fail-closed direct SSH dataset transfer (forbids ProxyJump/relays, verifies SHA-256 end-to-end).
   clean <raw_npz_dir> <clean_out_dir> [--source-stage raw_mcts|already_blended|kd_blended]
       Run D4 canonical dedup, draw cap, and policy quantization via clean_npz.py,
       then print dataset stats via audit_npz.py.
@@ -57,14 +69,17 @@ Stage 2 — KataGomo Selfplay Datagen & Cleaning
       holdout leakage exclusion, and audit pipeline via datagen/unify_dataset.py.
 
 Stage 3 — Mix9s -> Mix9sVQ Training & Export (RTX 5090 / RTX 5090 D v2)
-  parity <5090|5090dv2> [extra verify-parity args...]
+  parity <5090|5090dv2> [--preset <preset>] [extra verify-parity args...]
       Run zero-KeOps GPU numerical parity gate (Triton ops + 85k chunked VQ + S1 + S2)
       and write training/trainer/.mix9_parity_ok.json.
+  train-preset <5090|5090dv2> <preset> <data_dir> <output_dir> [full|pilot] [extra train args...]
+      Run frozen-preset training (e.g. official_15m_baseline) with mandatory parity gate &
+      dataset audit.json SHA-256 verification, S1 -> S2 -> model.bin.lz4 export.
   train <5090|5090dv2> <data_dir> <output_dir> [full|pilot] [extra train args...]
-      Run preflight, Stage 1 Mix9s, Stage 2 Mix9sVQ (chunked Triton VQ), and export
+      Run legacy/custom preflight, Stage 1 Mix9s, Stage 2 Mix9sVQ (chunked Triton VQ), and export
       <output_dir>/model.bin.lz4 (+ model.sha256).
       On shared canhazgpu hosts (e.g. 5090dv2), wrap with:
-        gpu run -g 1 -n mix9-run -- bash scripts/pipeline.sh train 5090dv2 <data> <out> full
+        gpu run -g 1 -n mix9-run -- bash scripts/pipeline.sh train-preset 5090dv2 official_15m_baseline <data> <out> full
 
 Full guide: AGENTS.md
 EOF
@@ -134,6 +149,7 @@ PY
     ;;
 
   selfplay)
+    export SELFPLAY_PRESET="${SELFPLAY_PRESET:-official_15m_baseline}"
     export SELFPLAY_CFG="${SELFPLAY_CFG:-$REPO_ROOT/katagomo/configs/selfplay_f15_5090dv2_gold.cfg}"
     if [[ "${USE_CANHAZGPU:-0}" == "1" ]]; then
       export GPUS="${GPUS:-1}"
@@ -141,6 +157,36 @@ PY
     else
       exec bash "$REPO_ROOT/katagomo/scripts/run_selfplay.sh"
     fi
+    ;;
+
+  ab-datagen)
+    PY="$(resolve_python)"
+    exec env PYTHONPATH="$REPO_ROOT:$REPO_ROOT/datagen${PYTHONPATH:+:${PYTHONPATH}}" \
+      "$PY" "$REPO_ROOT/datagen/momoku_ab_datagen.py" "$@"
+    ;;
+
+  label-stream)
+    PY="$(resolve_python)"
+    exec env PYTHONPATH="$REPO_ROOT:$REPO_ROOT/datagen${PYTHONPATH:+:${PYTHONPATH}}" \
+      "$PY" "$REPO_ROOT/datagen/label_teacher_stream.py" "$@"
+    ;;
+
+  build-dataset)
+    PY="$(resolve_python)"
+    exec env PYTHONPATH="$REPO_ROOT:$REPO_ROOT/datagen:$REPO_ROOT/katagomo/scripts${PYTHONPATH:+:${PYTHONPATH}}" \
+      "$PY" "$REPO_ROOT/datagen/build_official_dataset.py" build "$@"
+    ;;
+
+  audit-dataset)
+    PY="$(resolve_python)"
+    exec env PYTHONPATH="$REPO_ROOT:$REPO_ROOT/datagen:$REPO_ROOT/katagomo/scripts${PYTHONPATH:+:${PYTHONPATH}}" \
+      "$PY" "$REPO_ROOT/datagen/build_official_dataset.py" audit "$@"
+    ;;
+
+  sync-direct)
+    PY="$(resolve_python)"
+    exec env PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:${PYTHONPATH}}" \
+      "$PY" "$REPO_ROOT/scripts/sync_direct.py" "$@"
     ;;
 
   clean)
@@ -180,6 +226,33 @@ PY
     shift
     PY="$(resolve_python)"
     PYTHONPATH="$REPO_ROOT:$TRAINER_DIR" "$PY" -m training.models.mix9 verify-parity --profile "$PROFILE" "$@"
+    ;;
+
+  train-preset)
+    if [[ $# -lt 4 ]]; then
+      echo "Usage: bash scripts/pipeline.sh train-preset <5090|5090dv2> <preset> <data_dir> <output_dir> [full|pilot] [extra args...]" >&2
+      exit 2
+    fi
+    PROFILE="$1"
+    PRESET="$2"
+    DATA_DIR="$3"
+    OUT_DIR="$4"
+    shift 4
+    MODE="full"
+    if [[ $# -ge 1 && ( "$1" == "full" || "$1" == "pilot" ) ]]; then
+      MODE="$1"
+      shift
+    fi
+    PY="$(resolve_python)"
+    PYTHONPATH="$REPO_ROOT:$TRAINER_DIR" "$PY" -m training.models.mix9 train \
+      --data "$DATA_DIR" \
+      --output "$OUT_DIR" \
+      --profile "$PROFILE" \
+      --preset "$PRESET" \
+      --mode "$MODE" \
+      --require-parity \
+      --require-dataset-audit \
+      "$@"
     ;;
 
   train)
