@@ -97,26 +97,71 @@ bash scripts/pipeline.sh ab-datagen \
 
 ---
 
-### Stage 3 — Streaming Teacher Labeling (GPU)
+### Stage 3 — Teacher Labeling (GPU)
 
-Evaluate raw MCTS / AB positions with the 8-symmetry `b24` KataGomo teacher via streaming `evalraw`:
+`label-stream` (`datagen/label_teacher_stream.py`) consumes top-level `.npz` board shards (such as MCTS `tdata/*.npz`) via persistent 8-symmetry `katago evalraw -stdio`. Alpha-Beta `.jsonl.gz` shards from Stage 2 must first be converted to `.npz` via `relabel-ab` (`datagen/relabel_ab_to_npz.py`), after which those `.npz` shards can also be scored by `label-stream` if you want 8-symmetry `b24` `evalraw` teacher caches:
 
 ```bash
-bash scripts/pipeline.sh label-stream --help
+# 3a. MCTS .npz shards -> 8-sym b24 streaming teacher cache (.npz)
+bash scripts/pipeline.sh label-stream \
+  --katago "$KATAGOMO_DIR/build_fastcuda_sm_120a/katago" \
+  --model /path/to/teacher_b24.bin.gz \
+  --input-dirs /path/to/raw_mcts_out/tdata \
+  --output-dir /path/to/teacher_mcts_out
+
+# 3b. Alpha-Beta .jsonl.gz shards -> KataGomo-labeled .npz (and optional 8-sym evalraw pass)
+bash scripts/pipeline.sh relabel-ab \
+  --katago "$KATAGOMO_DIR/build_fastcuda_sm_120a/katago" \
+  --model /path/to/teacher_b24.bin.gz \
+  --input-dir /path/to/ab_raw_out \
+  --output-dir /path/to/ab_relabel_npz \
+  --exclude-json /path/to/momoku/bench/openings/stc_tune_256.json \
+                 /path/to/momoku/bench/openings/ltc_validate_256.json
+
+# Optional: run label-stream over /path/to/ab_relabel_npz to generate 8-sym evalraw teacher cache
+bash scripts/pipeline.sh label-stream \
+  --katago "$KATAGOMO_DIR/build_fastcuda_sm_120a/katago" \
+  --model /path/to/teacher_b24.bin.gz \
+  --input-dirs /path/to/ab_relabel_npz \
+  --output-dir /path/to/teacher_ab_out
 ```
 
 ---
 
 ### Stage 4 — Dataset Build & Reload-From-Disk Audit
 
-Verified defaults (`datagen/build_dataset.py`): 50% MCTS + 50% AB, **no global hard D4 dedup**, uniform soft teacher KD (`kd_alpha=0.75`), dynamic AB value lambda + `WinrateModel(T=200, mate=20000)`, `ply < 55: 89%` / `ply >= 55: 11%`, 8-symmetry holdout book exclusion, and reload-from-disk `audit.json` SHA-256 verification.
+Verified defaults (`datagen/build_dataset.py`): 50% MCTS + 50% AB, **no global hard D4 dedup**, uniform soft teacher KD (`kd_alpha=0.75`), dynamic AB value lambda + `WinrateModel(T=200, mate=20000)`, `ply < 55: 89%` / `ply >= 55: 11%`, and reload-from-disk `audit.json` SHA-256 verification.
+
+Holdout book exclusion is **opt-in per manifest / audit invocation**: always configure `exclude_json_books` and `exclude_jsonl_bench` in `build_config.yaml` (and pass matching `--exclude-json-books` / `--exclude-jsonl-bench` to standalone `audit-dataset`) so zero-leakage is enforced and verified across all 8 symmetries:
+
+```yaml
+# Example build_config.yaml (all recipe parameters default to verified values)
+output_dir: /path/to/audited_dataset
+total_rows: 15000000
+raw_mcts_sources:
+  - { name: mcts_main, path: /path/to/raw_mcts_out/tdata }
+raw_ab_sources:
+  - { name: ab_main, path: /path/to/ab_raw_out }
+teacher_sources:
+  - { name: tea_mcts, mode: evalraw_npz, path: /path/to/teacher_mcts_out }
+  - { name: tea_ab,   mode: evalraw_npz, path: /path/to/teacher_ab_out }
+exclude_json_books:
+  - /path/to/momoku/bench/openings/stc_tune_256.json
+  - /path/to/momoku/bench/openings/ltc_validate_256.json
+exclude_jsonl_bench:
+  - /path/to/oracle_bench.jsonl
+```
 
 ```bash
 # Build audited dataset from a YAML source manifest
 bash scripts/pipeline.sh build-dataset --config /path/to/build_config.yaml
 
-# Independent reload-from-disk audit (exits 0 on PASS, 2 on any invariant or SHA-256 violation)
-bash scripts/pipeline.sh audit-dataset --dir /path/to/audited_dataset
+# Independent reload-from-disk audit (pass holdout books to re-verify 8-sym zero leakage)
+bash scripts/pipeline.sh audit-dataset \
+  --dir /path/to/audited_dataset \
+  --exclude-json-books /path/to/momoku/bench/openings/stc_tune_256.json \
+                       /path/to/momoku/bench/openings/ltc_validate_256.json \
+  --exclude-jsonl-bench /path/to/oracle_bench.jsonl
 ```
 
 ---

@@ -53,12 +53,18 @@ Stage 2 — Datagen, Teacher Labeling, & Dataset Build (Independent Stages)
       Run Momoku Alpha-Beta selfplay (datagen/momoku_ab_datagen.py, verified defaults: 50k nodes, 150-ply).
       Can run on any CPU host; outputs compact .jsonl.gz shards (~5.5 MB per 1M rows).
   label-stream [args...]
-      Run streaming b24 teacher labeling on GPU (datagen/label_teacher_stream.py).
+      Run streaming 8-sym b24 teacher labeling on .npz board shards (MCTS tdata/*.npz or converted .npz)
+      via datagen/label_teacher_stream.py.
+  relabel-ab [args...]
+      Convert AB .jsonl.gz shards to KataGomo-labeled .npz shards (datagen/relabel_ab_to_npz.py),
+      which can also be passed to label-stream for 8-sym b24 evalraw teacher labels.
   build-dataset --config <cfg.yaml> [extra args...]
       Build an audited training dataset via datagen/build_dataset.py (no global hard D4 dedup,
-      dynamic AB value lambda, 8-sym teacher KD, zero holdout leakage, reload-from-disk audit.json).
+      dynamic AB value lambda, 8-sym teacher KD, reload-from-disk audit.json; set
+      exclude_json_books / exclude_jsonl_bench in cfg.yaml to enforce zero holdout leakage).
   audit-dataset --dir <dataset_dir> [extra args...]
-      Re-run independent reload-from-disk cryptographic & invariant audit via datagen/build_dataset.py audit.
+      Re-run independent reload-from-disk cryptographic & invariant audit via datagen/build_dataset.py audit
+      (pass --exclude-json-books / --exclude-jsonl-bench to verify zero holdout leakage).
   clean <raw_npz_dir> <clean_out_dir> [--source-stage raw_mcts|already_blended|kd_blended]
       Legacy single-directory NPZ cleaner (clean_npz.py + audit_npz.py).
   unify --config <manifest.yaml|json> [extra unify_dataset.py args...]
@@ -160,6 +166,11 @@ PY
   label-stream)
     PY="$(resolve_python)"
     exec "$PY" "$REPO_ROOT/datagen/label_teacher_stream.py" "$@"
+    ;;
+
+  relabel-ab)
+    PY="$(resolve_python)"
+    exec "$PY" "$REPO_ROOT/datagen/relabel_ab_to_npz.py" "$@"
     ;;
 
   build-dataset)
