@@ -1847,6 +1847,20 @@ def load_build_config(path: str | Path) -> DatasetBuildConfig:
     raw_mcts_sources = [RawMctsSourceSpec(**item) for item in (raw.get("raw_mcts_sources") or [])]
     raw_ab_sources = [RawAbSourceSpec(**item) for item in (raw.get("raw_ab_sources") or [])]
 
+    total_rows = int(raw.get("total_rows", 15_000_000))
+    if "mcts_rows" in raw and "ab_rows" in raw:
+        mcts_rows = int(raw["mcts_rows"])
+        ab_rows = int(raw["ab_rows"])
+    elif "mcts_rows" in raw:
+        mcts_rows = int(raw["mcts_rows"])
+        ab_rows = total_rows - mcts_rows
+    elif "ab_rows" in raw:
+        ab_rows = int(raw["ab_rows"])
+        mcts_rows = total_rows - ab_rows
+    else:
+        mcts_rows = total_rows // 2
+        ab_rows = total_rows - mcts_rows
+
     return DatasetBuildConfig(
         output_dir=str(raw["output_dir"]),
         teacher_sources=teacher_sources,
@@ -1860,9 +1874,9 @@ def load_build_config(path: str | Path) -> DatasetBuildConfig:
         num_buckets=int(raw.get("num_buckets", 16)),
         policy_sum=int(raw.get("policy_sum", DEFAULT_POLICY_SUM)),
         seed=int(raw.get("seed", 42)),
-        total_rows=int(raw.get("total_rows", 15_000_000)),
-        mcts_rows=int(raw.get("mcts_rows", 7_500_000)),
-        ab_rows=int(raw.get("ab_rows", 7_500_000)),
+        total_rows=total_rows,
+        mcts_rows=mcts_rows,
+        ab_rows=ab_rows,
         ply_lt55_frac=float(raw.get("ply_lt55_frac", 0.89)),
         ply_ge55_frac=float(raw.get("ply_ge55_frac", 0.11)),
         max_ply_ge80_frac=raw.get("max_ply_ge80_frac"),
