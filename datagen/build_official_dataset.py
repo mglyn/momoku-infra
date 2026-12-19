@@ -161,6 +161,8 @@ class TeacherSourceSpec:
     src_dir: str
     mode: str  # paired_teacher | pure_b24_npz | evalraw_npz
     teacher_dir: str = ""
+    teacher_manifest: str = ""
+    allow_unverified_legacy_teacher: bool = False
 
 
 @dataclass
@@ -509,13 +511,13 @@ def _validate_shard_prefix(prefix: str) -> None:
         )
 
 
-def _pair_teacher_files(ts: TeacherSourceSpec) -> list[tuple[str, str]]:
-    """Pair (src_npz, teacher_npz) strictly by matching filename or verified manifest, never blind index."""
+def _pair_teacher_files(ts: TeacherSourceSpec) -> list[tuple[str, str, dict[str, Any] | None]]:
+    """Pair (src_npz, teacher_npz, manifest_meta) strictly via verified manifest or matching filename."""
     src_files = sorted(glob.glob(os.path.join(ts.src_dir, "*.npz")))
     if not src_files:
         raise DatasetAuditError(f"Teacher source {ts.name!r} has 0 .npz files in {ts.src_dir}")
     if ts.mode != "paired_teacher":
-        return [(sf, "") for sf in src_files]
+        return [(sf, "", None) for sf in src_files]
 
     tea_files = sorted(glob.glob(os.path.join(ts.teacher_dir, "*.npz")))
     if len(src_files) != len(tea_files):
@@ -523,41 +525,72 @@ def _pair_teacher_files(ts: TeacherSourceSpec) -> list[tuple[str, str]]:
             f"Teacher source {ts.name!r}: src shards ({len(src_files)}) != teacher shards ({len(tea_files)})"
         )
 
-    # Check if teacher_dir carries an explicit manifest mapping src_sha256 -> teacher_file
-    manifest_map: dict[str, tuple[str, str]] = {}
-    tea_manifest = Path(ts.teacher_dir) / "manifest.json"
-    if tea_manifest.is_file():
+    # Support explicit teacher_manifest or default <teacher_dir>/manifest.json (standard blend_teacher_npz schema)
+    tea_manifest = Path(ts.teacher_manifest) if ts.teacher_manifest else (Path(ts.teacher_dir) / "manifest.json")
+    manifest_map: dict[str, dict[str, Any]] = {}
+    has_manifest = tea_manifest.is_file() or bool(ts.teacher_manifest)
+    if has_manifest:
+        if not tea_manifest.is_file():
+            raise FileNotFoundError(f"Teacher source {ts.name!r} manifest not found: {tea_manifest}")
         try:
             mdata = json.loads(tea_manifest.read_text(encoding="utf-8"))
-            shards_entry = mdata.get("shards") if isinstance(mdata, dict) else None
-            if isinstance(shards_entry, list):
-                for item in shards_entry:
-                    if isinstance(item, dict) and item.get("src_file") and item.get("teacher_file"):
-                        manifest_map[os.path.basename(item["src_file"])] = (
-                            str(item["teacher_file"]),
-                            str(item.get("src_sha256", "")),
-                        )
         except Exception as exc:
             raise DatasetAuditError(f"Unreadable teacher manifest {tea_manifest}: {exc}") from exc
+        shards_entry = mdata.get("shards") if isinstance(mdata, dict) else None
+        if not isinstance(shards_entry, list) or not shards_entry:
+            raise DatasetAuditError(
+                f"Teacher manifest {tea_manifest} is missing a non-empty 'shards' list (refusing filename fallback)."
+            )
+        for item in shards_entry:
+            if not isinstance(item, dict):
+                raise DatasetAuditError(f"Malformed shard entry in teacher manifest {tea_manifest}: {item!r}")
+            in_name = item.get("input_file") or item.get("src_file")
+            ca_name = item.get("cache_file") or item.get("teacher_file")
+            in_sha = item.get("input_sha256") or item.get("src_sha256") or ""
+            ca_sha = item.get("cache_sha256") or item.get("teacher_sha256") or ""
+            if not in_name or not ca_name:
+                raise DatasetAuditError(
+                    f"Teacher manifest {tea_manifest} entry missing input_file/cache_file: {item!r}"
+                )
+            manifest_map[os.path.basename(str(in_name))] = {
+                "cache_file": os.path.basename(str(ca_name)),
+                "input_sha256": str(in_sha),
+                "cache_sha256": str(ca_sha),
+                "num_rows": item.get("num_rows"),
+            }
 
     tea_by_base = {os.path.basename(tf): tf for tf in tea_files}
     tea_by_stem = {Path(tf).stem: tf for tf in tea_files}
-    pairs: list[tuple[str, str]] = []
+    pairs: list[tuple[str, str, dict[str, Any] | None]] = []
     for sf in src_files:
         sbase = os.path.basename(sf)
         sstem = Path(sf).stem
-        tf: str | None = None
-        if sbase in manifest_map:
-            tname, expected_src_sha = manifest_map[sbase]
-            cand = os.path.join(ts.teacher_dir, os.path.basename(tname))
+        if has_manifest:
+            if sbase not in manifest_map:
+                raise DatasetAuditError(
+                    f"Teacher source {ts.name!r}: src shard {sbase!r} missing from manifest {tea_manifest} "
+                    "(refusing silent filename fallback)."
+                )
+            meta = manifest_map[sbase]
+            cand = os.path.join(ts.teacher_dir, meta["cache_file"])
             if not os.path.isfile(cand):
                 raise DatasetAuditError(f"Teacher manifest {tea_manifest} references missing file {cand}")
-            if expected_src_sha and prov.sha256_file(sf) != expected_src_sha:
+            if not meta["input_sha256"] or not meta["cache_sha256"]:
                 raise DatasetAuditError(
-                    f"Teacher source {ts.name!r}: src shard {sbase} SHA-256 differs from teacher manifest!"
+                    f"Teacher manifest {tea_manifest} entry for {sbase!r} missing input_sha256 or cache_sha256."
                 )
-            tf = cand
-        elif sbase in tea_by_base:
+            if prov.sha256_file(sf) != meta["input_sha256"]:
+                raise DatasetAuditError(
+                    f"Teacher source {ts.name!r}: src shard {sbase!r} SHA-256 differs from teacher manifest!"
+                )
+            if prov.sha256_file(cand) != meta["cache_sha256"]:
+                raise DatasetAuditError(
+                    f"Teacher source {ts.name!r}: teacher shard {meta['cache_file']!r} SHA-256 differs from teacher manifest!"
+                )
+            pairs.append((sf, cand, meta))
+            continue
+
+        if sbase in tea_by_base:
             tf = tea_by_base[sbase]
         elif f"{sstem}_teacher" in tea_by_stem:
             tf = tea_by_stem[f"{sstem}_teacher"]
@@ -568,7 +601,7 @@ def _pair_teacher_files(ts: TeacherSourceSpec) -> list[tuple[str, str]]:
                 f"Teacher source {ts.name!r}: cannot unambiguously match src shard {sbase!r} to a teacher file "
                 f"in {ts.teacher_dir} (filenames must match or provide a teacher manifest.json)."
             )
-        pairs.append((sf, tf))
+        pairs.append((sf, tf, None))
     return pairs
 
 
@@ -704,9 +737,28 @@ def validate_build_config(cfg: OfficialBuildConfig, *, repo_root: Path | None = 
 
     _check_no_dir_overlap(protected_dirs, cfg.output_dir)
     if cfg.temp_root:
-        _check_no_dir_overlap(protected_dirs, cfg.temp_root)
+        _check_no_dir_overlap(protected_dirs + [cfg.output_dir], cfg.temp_root)
 
     return preset_data, preset_sha
+
+
+def _managed_top_level_shards(out_dir: Path, shard_prefix: str) -> list[Path]:
+    """Return strictly managed top-level `.npz` shards (from previous audit.json or exact numeric stem)."""
+    prev_audit = out_dir / AUDIT_FILENAME
+    if prev_audit.is_file():
+        try:
+            data = json.loads(prev_audit.read_text(encoding="utf-8"))
+            shas = data.get("shard_sha256s")
+            if isinstance(shas, dict) and shas:
+                return [
+                    out_dir / name
+                    for name in sorted(shas.keys())
+                    if "/" not in name and "\\" not in name and (out_dir / name).is_file()
+                ]
+        except Exception:
+            pass
+    num_pat = re.compile(rf"^{re.escape(shard_prefix)}_\d{{4,}}\.npz$")
+    return sorted(p for p in out_dir.iterdir() if p.is_file() and num_pat.fullmatch(p.name))
 
 
 def _preflight_inputs_and_output_dir(cfg: OfficialBuildConfig, out_dir: Path) -> None:
@@ -730,9 +782,7 @@ def _preflight_inputs_and_output_dir(cfg: OfficialBuildConfig, out_dir: Path) ->
 
     # 4. Output directory safety: forbid nested/foreign data shards even under overwrite=True!
     if out_dir.exists():
-        managed_top = [
-            p for p in out_dir.glob(f"{cfg.shard_prefix}_*.npz") if p.is_file()
-        ]
+        managed_top = _managed_top_level_shards(out_dir, cfg.shard_prefix)
         if cfg.overwrite:
             foreign = prov.find_existing_data_shards(out_dir, ignore_paths=managed_top)
             if foreign:
@@ -783,7 +833,7 @@ def _phase1_index_teachers(cfg: OfficialBuildConfig, work_dir: Path, inv_perms: 
         for ts in cfg.teacher_sources:
             pairs = _pair_teacher_files(ts)
             src_cnt = 0
-            for sf, tf in pairs:
+            for sf, tf, manifest_meta in pairs:
                 with np.load(sf) as zs:
                     bn = zs["binaryInputNCHWPacked"][:, :3, :].astype(np.uint8, copy=False)
                     if ts.mode == "pure_b24_npz":
@@ -805,6 +855,18 @@ def _phase1_index_teachers(cfg: OfficialBuildConfig, work_dir: Path, inv_perms: 
                                     f"Teacher source {ts.name!r}: paired board mismatch between "
                                     f"{os.path.basename(sf)} and {os.path.basename(tf)}!"
                                 )
+                        elif manifest_meta is not None:
+                            exp_rows = manifest_meta.get("num_rows")
+                            if exp_rows is not None and int(exp_rows) != len(bn):
+                                raise DatasetAuditError(
+                                    f"Teacher source {ts.name!r}: manifest num_rows={exp_rows} != actual {len(bn)} for {os.path.basename(sf)}"
+                                )
+                        elif not ts.allow_unverified_legacy_teacher:
+                            raise DatasetAuditError(
+                                f"Teacher source {ts.name!r}: paired teacher {os.path.basename(tf)} lacks embedded "
+                                "binaryInputNCHWPacked AND no verified manifest.json covers it. Provide a teacher "
+                                "manifest.json or set allow_unverified_legacy_teacher=true explicitly."
+                            )
 
                 if len(bn) != len(wld) or len(bn) != len(pol):
                     raise DatasetAuditError(
@@ -1610,6 +1672,76 @@ def audit_dataset_from_disk(
     }
 
 
+def _publish_staged_with_rollback(
+    stage_out_dir: Path,
+    out_dir: Path,
+    *,
+    build_id: str,
+    shard_prefix: str,
+    expected_shas: Mapping[str, str],
+    audit_payload: dict[str, Any],
+    manifest_payload: dict[str, Any],
+    overwrite: bool,
+) -> None:
+    """Stage onto the target filesystem, verify SHA-256, and commit with full rollback on failure."""
+    pub_stage = out_dir.parent / f".stage_pub_{build_id}"
+    pub_backup = out_dir.parent / f".backup_pub_{build_id}"
+    pub_stage.mkdir(parents=True, exist_ok=False)
+    moved_in: list[Path] = []
+    backed_up: list[tuple[Path, Path]] = []
+    try:
+        # 1. Materialize all new shards + audit/manifest on the TARGET filesystem first (catches cross-FS ENOSPC safely!)
+        staged_names: list[str] = []
+        for src_npz in sorted(stage_out_dir.glob("*.npz")):
+            dst_stage = pub_stage / src_npz.name
+            shutil.copy2(str(src_npz), str(dst_stage))
+            if prov.sha256_file(dst_stage) != expected_shas.get(src_npz.name):
+                raise DatasetAuditError(f"Target-FS staging SHA-256 mismatch for {src_npz.name}")
+            staged_names.append(src_npz.name)
+
+        prov._atomic_write_json(pub_stage / AUDIT_FILENAME, audit_payload)
+        prov._atomic_write_json(pub_stage / MANIFEST_FILENAME, manifest_payload)
+        staged_names.extend([AUDIT_FILENAME, MANIFEST_FILENAME])
+
+        # 2. Move old managed files into same-FS backup directory (reversible via os.replace)
+        if overwrite:
+            old_managed = _managed_top_level_shards(out_dir, shard_prefix)
+            for meta_name in (AUDIT_FILENAME, MANIFEST_FILENAME):
+                mp = out_dir / meta_name
+                if mp.is_file():
+                    old_managed.append(mp)
+            if old_managed:
+                pub_backup.mkdir(parents=True, exist_ok=False)
+                for old_p in old_managed:
+                    bak_p = pub_backup / old_p.name
+                    os.replace(old_p, bak_p)
+                    backed_up.append((old_p, bak_p))
+
+        # 3. Same-FS atomic os.replace of every staged file into out_dir
+        for name in staged_names:
+            dst = out_dir / name
+            os.replace(pub_stage / name, dst)
+            moved_in.append(dst)
+    except BaseException:
+        # Roll back: remove partially published new files and restore original backed-up files!
+        for p in reversed(moved_in):
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
+        for orig_p, bak_p in reversed(backed_up):
+            try:
+                if bak_p.exists():
+                    os.replace(bak_p, orig_p)
+            except OSError:
+                pass
+        raise
+    finally:
+        shutil.rmtree(pub_stage, ignore_errors=True)
+        shutil.rmtree(pub_backup, ignore_errors=True)
+
+
 def run_build(cfg: OfficialBuildConfig, *, repo_root: Path | None = None) -> dict[str, Any]:
     t_all = time.time()
     self_test_d4()
@@ -1661,48 +1793,46 @@ def run_build(cfg: OfficialBuildConfig, *, repo_root: Path | None = None) -> dic
                     + "\n  - ".join(audit["violations"])
                 )
 
-            # Publish staged shards into out_dir only after staged audit passed!
-            if cfg.overwrite:
-                for old_p in list(out_dir.glob(f"{cfg.shard_prefix}_*.npz")) + [
-                    out_dir / AUDIT_FILENAME,
-                    out_dir / MANIFEST_FILENAME,
-                ]:
-                    if old_p.is_file():
-                        old_p.unlink()
-            for staged_npz in sorted(stage_out_dir.glob("*.npz")):
-                shutil.move(str(staged_npz), str(out_dir / staged_npz.name))
+            audit["build_id"] = build_id
+            audit["preset_name"] = str(preset_data["preset_name"])
+            audit["preset_sha256"] = preset_sha
+            audit["git"] = git_info
+
+            manifest = {
+                "schema_version": 1,
+                "build_id": build_id,
+                "preset_name": str(preset_data["preset_name"]),
+                "preset_sha256": preset_sha,
+                "git": git_info,
+                "config": asdict(cfg),
+                "phase1_teachers": p1,
+                "phase2a_mcts": p2a,
+                "phase2b_ab": p2b,
+                "mcts": p34["mcts_stats"],
+                "ab": p34["ab_stats"],
+                "audit_pass": audit["pass"],
+                "total_written": audit["total_rows"],
+                "num_shards": audit["num_shards"],
+                "ply_bands": audit["ply_bands"],
+                "mean_wld": audit["mean_wld"],
+                "elapsed_total_s": round(time.time() - t_all, 2),
+            }
+
+            _publish_staged_with_rollback(
+                stage_out_dir,
+                out_dir,
+                build_id=build_id,
+                shard_prefix=cfg.shard_prefix,
+                expected_shas=p34["shard_sha256s"],
+                audit_payload=audit,
+                manifest_payload=manifest,
+                overwrite=cfg.overwrite,
+            )
         finally:
             if not cfg.keep_temp:
                 shutil.rmtree(work_dir, ignore_errors=True)
                 if not cfg.temp_root:
                     shutil.rmtree(temp_base, ignore_errors=True)
-
-        audit["build_id"] = build_id
-        audit["preset_name"] = str(preset_data["preset_name"])
-        audit["preset_sha256"] = preset_sha
-        audit["git"] = git_info
-        prov._atomic_write_json(out_dir / AUDIT_FILENAME, audit)
-
-        manifest = {
-            "schema_version": 1,
-            "build_id": build_id,
-            "preset_name": str(preset_data["preset_name"]),
-            "preset_sha256": preset_sha,
-            "git": git_info,
-            "config": asdict(cfg),
-            "phase1_teachers": p1,
-            "phase2a_mcts": p2a,
-            "phase2b_ab": p2b,
-            "mcts": p34["mcts_stats"],
-            "ab": p34["ab_stats"],
-            "audit_pass": audit["pass"],
-            "total_written": audit["total_rows"],
-            "num_shards": audit["num_shards"],
-            "ply_bands": audit["ply_bands"],
-            "mean_wld": audit["mean_wld"],
-            "elapsed_total_s": round(time.time() - t_all, 2),
-        }
-        prov._atomic_write_json(out_dir / MANIFEST_FILENAME, manifest)
     return manifest
 
 

@@ -156,7 +156,15 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
         self.assertAlmostEqual(rd_inc, 0.25, places=6)
         self.assertAlmostEqual(rw_inc, 0.75 * ew, places=6)
 
-        # 4. Default RawAbSourceSpec version is 1 for historical unversioned shards (R1-03)
+        # 4. v1 uses lam = 0.50 * (1 - stage) & default_version=1 for historical unversioned shards (R1-03 / R2-05)
+        rw_v1, rl_v1, rd_v1, _ = bod.compute_ab_dynamic_wld(
+            sc=0, dp=10, pt=0, bd="?", ver=1, step=0, n_sc=11,
+            winner="D", stm_is_b=True, played_cell=112,
+            ab_cp_temp=200.0, ab_mate_thresh=20000, ab_bd_policy="strict_empty",
+        )
+        self.assertAlmostEqual(rw_v1, 0.25, places=6)
+        self.assertAlmostEqual(rl_v1, 0.25, places=6)
+        self.assertAlmostEqual(rd_v1, 0.50, places=6)
         self.assertEqual(bod.RawAbSourceSpec(name="ab_w1", src_dir="/tmp").default_version, 1)
 
     def test_end_to_end_non_terminal_build_duplicates_vdata_pruning_legacy_v1_and_audit(self):
@@ -328,6 +336,9 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
             self.assertEqual(manifest["ab"]["total_kept"], 24)
             # Duplicate MCTS board preserved (NO global hard D4 dedup)
             self.assertGreater(manifest["mcts"]["natural_dup_factor"], 1.0)
+            # Both AB sources are represented (no silent 0% drop) (R2-05)
+            self.assertGreater(manifest["ab"]["per_source_kept"]["ab_w1"], 0)
+            self.assertGreater(manifest["ab"]["per_source_kept"]["ab_w2"], 0)
             # vdata valid board was NEVER ingested (mcts raw_in == 31, not 32)
             self.assertEqual(manifest["phase2a_mcts"]["raw_rows"], 31)
             self.assertEqual(manifest["phase2a_mcts"]["leak_excluded"], 1)
@@ -347,6 +358,10 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
             # Tampering with a shard fails CLI audit via SHA-256 mismatch
             first_npz = sorted(out_dir.glob("*.npz"))[0]
             first_npz.write_bytes(first_npz.read_bytes() + b"\x00")
+            self.assertEqual(bod.main(["audit", "--dir", str(out_dir)]), 2)
+
+            # Missing audit.json MUST fail CLI audit (R2-05)
+            aud_path.unlink()
             self.assertEqual(bod.main(["audit", "--dir", str(out_dir)]), 2)
 
     def test_reload_from_disk_audit_catches_all_8_d4_holdout_orientations(self):
@@ -419,6 +434,49 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
                     bod.TeacherSourceSpec(name="bad_name", src_dir=str(src_dir), teacher_dir=str(tea_dir2), mode="paired_teacher")
                 )
             self.assertIn("cannot unambiguously match", str(ctx2.exception))
+
+            # R2-01: Boardless teacher WITHOUT manifest fails closed; WITH standard blend_teacher_npz manifest verifies SHA-256!
+            tea_boardless = tdp / "tea_boardless"
+            tea_boardless.mkdir()
+            tb_file = tea_boardless / "shard_0000.npz"
+            np.savez_compressed(tb_file, teacher_val=np.array([[0.6, 0.2, 0.2]], dtype=np.float32), teacher_pol=p.reshape(1, 225))
+            cfg_no_man = bod.OfficialBuildConfig(
+                output_dir=str(tdp / "out_bl"),
+                teacher_sources=[
+                    bod.TeacherSourceSpec(name="bl", src_dir=str(src_dir), teacher_dir=str(tea_boardless), mode="paired_teacher")
+                ],
+                raw_mcts_sources=[], raw_ab_sources=[], total_rows=1, mcts_rows=1, ab_rows=0, num_buckets=2,
+            )
+            work2 = tdp / "work2"
+            work2.mkdir()
+            with self.assertRaises(bod.DatasetAuditError) as ctx_bl:
+                bod._phase1_index_teachers(cfg_no_man, work2, inv_perms)
+            self.assertIn("lacks embedded binaryInputNCHWPacked", str(ctx_bl.exception))
+
+            # Standard blend_teacher_npz manifest (input_file/cache_file/input_sha256/cache_sha256) passes when matching, rejects when src shuffled!
+            man_path = tea_boardless / "manifest.json"
+            man_path.write_text(
+                json.dumps({
+                    "shards": [{
+                        "input_file": "shard_0000.npz",
+                        "cache_file": "shard_0000.npz",
+                        "input_sha256": prov.sha256_file(src_dir / "shard_0000.npz"),
+                        "cache_sha256": prov.sha256_file(tb_file),
+                        "num_rows": 1,
+                    }]
+                }),
+                encoding="utf-8",
+            )
+            res_p1 = bod._phase1_index_teachers(cfg_no_man, work2, inv_perms)
+            self.assertEqual(res_p1["total_indexed"], 1)
+
+            # Mutating src shard (e.g. reshuffling rows) invalidates input_sha256 and MUST fail closed!
+            _write_npz_shard(src_dir / "shard_0000.npz", [b2], [s1], [[1.0, 0.0, 0.0]], [p])
+            with self.assertRaises(bod.DatasetAuditError) as ctx_sha:
+                bod._pair_teacher_files(
+                    bod.TeacherSourceSpec(name="bl", src_dir=str(src_dir), teacher_dir=str(tea_boardless), mode="paired_teacher")
+                )
+            self.assertIn("SHA-256 differs", str(ctx_sha.exception))
 
     def test_guards_bool_strings_nested_overwrite_vdata_root_preset_contract_and_prefix(self):
         """Regression tests for R1-04, R1-05, R1-07, R1-09, R1-10, R1-11."""
@@ -507,6 +565,115 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
             self.assertEqual(sum(alloc), 9000)
             for a_i, c_i in zip(alloc, skewed_avail):
                 self.assertLessEqual(a_i, c_i)
+
+            # R2-03: non-numeric same-prefix backup file MUST NOT be treated as managed on overwrite!
+            out_bak = tdp / "out_bak"
+            out_bak.mkdir()
+            bak_f = out_bak / "official_b_backup_0000.npz"
+            bak_f.write_bytes(b"backup")
+            cfg_bak = bod.OfficialBuildConfig(
+                output_dir=str(out_bak),
+                teacher_sources=[bod.TeacherSourceSpec(name="t", src_dir=str(tea), mode="evalraw_npz")],
+                raw_mcts_sources=[bod.RawMctsSourceSpec(name="m", src_dir=str(mcts))],
+                raw_ab_sources=[], total_rows=10, mcts_rows=10, ab_rows=0, overwrite=True, require_clean_git=False,
+            )
+            with self.assertRaises(bod.DatasetAuditError) as ctx_bak:
+                bod._preflight_inputs_and_output_dir(cfg_bak, out_bak)
+            self.assertIn("official_b_backup_0000.npz", str(ctx_bak.exception))
+
+            # R2-04: temp_root inside output_dir MUST be rejected!
+            cfg_tmp_in = bod.OfficialBuildConfig(
+                output_dir=str(tdp / "out_tmp"),
+                temp_root=str(tdp / "out_tmp" / "scratch"),
+                teacher_sources=[bod.TeacherSourceSpec(name="t", src_dir=str(tea), mode="evalraw_npz")],
+                raw_mcts_sources=[bod.RawMctsSourceSpec(name="m", src_dir=str(mcts))],
+                raw_ab_sources=[], total_rows=10, mcts_rows=10, ab_rows=0, require_clean_git=False,
+            )
+            with self.assertRaises(ValueError):
+                bod.validate_build_config(cfg_tmp_in, repo_root=REPO_ROOT)
+
+            # R2-02: publish rollback restores ALL original shards + audit.json on mid-publish failure!
+            pub_out = tdp / "pub_out"
+            pub_out.mkdir()
+            orig0 = pub_out / "official_b_0000.npz"
+            orig1 = pub_out / "official_b_0001.npz"
+            orig_aud = pub_out / bod.AUDIT_FILENAME
+            orig0.write_bytes(b"orig-0")
+            orig1.write_bytes(b"orig-1")
+            orig_aud.write_text(json.dumps({"pass": True, "shard_sha256s": {"official_b_0000.npz": "a", "official_b_0001.npz": "b"}}), encoding="utf-8")
+
+            stg = tdp / "stg"
+            stg.mkdir()
+            (stg / "official_b_0000.npz").write_bytes(b"new-0")
+            (stg / "official_b_0001.npz").write_bytes(b"new-1")
+            shas = {
+                "official_b_0000.npz": prov.sha256_file(stg / "official_b_0000.npz"),
+                "official_b_0001.npz": prov.sha256_file(stg / "official_b_0001.npz"),
+            }
+            real_replace = bod.os.replace
+            calls = {"n": 0}
+
+            def _flaky_replace(src, dst):
+                # Allow backup moves (into .backup_pub_*) to succeed, fail on 2nd publish move into pub_out!
+                if Path(dst).parent == pub_out:
+                    calls["n"] += 1
+                    if calls["n"] == 2:
+                        raise OSError("simulated ENOSPC")
+                return real_replace(src, dst)
+
+            from unittest import mock
+            with mock.patch.object(bod.os, "replace", side_effect=_flaky_replace):
+                with self.assertRaises(OSError):
+                    bod._publish_staged_with_rollback(
+                        stg, pub_out, build_id="testfail", shard_prefix="official_b",
+                        expected_shas=shas, audit_payload={"pass": True}, manifest_payload={}, overwrite=True,
+                    )
+            self.assertEqual(orig0.read_bytes(), b"orig-0")
+            self.assertEqual(orig1.read_bytes(), b"orig-1")
+            self.assertTrue(orig_aud.is_file())
+
+            # R2-05 restored assertions: formula drift, single vs multi override, drifted MCTS manifest, 0% source drop, concurrent lock
+            cfg_drift = bod.OfficialBuildConfig(
+                output_dir=str(tdp / "out_d"),
+                teacher_sources=[bod.TeacherSourceSpec(name="t", src_dir=str(tea), mode="evalraw_npz")],
+                raw_mcts_sources=[bod.RawMctsSourceSpec(name="m", src_dir=str(mcts))],
+                raw_ab_sources=[bod.RawAbSourceSpec(name="a", src_dir=str(ab))],
+                total_rows=100, mcts_rows=50, ab_rows=50, kd_alpha=0.60, require_clean_git=False,
+            )
+            with self.assertRaises(bod.DatasetAuditError):
+                bod.validate_build_config(cfg_drift, repo_root=REPO_ROOT)
+            cfg_drift.allow_preset_override = True
+            bod.validate_build_config(cfg_drift, repo_root=REPO_ROOT)
+            cfg_drift.ab_cp_temp = 260.0
+            with self.assertRaises(bod.DatasetAuditError):
+                bod.validate_build_config(cfg_drift, repo_root=REPO_ROOT)
+
+            (mcts / prov.MANIFEST_FILENAME).write_text(
+                json.dumps({"kind": "mcts_selfplay", "params": {"cheapSearchProb": 0.50, "maxMovesPerGame": 110}}),
+                encoding="utf-8",
+            )
+            cfg_src = bod.OfficialBuildConfig(
+                output_dir=str(tdp / "out_s"),
+                teacher_sources=[bod.TeacherSourceSpec(name="t", src_dir=str(tea), mode="evalraw_npz")],
+                raw_mcts_sources=[bod.RawMctsSourceSpec(name="m", src_dir=str(mcts))],
+                raw_ab_sources=[], total_rows=50, mcts_rows=50, ab_rows=0,
+                require_source_manifests=True, require_clean_git=False,
+            )
+            with self.assertRaises(bod.DatasetAuditError):
+                bod.validate_build_config(cfg_src, repo_root=REPO_ROOT)
+
+            res_drop = bod.audit_dataset_from_disk(
+                tdp / "empty_dir", expected_total_rows=100,
+                ab_per_source_kept={"ab_v9offb": 100, "ab_w1": 0}, min_source_frac=0.01,
+            )
+            self.assertFalse(res_drop["pass"])
+            self.assertTrue(any("ab_w1" in v for v in res_drop["violations"]))
+
+            locked_dir = tdp / "locked_out"
+            with bod._build_lock(locked_dir):
+                with self.assertRaises(bod.DatasetAuditError):
+                    with bod._build_lock(locked_dir):
+                        pass
 
 
 if __name__ == "__main__":
