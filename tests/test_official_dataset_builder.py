@@ -435,11 +435,21 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
                 )
             self.assertIn("cannot unambiguously match", str(ctx2.exception))
 
-            # R2-01: Boardless teacher WITHOUT manifest fails closed; WITH standard blend_teacher_npz manifest verifies SHA-256!
+            # R2-01 / R3-01 / R3-02: Boardless teacher WITHOUT manifest fails closed; post_hoc_unverified manifest fails closed;
+            # string "false" for allow_unverified_legacy_teacher fails closed; ONLY generated_during_inference passes!
+            import blend_teacher_npz as btn
+
             tea_boardless = tdp / "tea_boardless"
             tea_boardless.mkdir()
             tb_file = tea_boardless / "shard_0000.npz"
-            np.savez_compressed(tb_file, teacher_val=np.array([[0.6, 0.2, 0.2]], dtype=np.float32), teacher_pol=p.reshape(1, 225))
+            np.savez_compressed(tb_file, teacher_wld=np.array([[0.6, 0.2, 0.2]], dtype=np.float32), teacher_pol=p.reshape(1, 225))
+
+            with self.assertRaises(ValueError):
+                bod.TeacherSourceSpec(
+                    name="bl", src_dir=str(src_dir), teacher_dir=str(tea_boardless),
+                    mode="paired_teacher", allow_unverified_legacy_teacher="false",
+                )
+
             cfg_no_man = bod.OfficialBuildConfig(
                 output_dir=str(tdp / "out_bl"),
                 teacher_sources=[
@@ -453,19 +463,18 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
                 bod._phase1_index_teachers(cfg_no_man, work2, inv_perms)
             self.assertIn("lacks embedded binaryInputNCHWPacked", str(ctx_bl.exception))
 
-            # Standard blend_teacher_npz manifest (input_file/cache_file/input_sha256/cache_sha256) passes when matching, rejects when src shuffled!
+            # R3-01: real write_teacher_manifest() default provenance="post_hoc_unverified" MUST be rejected!
             man_path = tea_boardless / "manifest.json"
-            man_path.write_text(
-                json.dumps({
-                    "shards": [{
-                        "input_file": "shard_0000.npz",
-                        "cache_file": "shard_0000.npz",
-                        "input_sha256": prov.sha256_file(src_dir / "shard_0000.npz"),
-                        "cache_sha256": prov.sha256_file(tb_file),
-                        "num_rows": 1,
-                    }]
-                }),
-                encoding="utf-8",
+            btn.write_teacher_manifest(str(man_path), [(str(tb_file), str(src_dir / "shard_0000.npz"))])
+            with self.assertRaises(bod.DatasetAuditError) as ctx_posthoc:
+                bod._phase1_index_teachers(cfg_no_man, work2, inv_perms)
+            self.assertIn("generated_during_inference", str(ctx_posthoc.exception))
+
+            # Explicit provenance="generated_during_inference" with matching SHA-256 + rows passes!
+            btn.write_teacher_manifest(
+                str(man_path),
+                [(str(tb_file), str(src_dir / "shard_0000.npz"))],
+                provenance="generated_during_inference",
             )
             res_p1 = bod._phase1_index_teachers(cfg_no_man, work2, inv_perms)
             self.assertEqual(res_p1["total_indexed"], 1)
@@ -631,6 +640,52 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
             self.assertEqual(orig0.read_bytes(), b"orig-0")
             self.assertEqual(orig1.read_bytes(), b"orig-1")
             self.assertTrue(orig_aud.is_file())
+
+            # R3-03: Persistent target error on official_b_0001.npz during BOTH publish AND rollback MUST preserve backup dir!
+            def _persistent_fail_replace(src, dst):
+                if Path(dst) == orig1:
+                    raise OSError("persistent target EIO")
+                return real_replace(src, dst)
+
+            with mock.patch.object(bod.os, "replace", side_effect=_persistent_fail_replace):
+                with self.assertRaises(OSError):
+                    bod._publish_staged_with_rollback(
+                        stg, pub_out, build_id="persistfail", shard_prefix="official_b",
+                        expected_shas=shas, audit_payload={"pass": True}, manifest_payload={}, overwrite=True,
+                    )
+            preserved_bak = pub_out.parent / ".backup_pub_persistfail" / "official_b_0001.npz"
+            self.assertTrue(preserved_bak.is_file())
+            self.assertEqual(preserved_bak.read_bytes(), b"orig-1")
+            # Restore manually so subsequent checks see clean pub_out
+            bod.os.replace(preserved_bak, orig1)
+
+            # R3-04: Missing staged shard vs expected_shas MUST abort BEFORE touching out_dir!
+            shas_missing = dict(shas)
+            shas_missing["official_b_0002.npz"] = "deadbeef"
+            with self.assertRaises(bod.DatasetAuditError):
+                bod._publish_staged_with_rollback(
+                    stg, pub_out, build_id="missing_stg", shard_prefix="official_b",
+                    expected_shas=shas_missing, audit_payload={"pass": True}, manifest_payload={}, overwrite=True,
+                )
+            self.assertEqual(orig0.read_bytes(), b"orig-0")
+            self.assertEqual(orig1.read_bytes(), b"orig-1")
+
+            # R3-02: YAML string "false" for teacher_sources[].allow_unverified_legacy_teacher MUST raise ValueError!
+            bad_tea_yaml = tdp / "bad_tea_bool.yaml"
+            bad_tea_yaml.write_text(
+                yaml.safe_dump({
+                    "output_dir": str(tdp / "out_tb"),
+                    "teacher_sources": [{
+                        "name": "t", "src_dir": str(tea), "teacher_dir": str(tea),
+                        "mode": "paired_teacher", "allow_unverified_legacy_teacher": "false",
+                    }],
+                    "raw_mcts_sources": [{"name": "m", "src_dir": str(mcts)}],
+                    "raw_ab_sources": [{"name": "a", "src_dir": str(ab)}],
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                bod.load_build_config(bad_tea_yaml, repo_root=REPO_ROOT)
 
             # R2-05 restored assertions: formula drift, single vs multi override, drifted MCTS manifest, 0% source drop, concurrent lock
             cfg_drift = bod.OfficialBuildConfig(

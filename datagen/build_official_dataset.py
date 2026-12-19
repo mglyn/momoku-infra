@@ -155,6 +155,15 @@ class DatasetAuditError(RuntimeError):
     """Raised when a fail-closed dataset build or reload-from-disk audit invariant fails."""
 
 
+def _strict_bool_value(key: str, val: Any) -> bool:
+    """Reject stringified booleans like 'false' which Python bool() would turn into True."""
+    if not isinstance(val, bool):
+        raise ValueError(
+            f"Config key {key!r} must be a YAML boolean (true/false), got {type(val).__name__} ({val!r})."
+        )
+    return val
+
+
 @dataclass
 class TeacherSourceSpec:
     name: str
@@ -163,6 +172,11 @@ class TeacherSourceSpec:
     teacher_dir: str = ""
     teacher_manifest: str = ""
     allow_unverified_legacy_teacher: bool = False
+
+    def __post_init__(self) -> None:
+        self.allow_unverified_legacy_teacher = _strict_bool_value(
+            "allow_unverified_legacy_teacher", self.allow_unverified_legacy_teacher
+        )
 
 
 @dataclass
@@ -536,6 +550,7 @@ def _pair_teacher_files(ts: TeacherSourceSpec) -> list[tuple[str, str, dict[str,
             mdata = json.loads(tea_manifest.read_text(encoding="utf-8"))
         except Exception as exc:
             raise DatasetAuditError(f"Unreadable teacher manifest {tea_manifest}: {exc}") from exc
+        manifest_provenance = str(mdata.get("provenance") or "") if isinstance(mdata, dict) else ""
         shards_entry = mdata.get("shards") if isinstance(mdata, dict) else None
         if not isinstance(shards_entry, list) or not shards_entry:
             raise DatasetAuditError(
@@ -552,11 +567,13 @@ def _pair_teacher_files(ts: TeacherSourceSpec) -> list[tuple[str, str, dict[str,
                 raise DatasetAuditError(
                     f"Teacher manifest {tea_manifest} entry missing input_file/cache_file: {item!r}"
                 )
+            rows_val = item["rows"] if "rows" in item else item.get("num_rows")
             manifest_map[os.path.basename(str(in_name))] = {
                 "cache_file": os.path.basename(str(ca_name)),
                 "input_sha256": str(in_sha),
                 "cache_sha256": str(ca_sha),
-                "num_rows": item.get("num_rows"),
+                "rows": rows_val,
+                "provenance": manifest_provenance,
             }
 
     tea_by_base = {os.path.basename(tf): tf for tf in tea_files}
@@ -856,10 +873,24 @@ def _phase1_index_teachers(cfg: OfficialBuildConfig, work_dir: Path, inv_perms: 
                                     f"{os.path.basename(sf)} and {os.path.basename(tf)}!"
                                 )
                         elif manifest_meta is not None:
-                            exp_rows = manifest_meta.get("num_rows")
-                            if exp_rows is not None and int(exp_rows) != len(bn):
+                            exp_rows = manifest_meta.get("rows")
+                            if exp_rows is None:
                                 raise DatasetAuditError(
-                                    f"Teacher source {ts.name!r}: manifest num_rows={exp_rows} != actual {len(bn)} for {os.path.basename(sf)}"
+                                    f"Teacher source {ts.name!r}: manifest entry for {os.path.basename(sf)} "
+                                    "is missing required 'rows' count."
+                                )
+                            if int(exp_rows) != len(bn):
+                                raise DatasetAuditError(
+                                    f"Teacher source {ts.name!r}: manifest rows={exp_rows} != actual {len(bn)} "
+                                    f"for {os.path.basename(sf)}"
+                                )
+                            prov_val = manifest_meta.get("provenance", "")
+                            if prov_val != "generated_during_inference" and not ts.allow_unverified_legacy_teacher:
+                                raise DatasetAuditError(
+                                    f"Teacher source {ts.name!r}: teacher manifest provenance={prov_val!r} "
+                                    "(expected 'generated_during_inference'). Post-hoc manifests cannot authenticate "
+                                    "row alignment without embedded binaryInputNCHWPacked unless "
+                                    "allow_unverified_legacy_teacher=true is explicitly set."
                                 )
                         elif not ts.allow_unverified_legacy_teacher:
                             raise DatasetAuditError(
@@ -1689,13 +1720,24 @@ def _publish_staged_with_rollback(
     pub_stage.mkdir(parents=True, exist_ok=False)
     moved_in: list[Path] = []
     backed_up: list[tuple[Path, Path]] = []
+    publish_ok = False
+    rollback_failed: list[tuple[str, str]] = []
     try:
-        # 1. Materialize all new shards + audit/manifest on the TARGET filesystem first (catches cross-FS ENOSPC safely!)
+        # 1. Verify exact expected shard set BEFORE touching out_dir, then materialize on TARGET filesystem
+        stage_npzs = sorted(stage_out_dir.glob("*.npz"))
+        stage_npz_names = {p.name for p in stage_npzs}
+        expected_names = set(expected_shas.keys())
+        if stage_npz_names != expected_names:
+            missing = sorted(expected_names - stage_npz_names)
+            extra = sorted(stage_npz_names - expected_names)
+            raise DatasetAuditError(
+                f"Staged shard set differs from expected_shas before publish: missing={missing[:4]}, extra={extra[:4]}"
+            )
         staged_names: list[str] = []
-        for src_npz in sorted(stage_out_dir.glob("*.npz")):
+        for src_npz in stage_npzs:
             dst_stage = pub_stage / src_npz.name
             shutil.copy2(str(src_npz), str(dst_stage))
-            if prov.sha256_file(dst_stage) != expected_shas.get(src_npz.name):
+            if prov.sha256_file(dst_stage) != expected_shas[src_npz.name]:
                 raise DatasetAuditError(f"Target-FS staging SHA-256 mismatch for {src_npz.name}")
             staged_names.append(src_npz.name)
 
@@ -1722,6 +1764,7 @@ def _publish_staged_with_rollback(
             dst = out_dir / name
             os.replace(pub_stage / name, dst)
             moved_in.append(dst)
+        publish_ok = True
     except BaseException:
         # Roll back: remove partially published new files and restore original backed-up files!
         for p in reversed(moved_in):
@@ -1734,12 +1777,19 @@ def _publish_staged_with_rollback(
             try:
                 if bak_p.exists():
                     os.replace(bak_p, orig_p)
-            except OSError:
-                pass
+            except OSError as exc:
+                rollback_failed.append((orig_p.name, str(exc)))
+        if rollback_failed:
+            print(
+                f"ERROR [DATASET]: Publish rollback failed for {rollback_failed}; "
+                f"unrecovered backups preserved in {pub_backup}",
+                file=sys.stderr,
+            )
         raise
     finally:
         shutil.rmtree(pub_stage, ignore_errors=True)
-        shutil.rmtree(pub_backup, ignore_errors=True)
+        if publish_ok or not rollback_failed:
+            shutil.rmtree(pub_backup, ignore_errors=True)
 
 
 def run_build(cfg: OfficialBuildConfig, *, repo_root: Path | None = None) -> dict[str, Any]:
@@ -1839,12 +1889,7 @@ def run_build(cfg: OfficialBuildConfig, *, repo_root: Path | None = None) -> dic
 def _strict_bool(raw: Mapping[str, Any], key: str, default: bool) -> bool:
     if key not in raw:
         return default
-    val = raw[key]
-    if not isinstance(val, bool):
-        raise ValueError(
-            f"Config key {key!r} must be a YAML boolean (true/false), got {type(val).__name__} ({val!r})."
-        )
-    return val
+    return _strict_bool_value(key, raw[key])
 
 
 def load_build_config(path: str | Path, *, repo_root: Path | None = None) -> OfficialBuildConfig:
