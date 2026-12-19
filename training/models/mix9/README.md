@@ -1,9 +1,11 @@
 # Mix9s → Mix9sVQ · 15×15 Freestyle (RTX 5090 / 5090 D v2 Only)
 
-This package supplies the optimized directional tower, fail-fast preflight
-guardrails, and canonical `BS=4096` two-stage training recipe for **single-GPU
-NVIDIA RTX 5090 (32 GiB)** and **RTX 5090 D v2 (24 GiB)** hosts on Linux/WSL2.
-Legacy multi-GPU DDP and non-5090 GPU training recipes are no longer maintained.
+This package supplies the optimized directional tower, Full-Step CUDA Graph
+runner, fail-fast preflight/parity/dataset-audit guardrails, and verified
+two-stage training recipe (**Stage 1 `BS=2048 × 400k` → Stage 2 `BS=8192 × 40k`**)
+for **single-GPU NVIDIA RTX 5090 (32 GiB)** and **RTX 5090 D v2 (24 GiB)**
+hosts on Linux/WSL2. Legacy multi-GPU DDP and non-5090 GPU training recipes are
+no longer maintained.
 
 For quick experiments on the exported v7 incumbent, see the
 [fixed-feature training and head isolation checks](../../../docs/MIX9_FIXED.md).
@@ -19,9 +21,15 @@ Nsight Systems (`nsys`) and `cProfile` profiling on RTX 5090 / 5090 D v2 (`torch
 5. **SM80+ CUDA PTX `mma.m16n8k16 + cp.async` Flash-VQ (`flash_vq.py`)**: Top-8 exact FP32 epilogue (`0 / 85,000` mismatches vs exact FP32) at **`4.04 ms/call`** vs `7.21 ms/call` chunked Triton 3.8 (auto-falls back to chunked Triton VQ if `nvcc` is unavailable; zero `pykeops`).
 6. **Host Python Loop Wins (A/B/C)**: caches `_all_trained_parameters()`, fast-paths contiguous grad layout checks in `MultiTensorAdamW`, and merges `Mix9sNet.forward` into one Dynamo resume graph.
 
-Together these push steady-state throughput to **`48–57 it/s` (`198k–232k samples/s`) in Stage 1** and **`31–35 it/s` (`127k–145k samples/s`) in Stage 2** — **`~24–25 min` total** for a full `v7`-exposure `48k + 14k` run on 1× RTX 5090 or 1× RTX 5090 D v2. See [docs/LINE_FUSION.md](../../../docs/LINE_FUSION.md) and [docs/GPU_OPT_PLAYBOOK.md](../../../docs/GPU_OPT_PLAYBOOK.md).
+Together with **Full-Step CUDA Graph** (`FullStepGraphRunner`, capturing batch gather + forward + loss + backward + grad-clip + AdamW + EMA inside one graph per step), steady-state throughput reaches **`~175 it/s` (`~359k samples/s`) in Stage 1 (`BS=2048`)** and **`~47 it/s` (`~387k samples/s`) in Stage 2 (`BS=8192`)** — **`~52 min` total** for the full verified `400k + 40k` schedule on 1× RTX 5090. See [docs/LINE_FUSION.md](../../../docs/LINE_FUSION.md) and [docs/GPU_OPT_PLAYBOOK.md](../../../docs/GPU_OPT_PLAYBOOK.md).
 
-## End-to-End Throughput (Verified @ `BS=4096`, `torch 2.14.0+cu132`, Full `48k + 14k` v7 Exposure)
+## End-to-End Throughput (Verified on RTX 5090 / 5090 D v2, `torch 2.14.0+cu132`)
+
+Current default production schedule (`FullStepGraphRunner` + `gpu_katago_tensor` + `Flash-VQ`):
+- **Stage 1 (`mix9s`, `BS=2048`, `400k` steps)**: `~175.7 it/s` (`~360k samples/s`, `~38 min`)
+- **Stage 2 (`mix9svq`, `BS=8192`, `40k` steps, `rotation_trick=false`)**: `~47.2 it/s` (`~387k samples/s`, `~14 min`)
+
+Historical `BS=4096` kernel-optimization comparison (`48k + 14k` v7 exposure):
 
 | Stage & Config | Host | `it/s` | `samples/s` | Speedup | Full Wall Time | Key Optimizations |
 |---|---|---:|---:|---:|---:|---|
@@ -49,11 +57,11 @@ run the GPU parity gate:
 ```
 
 It validates Triton ops (`gather_rows`, `gather_rows_dchw`, `gather_mean4_chw`, `atol=0` forward),
-chunked Triton VQ (`85,000 × 64` vs exact FP32 KeOps: `0 / 85,000` mismatches), and runs 5 consecutive
-`BS=4096` optimizer+EMA steps for both Stage 1 (`Mix9sNet` vs unmodified dense 2D `Mapping`) and
-Stage 2 (`Mix9sVQ` vs unmodified dense-expand/unique/rotate + exact FP32 KeOps), then writes a
-code-fingerprinted stamp to `training/trainer/.mix9_parity_ok.json`. Pass `--require-parity` (or
-`MOMOKU_REQUIRE_PARITY=1`) to `train` to hard-block runs whenever the stamp is missing or stale.
+Flash-VQ / chunked Triton VQ (`85,003 × 64` vs exact FP32: `0 / 85,003` mismatches), and runs 5 consecutive
+optimizer+EMA steps matching the default production stage batch sizes (**Stage 1 `BS=2048`** `Mix9sNet` vs unmodified dense 2D `Mapping`, and
+**Stage 2 `BS=8192`** `Mix9sVQ` with `rotation_trick=False` vs unmodified eager reference), then writes a
+code-fingerprinted per-stage stamp to `training/trainer/.mix9_parity_ok.json`. Pass `--require-parity` (or
+`MOMOKU_REQUIRE_PARITY=1`) to `train` to hard-block runs whenever the stamp is missing, stale, or mismatched in stage batch sizes (and pass `--rotation-trick` to `verify-parity` when testing the rotation-trick path).
 
 ## Fail-Fast Efficiency & Hardware Guardrails (`preflight.py`)
 
@@ -66,18 +74,18 @@ and immediately abort with a non-zero exit code on any misconfiguration:
   `NUM_PROCESSES=1`, and VRAM matching `--profile` (`5090`: 28–36 GiB,
   `5090dv2`: 20–28 GiB). Rejects SM120 Triton VQ (`accelerated_search=true`) on
   PyTorch `< 2.8`.
-* **Anti-Bubble Throughput**: Requires `batch_size >= 4096`,
-  `DYNAMO_BACKEND=inductor`, `STAGE1_DYNAMO_MODE=reduce-overhead`,
-  `STAGE2_DYNAMO_MODE=reduce-overhead`, `MOMOKU_FUSE_LINES=1`, and rejects the
-  silent no-op `MOMOKU_GRAPH_LINES=1` when `batch_size != 1024`.
-* **Data Pipeline & Linux `MemFree`**: Requires `num_worker == 0` for
-  `batched_katago_numpy`, `data_pipeline.adaptation == manual`,
-  `decoded_cache_bytes >= 8GiB`, `decode_workers >= 4`, `pin_memory == true`,
-  `cuda_prefetch_batches >= 1`, `apply_symmetry == true` on train (`false` on
-  val), zero train/val overlap, zero holdout (`stc_tune_256`/`ltc_validate_256`)
-  references, and checks `/proc/meminfo` `MemFree >= decoded_cache_bytes + 2 GiB`
-  (with a clear `sync && echo 3 > /proc/sys/vm/drop_caches` hint when Linux page
-  cache would trigger `PipelineCapacityError`).
+* **Anti-Bubble Throughput**: Requires `batch_size >= 2048` (Stage 1) and
+  `batch_size >= 4096` (Stage 2), `DYNAMO_BACKEND=inductor`,
+  `STAGE1_DYNAMO_MODE=reduce-overhead`, `STAGE2_DYNAMO_MODE=reduce-overhead`,
+  `MOMOKU_FUSE_LINES=1`, and rejects the unsafe legacy `MOMOKU_FUSE_LINES=0` +
+  `MOMOKU_GRAPH_LINES=1` combination on `torch >= 2.10`.
+* **Dataset Audit & Data Pipeline**: With `--require-dataset-audit` (or
+  `MOMOKU_REQUIRE_DATASET_AUDIT=1`), verifies `audit.json` (`pass == true`) and
+  recomputes on-disk SHA-256 of every `.npz` shard before training. Rejects
+  ancestor-descendant train/val directory overlap and holdout references
+  (`stc_tune_256`/`ltc_validate_256`). Requires `num_worker == 0` for
+  `gpu_katago_tensor` / `batched_katago_numpy`, `apply_symmetry == true` on
+  train (`false` on val), and checks Linux `MemFree` for `batched_katago_numpy`.
 * **Controlled Ablations**: Pass `--allow-inefficient` (or
   `MOMOKU_ALLOW_INEFFICIENT=1`) ONLY when intentionally profiling slower settings
   (e.g., `BS=1024` baselines). Safety/correctness errors (`num_worker != 0`,
@@ -98,32 +106,37 @@ bash scripts/pipeline.sh doctor
 
 ## Train and export
 
-Data roots may use either the v7 layout (`mcts_v5`, `mcts_inc`, `ab_w1`, `ab_w2`
-+ `vdata_mcts`, `vdata_ab`), a simple `train/` + `val/` layout, or explicit
-`--train-dirs` / `--val-dirs`. `--trainer` defaults to `training/trainer/`.
+Data roots may use a flat audited dataset directory from `datagen/build_dataset.py`
+(passing external `--val-dirs` and `--require-dataset-audit`), a `train/` + `val/`
+layout, the legacy v7 layout, or explicit `--train-dirs` / `--val-dirs`.
+`--trainer` defaults to `training/trainer/`.
 
 ```bash
-export DATA=/path/to/dataset
+export DATA=/path/to/audited_dataset
 export RUN="$HOME/momoku-runs"
 
 # Dedicated RTX 5090 (32 GiB, unified Python 3.12 + torch==2.14.0+cu132)
 bash scripts/pipeline.sh parity 5090
-bash scripts/pipeline.sh train 5090 "$DATA" "$RUN/5090-full" full
+bash scripts/pipeline.sh train 5090 "$DATA" "$RUN/5090-full" full \
+  --val-dirs /path/to/vdata_mcts /path/to/vdata_ab --require-dataset-audit
 
 # Shared RTX 5090 D v2 (24 GiB, canhazgpu, unified Python 3.12 + torch==2.14.0+cu132)
 gpu run -g 1 -n mix9-parity -- bash scripts/pipeline.sh parity 5090dv2
-gpu run -g 1 -n mix9-full   -- bash scripts/pipeline.sh train 5090dv2 "$DATA" "$RUN/dv2-full" full
+gpu run -g 1 -n mix9-full   -- bash scripts/pipeline.sh train 5090dv2 "$DATA" "$RUN/dv2-full" full \
+  --val-dirs /path/to/vdata_mcts /path/to/vdata_ab --require-dataset-audit
 ```
 
 | Profile | GPU & VRAM | LineTable | Inductor Mode | VQ Backend | Host Cache (`decoded_cache_bytes`) |
 |---|---|---|---|---|---|
-| `5090` | RTX 5090 (32 GiB) | `graph-fused` (`Inductor CUDAGraphTrees`) | `reduce-overhead` | `flash` (SM80+ PTX, Triton fallback) | `36GiB` (`48GiB` budget, 8 workers) |
-| `5090dv2` | RTX 5090 D v2 (24 GiB) | `graph-fused` (`Inductor CUDAGraphTrees`) | `reduce-overhead` | `flash` (SM80+ PTX, Triton fallback) | `9GiB` (`20GiB` budget, 6 workers) |
+| `5090` | RTX 5090 (32 GiB) | `graph-fused` (`FullStepGraphRunner` + Inductor) | `reduce-overhead` | `flash` (SM80+ PTX, Triton fallback) | `36GiB` (`48GiB` budget, 8 workers) |
+| `5090dv2` | RTX 5090 D v2 (24 GiB) | `graph-fused` (`FullStepGraphRunner` + Inductor) | `reduce-overhead` | `flash` (SM80+ PTX, Triton fallback) | `9GiB` (`20GiB` budget, 6 workers) |
 
-| Mode (`BS=4096`) | S1 steps | S2 steps | Sample exposure | Purpose |
-|---|---:|---:|---:|---|
-| `pilot` | 128 | 64 | 0.52M / 0.26M | Fast end-to-end smoke test (EMA handoff + export only) |
-| `full` (default) | 48,000 | 14,000 | 196.61M / 57.34M | Full-convergence production training (~24–25 min on 5090 / 5090 D v2) |
+| Mode (Default `S1 BS=2048` / `S2 BS=8192`) | S1 steps | S2 steps | Default Schedule | Purpose |
+|---|---:|---:|---|---|
+| `pilot` | 128 | 64 | `lr=1e-3`, `step`, `ema=0.9999`, `rot=false` | Fast end-to-end smoke test (mid-run val + EMA handoff + export) |
+| `full` (default) | 400,000 | 40,000 | `lr=1e-3`, `step(10k/2k, ×0.9)`, `ema=0.9999`, `vq_ema=0.995`, `rot=false` | Full-convergence production training (~52 min on 1× RTX 5090) |
+
+Override individual flags (`--s1-batch-size`, `--s2-batch-size`, `--s1-lr`, `--s2-lr`, `--ema-decay`, `--vq-ema-decay`, `--lr-scheduler`, `--rotation-trick`, `--s1-iterations`, `--s2-iterations`) for single-variable ablations.
 
 The run directory contains `recipe.json`, `stage1.yaml`, `stage2.yaml`,
 `mix9s/`, `mix9svq/`, `model.bin.lz4` and `model.sha256`. To resume Stage 2,
