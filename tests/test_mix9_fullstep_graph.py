@@ -330,6 +330,16 @@ class Mix9FullStepCpuTests(unittest.TestCase):
                 self.assertIs(lib, fake_lib)
                 mock_cdll.assert_called_once_with(str(so_path))
                 mock_nvcc.assert_not_called()
+
+                # Also verify lazy Path.home() / PermissionError graceful fallback without raising
+                flash_vq._LIB_CACHE.clear()
+                with (
+                    patch.dict(os.environ, {}, clear=False),
+                    patch("torch.cuda.get_device_capability", return_value=(12, 0)),
+                    patch("pathlib.Path.home", side_effect=RuntimeError("no home")),
+                ):
+                    os.environ.pop("MOMOKU_FLASH_VQ_CACHE", None)
+                    self.assertIsNone(flash_vq._get_lib(torch.device("cuda", 0)))
             finally:
                 flash_vq._LIB_CACHE.clear()
                 flash_vq._LIB_CACHE.update(orig_cache)

@@ -1547,9 +1547,10 @@ def _phase3_and_4_blend_and_write(
                 del a_arr, a_keys, t_idx
 
             del tea_arr, tea_keys, tea_map, tea_wld, tea_pol
-            (work_dir / f"tea_b{b:02d}.bin").unlink(missing_ok=True)
-            (work_dir / f"raw_mcts_b{b:02d}.bin").unlink(missing_ok=True)
-            (work_dir / f"raw_ab_b{b:02d}.bin").unlink(missing_ok=True)
+            if not cfg.keep_temp:
+                (work_dir / f"tea_b{b:02d}.bin").unlink(missing_ok=True)
+                (work_dir / f"raw_mcts_b{b:02d}.bin").unlink(missing_ok=True)
+                (work_dir / f"raw_ab_b{b:02d}.bin").unlink(missing_ok=True)
             gc.collect()
     finally:
         for fh in shard_fhs:
@@ -1862,6 +1863,7 @@ def _publish_staged_with_rollback(
     audit_payload: dict[str, Any],
     manifest_payload: dict[str, Any],
     overwrite: bool,
+    allow_hardlink: bool = True,
 ) -> None:
     """Stage onto the target filesystem, verify SHA-256, and commit with full rollback on failure."""
     pub_stage = out_dir.parent / f".stage_pub_{build_id}"
@@ -1887,12 +1889,13 @@ def _publish_staged_with_rollback(
         for src_npz in stage_npzs:
             dst_stage = pub_stage / src_npz.name
             linked = False
-            try:
-                if src_npz.stat().st_dev == pub_stage_dev:
-                    os.link(str(src_npz), str(dst_stage))
-                    linked = True
-            except OSError:
-                linked = False
+            if allow_hardlink:
+                try:
+                    if src_npz.stat().st_dev == pub_stage_dev:
+                        os.link(str(src_npz), str(dst_stage))
+                        linked = True
+                except OSError:
+                    linked = False
             if not linked:
                 shutil.copy2(str(src_npz), str(dst_stage))
             if sha256_file(dst_stage) != expected_shas[src_npz.name]:
@@ -2029,6 +2032,7 @@ def run_build(cfg: DatasetBuildConfig) -> dict[str, Any]:
                 audit_payload=audit,
                 manifest_payload=manifest,
                 overwrite=cfg.overwrite,
+                allow_hardlink=not cfg.keep_temp,
             )
         finally:
             if not cfg.keep_temp:
