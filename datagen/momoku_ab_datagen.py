@@ -723,7 +723,11 @@ def worker_loop(
         stats_queue.put(("done", wid, total_games, total_plies))
 
 
-def main():
+def _default_workers() -> int:
+    return min(16, max(1, (os.cpu_count() or 4) // 2))
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Multi-worker Momoku Alpha-Beta selfplay datagen")
     ap.add_argument("--engine", required=True)
     ap.add_argument("--openings-dir", required=True)
@@ -733,7 +737,7 @@ def main():
     ap.add_argument("--allow-classical", action="store_true", default=False, help="Explicitly permit classical/unweighted eval")
     ap.add_argument("--output-dir", required=True)
     ap.add_argument("--overwrite", action="store_true", default=False, help="Remove existing shards in output-dir before running")
-    ap.add_argument("--workers", type=int, default=60)
+    ap.add_argument("--workers", type=int, default=_default_workers())
     ap.add_argument("--frac-off-vs-off", type=float, default=0.55)
     ap.add_argument("--frac-off-vs-cand", type=float, default=0.35)
     ap.add_argument("--nodes", type=int, default=50000)
@@ -743,17 +747,21 @@ def main():
     ap.add_argument("--perturb-max-ply", type=int, default=28)
     ap.add_argument("--perturb-topk", type=int, default=4)
     ap.add_argument("--perturb-max-top1", type=float, default=0.80)
-    ap.add_argument("--draw-min-ply", type=int, default=65)
-    ap.add_argument("--draw-consec", type=int, default=6)
-    ap.add_argument("--draw-max-cp", type=int, default=25)
-    ap.add_argument("--draw-max-ply", type=int, default=95)
-    ap.add_argument("--draw-grace-max-ply", type=int, default=125)
+    ap.add_argument("--draw-min-ply", type=int, default=100)
+    ap.add_argument("--draw-consec", type=int, default=8)
+    ap.add_argument("--draw-max-cp", type=int, default=20)
+    ap.add_argument("--draw-max-ply", type=int, default=150)
+    ap.add_argument("--draw-grace-max-ply", type=int, default=185)
     ap.add_argument("--shard-games", type=int, default=500)
     ap.add_argument("--max-consec-errors", type=int, default=5)
     ap.add_argument("--stop-epoch", type=float, default=0.0, help="Unix timestamp to stop cleanly (0=run forever)")
     ap.add_argument("--max-plies", type=int, default=0, help="Optional global search-ply cap (0=unlimited)")
     ap.add_argument("--seed", type=int, default=20261215)
-    args = ap.parse_args()
+    return ap
+
+
+def main(argv=None):
+    args = build_arg_parser().parse_args(argv)
 
     if args.workers <= 0:
         raise ValueError(f"--workers must be > 0, got {args.workers}")
