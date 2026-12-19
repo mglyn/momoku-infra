@@ -753,6 +753,101 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
                     with bod._build_lock(locked_dir):
                         pass
 
+    def test_vectorized_policy_quantization_bit_exact_and_direct_ab_stream_100pct_hit(self):
+        from datagen.label_teacher_stream import load_ab_jsonl_gz_boards_3ch
+
+        # 1. Bit-exact parity between vectorized batch quantizer and scalar clean_npz quantizer
+        rng = np.random.default_rng(20261219)
+        n_rows = 512
+        pols = rng.random((n_rows, 225), dtype=np.float32)
+        occ = rng.random((n_rows, 225)) < 0.25
+        # Inject edge cases: exact ties, 1-legal-cell, sparse, all-zero, all-occupied, NaN, Inf, negative
+        pols[0] = 1.0
+        pols[1] = 0.0
+        pols[1, 17] = 1.0
+        occ[1, 17] = False
+        pols[2] = 0.0
+        occ[3] = True
+        pols[4, 10] = np.nan
+        pols[5, 20] = np.inf
+        pols[6, 30] = -1e-4
+        occ[6, 30] = True  # negative even on occupied cell must fail like scalar sanitize_policy_row
+        pols[7] = 0.0
+        pols[7, [0, 1, 2]] = np.float32(1.0 / 3.0)
+        occ[7, [0, 1, 2]] = False
+        pols[8] = 0.0
+        occ[8] = True
+        occ[8, 112] = False
+        pols[8, 112] = 1e-7
+
+        q_batch, ok_batch = bod.quantize_policy_largest_remainder_batch(pols, occ, 30000)
+        q_scalar = np.zeros_like(q_batch)
+        ok_scalar = np.zeros(n_rows, dtype=bool)
+        for i in range(n_rows):
+            q_i, ok_i = bod.quantize_policy_largest_remainder(pols[i], occ[i], 30000)
+            q_scalar[i] = q_i
+            ok_scalar[i] = ok_i
+        self.assertTrue(np.array_equal(ok_batch, ok_scalar))
+        self.assertTrue(np.array_equal(q_batch, q_scalar))
+
+        # 2. Direct AB .jsonl.gz -> load_ab_jsonl_gz_boards_3ch -> evalraw_npz -> build_dataset achieves 100% hit
+        #    and rejects out-of-bounds wraparound coordinates (15, 0) / (-1, 1)
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            ab_dir = tdp / "ab_raw"
+            ab_dir.mkdir()
+            tea_dir = tdp / "tea_ab"
+            tea_dir.mkdir()
+            games = []
+            for gi in range(6):
+                mvs = _make_strictly_non_terminal_moves(65, seed=9100 + gi)
+                op = 5
+                n_sc = len(mvs) - op
+                games.append({
+                    "v": 2, "op": op, "w": "B" if gi % 2 == 0 else "W", "end": "five",
+                    "mv": [f"{x},{y}" for x, y in mvs],
+                    "sc": [50 if k % 2 == 0 else -50 for k in range(n_sc)],
+                    "dp": [12] * n_sc, "pt": [0] * n_sc, "bd": [""] * n_sc,
+                })
+            # Inject an out-of-bounds wraparound coordinate game that MUST be ignored by both labeler & builder
+            games.append({
+                "v": 2, "op": 3, "w": "B", "end": "five",
+                "mv": ["7,7", "15,0", "8,8", "-1,1"],
+                "sc": [10], "dp": [10], "pt": [0], "bd": [""],
+            })
+            gz_path = ab_dir / "w00_s0000.jsonl.gz"
+            with gzip.open(gz_path, "wt", encoding="utf-8") as fh:
+                for g in games:
+                    fh.write(json.dumps(g) + "\n")
+
+            packed = load_ab_jsonl_gz_boards_3ch(gz_path)
+            n_u = len(packed)
+            self.assertGreater(n_u, 100)
+            unp = np.unpackbits(packed[:, 1:3, :], axis=2, bitorder="big")[:, :, :225]
+            occ_u = (unp[:, 0, :] | unp[:, 1, :]).astype(bool)
+            t_pol = (~occ_u).astype(np.float32)
+            t_pol /= t_pol.sum(axis=1, keepdims=True)
+            t_wld = np.tile(np.array([[0.45, 0.35, 0.20]], dtype=np.float32), (n_u, 1))
+            np.savez_compressed(
+                tea_dir / "w00_s0000.npz",
+                binaryInputNCHWPacked=packed,
+                teacher_wld=t_wld,
+                teacher_pol=t_pol.astype(np.float16),
+            )
+
+            cfg = bod.DatasetBuildConfig(
+                output_dir=str(tdp / "ds_ab_direct"),
+                teacher_sources=[bod.TeacherSourceSpec(name="tea_ab", src_dir=str(tea_dir), mode="evalraw_npz")],
+                raw_mcts_sources=[],
+                raw_ab_sources=[bod.RawAbSourceSpec(name="ab_main", src_dir=str(ab_dir))],
+                total_rows=100, mcts_rows=0, ab_rows=100, shard_size=25, num_buckets=4, seed=123,
+            )
+            man = bod.run_build(cfg)
+            self.assertTrue(man["audit_pass"])
+            self.assertEqual(man["ab"]["hit_rate"], 1.0)
+            self.assertEqual(man["phase2b_ab"]["games"], 6)
+            self.assertEqual(man["total_written"], 100)
+
 
 if __name__ == "__main__":
     unittest.main()

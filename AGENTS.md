@@ -97,9 +97,9 @@ bash scripts/pipeline.sh ab-datagen \
 
 ---
 
-### Stage 3 — Teacher Labeling (GPU)
+### Stage 3 — Streaming Teacher Labeling (GPU)
 
-`label-stream` (`datagen/label_teacher_stream.py`) consumes top-level `.npz` board shards (such as MCTS `tdata/*.npz`) via persistent 8-symmetry `katago evalraw -stdio`. Alpha-Beta `.jsonl.gz` shards from Stage 2 must first be converted to `.npz` via `relabel-ab` (`datagen/relabel_ab_to_npz.py`), after which those `.npz` shards can also be scored by `label-stream` if you want 8-symmetry `b24` `evalraw` teacher caches:
+`label-stream` (`datagen/label_teacher_stream.py`) natively consumes **both** MCTS `.npz` shards (`<mcts_out>/<model>/tdata`) **and** Alpha-Beta `.jsonl.gz` shards (`<ab_raw_out>`) via persistent 8-symmetry `katago evalraw -stdio` (~`32k evals/s` on 1× RTX 5090, 100% AB teacher hit rate, zero intermediate `relabel-ab` step needed):
 
 ```bash
 # 3a. MCTS .npz shards -> 8-sym b24 streaming teacher cache (.npz)
@@ -109,22 +109,15 @@ bash scripts/pipeline.sh label-stream \
   --in-dir /path/to/raw_mcts_out/<model_name>/tdata \
   --out-dir /path/to/teacher_mcts_out
 
-# 3b. Alpha-Beta .jsonl.gz shards -> KataGomo-labeled .npz (and optional 8-sym evalraw pass)
-bash scripts/pipeline.sh relabel-ab \
-  --katago "$KATAGOMO_DIR/build_fastcuda_sm_120a/katago" \
-  --model /path/to/teacher_b24.bin.gz \
-  --input-dirs /path/to/ab_raw_out \
-  --output-dir /path/to/ab_relabel_npz \
-  --exclude-json /path/to/momoku/bench/openings/stc_tune_256.json \
-                 /path/to/momoku/bench/openings/ltc_validate_256.json
-
-# Optional: run label-stream over /path/to/ab_relabel_npz to generate 8-sym evalraw teacher cache
+# 3b. Alpha-Beta .jsonl.gz shards -> 8-sym b24 streaming teacher cache (.npz) directly
 bash scripts/pipeline.sh label-stream \
   --katago "$KATAGOMO_DIR/build_fastcuda_sm_120a/katago" \
   --model /path/to/teacher_b24.bin.gz \
-  --in-dir /path/to/ab_relabel_npz \
+  --in-dir /path/to/ab_raw_out \
   --out-dir /path/to/teacher_ab_out
 ```
+
+> Legacy/optional: `bash scripts/pipeline.sh relabel-ab` (`datagen/relabel_ab_to_npz.py`) is retained only if you explicitly want KataGomo MCTS `analysis` search labels on AB `.jsonl.gz`.
 
 ---
 

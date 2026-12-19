@@ -53,11 +53,10 @@ Stage 2 — Datagen, Teacher Labeling, & Dataset Build (Independent Stages)
       Run Momoku Alpha-Beta selfplay (datagen/momoku_ab_datagen.py, verified defaults: 50k nodes, 150-ply).
       Can run on any CPU host; outputs compact .jsonl.gz shards (~5.5 MB per 1M rows).
   label-stream [args...]
-      Run streaming 8-sym b24 teacher labeling on .npz board shards (MCTS tdata/*.npz or converted .npz)
-      via datagen/label_teacher_stream.py.
+      Run streaming 8-sym b24 teacher labeling on MCTS .npz OR AB .jsonl.gz shards
+      via datagen/label_teacher_stream.py (~32k evals/s on 1x RTX 5090).
   relabel-ab [args...]
-      Convert AB .jsonl.gz shards to KataGomo-labeled .npz shards (datagen/relabel_ab_to_npz.py),
-      which can also be passed to label-stream for 8-sym b24 evalraw teacher labels.
+      Optional/legacy KataGomo MCTS analysis converter for AB .jsonl.gz -> .npz (datagen/relabel_ab_to_npz.py).
   build-dataset --config <cfg.yaml> [extra args...]
       Build an audited training dataset via datagen/build_dataset.py (no global hard D4 dedup,
       dynamic AB value lambda, 8-sym teacher KD, reload-from-disk audit.json; set
