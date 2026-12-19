@@ -89,13 +89,14 @@ def resolve_data_dirs(
 
     if val_dirs is not None:
         vals = [str(Path(d) if Path(d).is_absolute() else data / d) for d in val_dirs]
-    elif (data / "val").is_dir() and not (data / V7_VAL_SUBDIRS[0]).is_dir():
-        vals = [str(data / "val")]
     elif flat_npz:
         raise ValueError(
-            f"Flat dataset directory {data} contains top-level .npz shards without a val/ subdir; "
-            "pass explicit --val-dirs (e.g., --val-dirs /path/to/vdata_mcts /path/to/vdata_ab)."
+            f"Flat dataset directory {data} contains top-level .npz shards; validation shards MUST live "
+            "outside the flat training root (since the trainer scans directories recursively). "
+            "Pass explicit --val-dirs (e.g., --val-dirs /path/to/vdata_mcts /path/to/vdata_ab)."
         )
+    elif (data / "val").is_dir() and not (data / V7_VAL_SUBDIRS[0]).is_dir():
+        vals = [str(data / "val")]
     else:
         vals = [str(data / d) for d in V7_VAL_SUBDIRS]
     return trains, vals
@@ -191,7 +192,13 @@ def build_preset_stage_config(
     cfg["loss_args"]["value_policy_ratio"] = st_spec["value_policy_ratio"]
     if stage == 2:
         cfg["loss_args"]["vq_lambda"] = float(st_spec["vq_lambda"])
-        cfg["model_args"]["rotation_trick"] = bool(st_spec["rotation_trick"])
+        rot_val = st_spec["rotation_trick"]
+        if not isinstance(rot_val, bool):
+            raise ValueError(
+                f"Preset train.stage2.rotation_trick must be a YAML boolean (true/false), "
+                f"got {type(rot_val).__name__} ({rot_val!r})."
+            )
+        cfg["model_args"]["rotation_trick"] = rot_val
         cfg["model_args"]["ema_decay"] = float(st_spec.get("vq_ema_decay", 0.995))
 
     sched_type = str(st_spec["lr_scheduler_type"])
@@ -347,7 +354,7 @@ def recipe(
     preset: str | None = None,
     batch_size: int = 4096,
     dynamo_mode: str = "reduce-overhead",
-    seed: int = 42,
+    seed: int | None = None,
     dataset_type: str = "gpu_katago_tensor",
     train_dirs: list[str] | None = None,
     val_dirs: list[str] | None = None,
@@ -388,7 +395,8 @@ def recipe(
             "vq": vq,
             "dynamo_mode": dynamo_mode,
             "dataset_type": dataset_type,
-            "seed": seed,
+            "s1_seed": configs[0]["random_seed"],
+            "s2_seed": configs[1]["random_seed"],
             "trainer": "native",
             "code_sha256": code_fingerprint(),
             "data": str(data),
@@ -396,6 +404,7 @@ def recipe(
         configs[1]["model_args"]["accelerated_search"] = vq in ("flash", "triton")
         return settings, configs
 
+    eff_seed = 42 if seed is None else int(seed)
     settings = {
         "profile": profile,
         "mode": mode,
@@ -405,7 +414,7 @@ def recipe(
         "dynamo_mode": dynamo_mode,
         "dataset_type": dataset_type,
         "lr_scheduler": lr_scheduler,
-        "seed": seed,
+        "seed": eff_seed,
         "trainer": "native",
         "code_sha256": code_fingerprint(),
         "data": str(data),
@@ -422,7 +431,7 @@ def recipe(
             profile,
             mode,
             batch_size=batch_size,
-            seed=seed,
+            seed=eff_seed,
             dataset_type=dataset_type,
             train_dirs=train_dirs,
             val_dirs=val_dirs,
@@ -533,8 +542,8 @@ def launch(args) -> None:
     preset_arg = getattr(args, "preset", None)
     raw_batch_size = getattr(args, "batch_size", None)
     raw_lr_scheduler = getattr(args, "lr_scheduler", None)
+    raw_seed = getattr(args, "seed", None)
     dynamo_mode = getattr(args, "dynamo_mode", "reduce-overhead")
-    seed = getattr(args, "seed", 42)
     dataset_type = getattr(args, "dataset_type", "gpu_katago_tensor")
     train_dirs = getattr(args, "train_dirs", None)
     val_dirs = getattr(args, "val_dirs", None)
@@ -554,6 +563,8 @@ def launch(args) -> None:
             conflicts.append("--batch-size")
         if raw_lr_scheduler is not None:
             conflicts.append("--lr-scheduler")
+        if raw_seed is not None:
+            conflicts.append("--seed")
         if s1_iterations is not None:
             conflicts.append("--s1-iterations")
         if wsd_args is not None:
@@ -565,6 +576,7 @@ def launch(args) -> None:
             )
     batch_size = 4096 if raw_batch_size is None else int(raw_batch_size)
     lr_scheduler = "cosine" if raw_lr_scheduler is None else str(raw_lr_scheduler)
+    seed = None if preset_arg else (42 if raw_seed is None else int(raw_seed))
     allow_inefficient = bool(getattr(args, "allow_inefficient", False)) or (
         os.environ.get("MOMOKU_ALLOW_INEFFICIENT") == "1"
     )
@@ -690,7 +702,7 @@ def main() -> None:
         choices=("gpu_katago_tensor", "batched_katago_numpy"),
         default="gpu_katago_tensor",
     )
-    train.add_argument("--seed", type=int, default=42)
+    train.add_argument("--seed", type=int, default=None, help="Random seed for non-preset runs (default: 42)")
     train.add_argument("--lr-scheduler", choices=("cosine", "wsd"), default=None, help="LR scheduler for non-preset runs (default: cosine)")
     train.add_argument("--s1-iterations", type=int, help="Override Stage 1 max iterations")
     train.add_argument("--wsd-warmup-iters", type=int, help="WSD warmup iterations")

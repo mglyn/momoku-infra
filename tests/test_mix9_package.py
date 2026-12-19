@@ -354,13 +354,109 @@ class Mix9PreflightGuardrailTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "forbids conflicting CLI overrides"):
                     launch(ns_bad)
 
-            # 3. Parity stamp covering [2048, 8192] satisfies official_15m_baseline (S1=2048, S2=8192)
+            # 3. Full new-format stage_batch_sizes parity stamp: exact per-stage match passes, swapped/reused fails (P1-02)
             stamp = p / ".mix9_parity_ok.json"
             stamp.write_text(
-                json.dumps({"pass": True, "code_sha256": code_fingerprint(), "batch_sizes": [2048, 8192]}),
+                json.dumps({
+                    "pass": True,
+                    "code_sha256": code_fingerprint(),
+                    "batch_size": 2048,
+                    "batch_sizes": [2048, 8192],
+                    "stage_batch_sizes": {"stage1": 2048, "stage2": 8192},
+                }),
                 encoding="utf-8",
             )
-            self.assertEqual(validate_parity_stamp(stamp, expected_batch_sizes=[2048, 8192]), [])
+            self.assertEqual(
+                validate_parity_stamp(
+                    stamp,
+                    expected_batch_sizes=[2048, 8192],
+                    expected_stage_batch_sizes={"stage1": 2048, "stage2": 8192},
+                ),
+                [],
+            )
+            for bad_map in (
+                {"stage1": 2048, "stage2": 2048},
+                {"stage1": 8192, "stage2": 8192},
+                {"stage1": 8192, "stage2": 2048},
+                {"stage1": 4096, "stage2": 4096},
+            ):
+                errs = validate_parity_stamp(
+                    stamp,
+                    expected_batch_sizes=list(bad_map.values()),
+                    expected_stage_batch_sizes=bad_map,
+                )
+                self.assertTrue(errs, f"Expected mismatch error for {bad_map}")
+                self.assertIn("stage_batch_sizes mismatch", errs[0])
+
+            # 4. P1-01: Flat dir containing nested val/ is rejected by resolve_data_dirs & _check_paths_safety
+            flat_ds = p / "flat_ds"
+            (flat_ds / "val").mkdir(parents=True)
+            (flat_ds / "train_0000.npz").touch()
+            (flat_ds / "val" / "heldout.npz").touch()
+            from training.models.mix9.__main__ import resolve_data_dirs
+            with self.assertRaisesRegex(ValueError, "outside the flat training root"):
+                resolve_data_dirs(flat_ds)
+
+            _, s1_nest, s2_nest, env_nest = _valid_pair("5090")
+            s1_nest["train_datas"] = [str(flat_ds)]
+            s1_nest["val_datas"] = [str(flat_ds / "val")]
+            s2_nest["train_datas"] = [str(flat_ds)]
+            s2_nest["val_datas"] = [str(flat_ds / "val")]
+            # Rejected even without dataset audit (non-preset & --allow-unaudited-dataset)
+            with self.assertRaisesRegex(PreflightError, "nested directory tree"):
+                validate_training_plan(
+                    s1_nest, s2_nest, env_nest, profile="5090", require_dataset_audit=False
+                )
+
+            # 5. P2-01 & P2-02: Preset per-stage random_seed honored when CLI --seed omitted;
+            # explicit --seed under --preset rejected; stringified rotation_trick="false" rejected!
+            ext_val = p / "ext_val"
+            ext_val.mkdir()
+            (ext_val / "v0.npz").touch()
+            base_preset = yaml.safe_load((Path(__file__).resolve().parents[1] / "presets/official_15m_baseline.yaml").read_text(encoding="utf-8"))
+            custom_preset = dict(base_preset)
+            custom_preset["train"] = {
+                "stage1": {**base_preset["train"]["stage1"], "random_seed": 17},
+                "stage2": {**base_preset["train"]["stage2"], "random_seed": 19},
+            }
+            cp_path = p / "custom_seed_preset.yaml"
+            cp_path.write_text(yaml.safe_dump(custom_preset), encoding="utf-8")
+            settings_cp, (s1_cp, s2_cp) = recipe(
+                "5090", "pilot", None, None, flat_ds, p / "out_cp",
+                preset=str(cp_path), val_dirs=[str(ext_val)],
+            )
+            self.assertEqual(s1_cp["random_seed"], 17)
+            self.assertEqual(s2_cp["random_seed"], 19)
+            self.assertEqual(settings_cp["s1_seed"], 17)
+            self.assertEqual(settings_cp["s2_seed"], 19)
+
+            with patch("training.models.mix9.__main__.resolve_trainer_tools", return_value=(Path("py"), Path("acc"))):
+                ns_seed_bad = argparse.Namespace(
+                    action="train", trainer=DEFAULT_TRAINER, profile="5090",
+                    preset=str(cp_path), mode="pilot", data=flat_ds, output=p / "out_sbad",
+                    batch_size=None, backend=None, vq=None, dynamo_mode="reduce-overhead",
+                    dataset_type="gpu_katago_tensor", seed=123, lr_scheduler=None,
+                    s1_iterations=None, wsd_warmup_iters=None, wsd_min_stable_iters=None,
+                    wsd_decay_iters=None, wsd_patience=None, wsd_min_delta=None,
+                    wsd_val_ema_alpha=None, train_dirs=None, val_dirs=[str(ext_val)], resume=False,
+                    require_parity=False, require_dataset_audit=False, allow_unaudited_dataset=True,
+                    allow_inefficient=False,
+                )
+                with self.assertRaisesRegex(ValueError, "--seed"):
+                    launch(ns_seed_bad)
+
+            bad_rot = dict(base_preset)
+            bad_rot["train"] = {
+                "stage1": dict(base_preset["train"]["stage1"]),
+                "stage2": {**base_preset["train"]["stage2"], "rotation_trick": "false"},
+            }
+            br_path = p / "bad_rot_preset.yaml"
+            br_path.write_text(yaml.safe_dump(bad_rot), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "YAML boolean"):
+                recipe(
+                    "5090", "pilot", None, None, flat_ds, p / "out_br",
+                    preset=str(br_path), val_dirs=[str(ext_val)],
+                )
 
 
 if __name__ == "__main__":

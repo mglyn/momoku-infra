@@ -112,6 +112,7 @@ def validate_parity_stamp(
     expected_batch_size: int | None = None,
     expected_code_sha256: str | None = None,
     expected_batch_sizes: Sequence[int] | None = None,
+    expected_stage_batch_sizes: Mapping[str, int] | None = None,
 ) -> list[str]:
     """Return fatal errors if a GPU parity stamp is missing, failed, or stale."""
     errors: list[str] = []
@@ -132,16 +133,33 @@ def validate_parity_stamp(
             f"Stale GPU parity stamp {stamp_path}: code_sha256={data.get('code_sha256')!r} != "
             f"current {expected_sha!r}. Re-run verify-parity after editing Mix9 trainer or LineTable kernels."
         )
+    # Prefer exact per-stage matching when the stamp records `stage_batch_sizes` (prevents cross-stage BS reuse).
+    recorded_stages = data.get("stage_batch_sizes")
+    if isinstance(recorded_stages, Mapping) and expected_stage_batch_sizes:
+        stage_mismatches: list[str] = []
+        for stage_key, exp_bs in expected_stage_batch_sizes.items():
+            got_bs = recorded_stages.get(stage_key)
+            if type(got_bs) is not int or got_bs != int(exp_bs):
+                stage_mismatches.append(f"{stage_key}: stamp={got_bs!r} != configured={int(exp_bs)}")
+        if stage_mismatches:
+            errors.append(
+                f"GPU parity stamp stage_batch_sizes mismatch ({'; '.join(stage_mismatches)}). "
+                f"Re-run verify-parity matching the configured stage batch sizes."
+            )
+        return errors
+
     req_sizes: list[int] = []
     if expected_batch_sizes is not None:
         req_sizes.extend(dict.fromkeys(int(bs) for bs in expected_batch_sizes))
     elif expected_batch_size is not None:
         req_sizes.append(int(expected_batch_size))
+    elif expected_stage_batch_sizes:
+        req_sizes.extend(dict.fromkeys(int(bs) for bs in expected_stage_batch_sizes.values()))
     if req_sizes:
         recorded_list = data.get("batch_sizes")
-        if isinstance(recorded_list, list) and all(isinstance(x, int) for x in recorded_list):
+        if isinstance(recorded_list, list) and all(type(x) is int for x in recorded_list):
             covered = set(recorded_list)
-        elif isinstance(data.get("batch_size"), int):
+        elif type(data.get("batch_size")) is int:
             covered = {int(data["batch_size"])}
         else:
             covered = set()
@@ -270,6 +288,19 @@ def _parse_torch_major_minor(version_str: str) -> tuple[int, int] | None:
     return int(m.group(1)), int(m.group(2))
 
 
+def _paths_overlap_tree(p1: Path, p2: Path) -> bool:
+    """Return True if p1 and p2 are identical or one is an ancestor of the other (since loader uses os.walk)."""
+    r1 = os.path.normcase(os.path.realpath(str(p1)))
+    r2 = os.path.normcase(os.path.realpath(str(p2)))
+    if r1 == r2:
+        return True
+    try:
+        common = os.path.commonpath([r1, r2])
+    except ValueError:
+        return False
+    return common == r1 or common == r2
+
+
 def _check_paths_safety(cfg: Mapping, stage_label: str, safety_errors: list[str],
                         check_shards_exist: bool) -> None:
     train_datas = list(cfg.get("train_datas") or [])
@@ -277,11 +308,15 @@ def _check_paths_safety(cfg: Mapping, stage_label: str, safety_errors: list[str]
     if not train_datas:
         safety_errors.append(f"[{stage_label}] train_datas must be non-empty.")
 
-    norm_train = {os.path.normcase(os.path.normpath(str(p))) for p in train_datas}
-    norm_val = {os.path.normcase(os.path.normpath(str(p))) for p in val_datas}
-    overlap = sorted(norm_train & norm_val)
-    if overlap:
-        safety_errors.append(f"[{stage_label}] train_datas and val_datas overlap: {overlap}")
+    overlaps: list[str] = []
+    for td in train_datas:
+        for vd in val_datas:
+            if _paths_overlap_tree(Path(str(td)), Path(str(vd))):
+                overlaps.append(f"{td} <-> {vd}")
+    if overlaps:
+        safety_errors.append(
+            f"[{stage_label}] train_datas and val_datas overlap (identical or nested directory tree): {overlaps}"
+        )
 
     for path_str in train_datas + val_datas:
         lower = str(path_str).lower()
@@ -609,10 +644,16 @@ def validate_training_plan(
                     )
 
     if parity_stamp is not None:
+        stage_bs_map: dict[str, int] = {}
+        if isinstance(s1_bs, int):
+            stage_bs_map["stage1"] = s1_bs
+        if not stage1_only and isinstance(s2_bs, int):
+            stage_bs_map["stage2"] = s2_bs
         safety_errors.extend(
             validate_parity_stamp(
                 parity_stamp,
                 expected_batch_sizes=active_bs_list if active_bs_list else None,
+                expected_stage_batch_sizes=stage_bs_map if stage_bs_map else None,
             )
         )
 
