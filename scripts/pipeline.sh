@@ -150,6 +150,7 @@ PY
 
   selfplay)
     export SELFPLAY_CFG="${SELFPLAY_CFG:-$REPO_ROOT/katagomo/configs/selfplay_f15_5090dv2_gold.cfg}"
+    export PYTHON_BIN="$(resolve_python)"
     if [[ "${USE_CANHAZGPU:-0}" == "1" ]]; then
       export GPUS="${GPUS:-1}"
       exec bash "$REPO_ROOT/katagomo/scripts/run_selfplay_canhazgpu.sh"
