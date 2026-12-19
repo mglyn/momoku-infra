@@ -80,6 +80,11 @@ class TestDirectSyncAndPipeline(unittest.TestCase):
                 forbid_hosts={"8.145.37.219"},
                 runner=_fake_runner("hostname 8.145.37.219\nport 22\nproxyjump none\nproxycommand none\n"),
             )
+        with self.assertRaisesRegex(sd.DirectSyncError, "hostname"):
+            sd.verify_ssh_direct_route(
+                "missing-host-alias", 22,
+                runner=_fake_runner("port 22\nproxyjump none\nproxycommand none\n"),
+            )
         # Clean direct route passes
         info = sd.verify_ssh_direct_route(
             "root@106.38.204.136", 51902,
@@ -155,6 +160,8 @@ class TestDirectSyncAndPipeline(unittest.TestCase):
                     )
                 if "-O" in cmd and "exit" in cmd:
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if isinstance(cmd[-1], str) and cmd[-1].startswith("rm -rf -- "):
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
                 # Verify every operational SSH invocation forces direct anti-relay options!
                 self.assertIn("ProxyJump=none", cmd)
                 self.assertIn("ProxyCommand=none", cmd)
@@ -175,6 +182,8 @@ class TestDirectSyncAndPipeline(unittest.TestCase):
                 )
 
             def _mock_stream(base_ssh, src_dir, rel_files, remote_stage_dir):
+                # P2-01: staging directory must be a sibling OUTSIDE dest_dir (not nested inside dest_dir!)
+                self.assertFalse(remote_stage_dir.startswith(dest_posix + "/"))
                 stage_local = _map_remote_path(remote_stage_dir)
                 stage_local.mkdir(parents=True, exist_ok=True)
                 buf_path = tdp / "stream.tar"
@@ -243,11 +252,59 @@ class TestDirectSyncAndPipeline(unittest.TestCase):
                 )
             self.assertFalse((dest_local / "official_b_0001.npz").exists())
 
+            # 5. P2-01: Commit-stage SSH disconnect (rc=255) triggers best-effort remote rm -rf cleanup of sibling stage!
+            cleanup_cmds: list[list[str]] = []
+
+            def _commit_drop_runner(cmd, **kw):
+                if isinstance(cmd[-1], str) and cmd[-1].startswith("rm -rf -- "):
+                    cleanup_cmds.append(list(cmd))
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if "-G" not in cmd and "-O" not in cmd and kw.get("input") == sd._REMOTE_COMMIT_PY:
+                    return subprocess.CompletedProcess(cmd, 255, stdout="", stderr="Connection reset by peer")
+                return _mock_runner(cmd, **kw)
+
+            with self.assertRaisesRegex(sd.DirectSyncError, "Remote commit/verification failed"):
+                sd.run_direct_sync(
+                    src, "root@106.38.204.136", 51902, dest_posix,
+                    runner=_commit_drop_runner,
+                    stream_fn=_mock_stream,
+                )
+            self.assertEqual(len(cleanup_cmds), 1)
+            self.assertIn(".momoku_sync_stage_ds_out_", cleanup_cmds[0][-1])
+
+    def test_real_stream_tar_to_remote_subprocess_lifecycle_no_closed_stdin_error(self):
+        """Regression test for P1-01: exercise real _stream_tar_to_remote() Popen/stdin/stderr/wait path."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src = _make_audited_dir(tdp / "src", {"s0.npz": b"hello-tar-payload" * 2048})
+            rx_dir = tdp / "rx_stage"
+            rx_dir.mkdir()
+
+            receiver_code = (
+                "import io, sys, tarfile\n"
+                "raw = sys.stdin.buffer.read()\n"
+                "sys.stderr.write('verbose receiver log\\n' * 50)\n"
+                "with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as tf:\n"
+                "    tf.extractall(sys.argv[1], filter='data')\n"
+            )
+
+            def _local_popen(cmd, **kw):
+                return subprocess.Popen([sys.executable, "-c", receiver_code, str(rx_dir)], **kw)
+
+            nbytes = sd._stream_tar_to_remote(
+                ["ssh", "dummy"], src, ["s0.npz", "audit.json"], "/remote/.stage", popen_factory=_local_popen
+            )
+            self.assertEqual(nbytes, (src / "s0.npz").stat().st_size + (src / "audit.json").stat().st_size)
+            self.assertEqual((rx_dir / "s0.npz").read_bytes(), (src / "s0.npz").read_bytes())
+            self.assertTrue((rx_dir / "audit.json").is_file())
+
     def test_pipeline_sh_exposes_all_hardened_subcommands(self):
         txt = (REPO_ROOT / "scripts" / "pipeline.sh").read_text(encoding="utf-8")
         for cmd in (
             "selfplay)",
+            'export PRESET="${SELFPLAY_PRESET:-${PRESET:-official_15m_baseline}}"',
             "ab-datagen)",
+            "PRESET_ARGS=(--preset official_15m_baseline)",
             "label-stream)",
             "build-dataset)",
             "audit-dataset)",

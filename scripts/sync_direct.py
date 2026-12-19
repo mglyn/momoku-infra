@@ -175,16 +175,19 @@ def verify_ssh_direct_route(
 
     resolved_hosts = eff.get("hostname", [])
     resolved_host = resolved_hosts[0] if resolved_hosts else ""
+    if not resolved_host:
+        raise DirectSyncError(
+            f"`ssh -G` for {dest_host!r} did not report an effective 'hostname'; refusing unverified route."
+        )
     forbid = forbid_hosts or set()
-    if resolved_host:
-        if _is_loopback_host(resolved_host):
-            raise DirectSyncError(
-                f"Refusing SSH alias {dest_host!r} resolving to loopback hostname {resolved_host!r}."
-            )
-        if resolved_host.lower() in forbid:
-            raise DirectSyncError(
-                f"Refusing SSH alias {dest_host!r} resolving to forbidden host {resolved_host!r}."
-            )
+    if _is_loopback_host(resolved_host):
+        raise DirectSyncError(
+            f"Refusing SSH alias {dest_host!r} resolving to loopback hostname {resolved_host!r}."
+        )
+    if resolved_host.lower() in forbid:
+        raise DirectSyncError(
+            f"Refusing SSH alias {dest_host!r} resolving to forbidden host {resolved_host!r}."
+        )
     return {
         "hostname": resolved_host,
         "port": (eff.get("port") or [str(dest_port)])[0],
@@ -296,8 +299,6 @@ for p in sorted(dest.rglob("*.npz")):
     if not p.is_file():
         continue
     rel = p.relative_to(dest).as_posix()
-    if rel.startswith(".sync_stage_"):
-        continue
     if "/" in rel:
         nested.append(rel)
         continue
@@ -375,10 +376,7 @@ try:
         os.replace(stage / mf, dest / mf)
 
     # 4. Independent final remote verification of full destination directory
-    actual_files = [
-        p for p in sorted(dest.rglob("*.npz"))
-        if p.is_file() and not p.relative_to(dest).as_posix().startswith(".sync_stage_")
-    ]
+    actual_files = [p for p in sorted(dest.rglob("*.npz")) if p.is_file()]
     actual_rel = [p.relative_to(dest).as_posix() for p in actual_files]
     nested = [rn for rn in actual_rel if "/" in rn]
     if nested:
@@ -421,17 +419,40 @@ def _stream_tar_to_remote(
     src_dir: Path,
     rel_files: Sequence[str],
     remote_stage_dir: str,
+    *,
+    popen_factory=subprocess.Popen,
 ) -> int:
     """Stream selected top-level files from src_dir into remote_stage_dir via tar over SSH."""
+    import threading
+
     total_bytes = sum((src_dir / name).stat().st_size for name in rel_files)
     remote_cmd = f"mkdir -p -- {shlex.quote(remote_stage_dir)} && tar -xf - -C {shlex.quote(remote_stage_dir)}"
-    proc = subprocess.Popen(
+    proc = popen_factory(
         base_ssh + [remote_cmd],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
     assert proc.stdin is not None
+    # Drain stdout/stderr concurrently so verbose remote errors can never deadlock the pipe while writing tar.
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+
+    def _drain(pipe, sink: list[bytes]) -> None:
+        if pipe is None:
+            return
+        try:
+            sink.append(pipe.read())
+        finally:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
     try:
         with tarfile.open(fileobj=proc.stdin, mode="w|") as tf:
             for name in rel_files:
@@ -443,10 +464,15 @@ def _stream_tar_to_remote(
             proc.stdin.close()
         except OSError:
             pass
-    _, err = proc.communicate()
-    if proc.returncode != 0:
+        # Clear proc.stdin before wait/communicate so CPython POSIX Popen never attempts to flush a closed pipe.
+        proc.stdin = None
+    t_out.join()
+    t_err.join()
+    rc = proc.wait()
+    err = b"".join(err_chunks)
+    if rc != 0:
         raise DirectSyncError(
-            f"Streaming tar transfer to {remote_stage_dir} failed (rc={proc.returncode}): "
+            f"Streaming tar transfer to {remote_stage_dir} failed (rc={rc}): "
             f"{err.decode('utf-8', errors='replace').strip()}"
         )
     return total_bytes
@@ -515,8 +541,19 @@ def run_direct_sync(
         ssh_bin=ssh_bin,
     )
     sync_id = uuid.uuid4().hex[:12]
-    remote_stage = f"{dest_dir.rstrip('/')}/.sync_stage_{sync_id}"
+    # Place staging in a same-FS sibling directory OUTSIDE dest_dir so interrupted transfers
+    # never leave nested .npz shards inside dest_dir while preserving atomic same-FS os.replace.
+    clean_dest = dest_dir.rstrip("/")
+    dest_parent = clean_dest.rsplit("/", 1)[0] or "/"
+    dest_base = clean_dest.rsplit("/", 1)[-1]
+    remote_stage = (
+        f"/.momoku_sync_stage_{dest_base}_{sync_id}"
+        if dest_parent == "/"
+        else f"{dest_parent}/.momoku_sync_stage_{dest_base}_{sync_id}"
+    )
 
+    stage_active = False
+    commit_ok = False
     try:
         scan_proc = _run_remote_python(
             base_ssh,
@@ -554,20 +591,8 @@ def run_direct_sync(
         skipped = len(expected_shas) - len(to_transfer)
         files_to_stream = list(to_transfer) + list(meta_files)
         meta_shas = {mf: sha256_file(src_dir / mf) for mf in meta_files}
-        try:
-            transferred_bytes = stream_fn(base_ssh, src_dir, files_to_stream, remote_stage)
-        except BaseException:
-            # Clean up partial remote staging directory on stream failure so disk is not leaked
-            try:
-                runner(
-                    base_ssh + [f"rm -rf -- {shlex.quote(remote_stage)}"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-            except OSError:
-                pass
-            raise
+        stage_active = True
+        transferred_bytes = stream_fn(base_ssh, src_dir, files_to_stream, remote_stage)
 
         commit_proc = _run_remote_python(
             base_ssh,
@@ -590,6 +615,7 @@ def run_direct_sync(
             commit_data = json.loads(commit_proc.stdout.strip())
         except json.JSONDecodeError as exc:
             raise DirectSyncError(f"Malformed remote commit output: {commit_proc.stdout!r}") from exc
+        commit_ok = True
 
         return {
             "dry_run": False,
@@ -606,6 +632,17 @@ def run_direct_sync(
             "meta_files": meta_files,
         }
     finally:
+        # Best-effort remote staging cleanup across BOTH stream and commit failures
+        if stage_active and not commit_ok:
+            try:
+                runner(
+                    base_ssh + [f"rm -rf -- {shlex.quote(remote_stage)}"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            except OSError:
+                pass
         # Cleanly close multiplexed ControlMaster socket if opened
         try:
             close_cmd = [

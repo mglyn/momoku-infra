@@ -97,9 +97,15 @@ DURATION_SECONDS=21000 \
 #### 2d. Alpha-Beta Selfplay, Streaming Teacher Labeling, Official Dataset Build & Direct Sync
 
 ```bash
-# 1. AB Selfplay (CPU cluster — cap workers <= physical_cores; enforces preset & provenance)
-bash scripts/pipeline.sh ab-datagen --preset official_15m_baseline \
-  --engine "$MOMOKU_ENGINE" --official-nnue "$OFFICIAL_NNUE" --out /path/to/ab_raw --games 10000 --workers 30
+# 1. AB Selfplay (CPU cluster — cap workers <= physical_cores; defaults to --preset official_15m_baseline)
+bash scripts/pipeline.sh ab-datagen \
+  --preset official_15m_baseline \
+  --engine "$MOMOKU_ENGINE" \
+  --openings-dir "$OPENINGS_DIR" \
+  --official-weight "$OFFICIAL_NNUE" \
+  --output-dir /path/to/ab_raw \
+  --workers 30 \
+  --stop-epoch "$STOP_EPOCH"
 
 # 2. Streaming b24 Teacher Labeling (GPU)
 bash scripts/pipeline.sh label-stream --help
@@ -166,9 +172,9 @@ Dataset layouts accepted by `--data`:
 ```bash
 # Dedicated RTX 5090 — frozen official_15m_baseline (enforces parity stamp + audit.json SHA-256!)
 bash scripts/pipeline.sh train-preset 5090 official_15m_baseline \
-  /path/to/audited_dataset /path/to/run_out pilot --val-dirs /path/to/vdata_mcts /path/to/vdata_ab
+  /path/to/audited_dataset /path/to/run_out_pilot pilot --val-dirs /path/to/vdata_mcts /path/to/vdata_ab
 bash scripts/pipeline.sh train-preset 5090 official_15m_baseline \
-  /path/to/audited_dataset /path/to/run_out full  --val-dirs /path/to/vdata_mcts /path/to/vdata_ab
+  /path/to/audited_dataset /path/to/run_out_full  full  --val-dirs /path/to/vdata_mcts /path/to/vdata_ab
 
 # Shared RTX 5090 D v2 (canhazgpu)
 gpu run -g 1 -n mix9-full -- bash scripts/pipeline.sh train-preset 5090dv2 official_15m_baseline \

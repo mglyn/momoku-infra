@@ -149,7 +149,8 @@ PY
     ;;
 
   selfplay)
-    export SELFPLAY_PRESET="${SELFPLAY_PRESET:-official_15m_baseline}"
+    export PRESET="${SELFPLAY_PRESET:-${PRESET:-official_15m_baseline}}"
+    export SELFPLAY_PRESET="$PRESET"
     export SELFPLAY_CFG="${SELFPLAY_CFG:-$REPO_ROOT/katagomo/configs/selfplay_f15_5090dv2_gold.cfg}"
     if [[ "${USE_CANHAZGPU:-0}" == "1" ]]; then
       export GPUS="${GPUS:-1}"
@@ -161,8 +162,19 @@ PY
 
   ab-datagen)
     PY="$(resolve_python)"
+    HAS_PRESET_OR_HELP=0
+    for arg in "$@"; do
+      if [[ "$arg" == "--preset" || "$arg" == --preset=* || "$arg" == "-h" || "$arg" == "--help" ]]; then
+        HAS_PRESET_OR_HELP=1
+        break
+      fi
+    done
+    PRESET_ARGS=()
+    if [[ "$HAS_PRESET_OR_HELP" == 0 ]]; then
+      PRESET_ARGS=(--preset official_15m_baseline)
+    fi
     exec env PYTHONPATH="$REPO_ROOT:$REPO_ROOT/datagen${PYTHONPATH:+:${PYTHONPATH}}" \
-      "$PY" "$REPO_ROOT/datagen/momoku_ab_datagen.py" "$@"
+      "$PY" "$REPO_ROOT/datagen/momoku_ab_datagen.py" "${PRESET_ARGS[@]}" "$@"
     ;;
 
   label-stream)
