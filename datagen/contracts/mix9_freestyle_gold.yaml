@@ -1,0 +1,121 @@
+schema_version: 1
+name: mix9_freestyle_gold
+description: >
+  Empirically calibrated 15x15 Freestyle Mix9sVQ dataset distribution contract.
+  Calibrated against verified 20+0.1 500-game matches on identical opening sets:
+    - Strong datasets PASS: ds_v9_official_b_15m (-66/-77 Elo) and 12M_d1_drawfilt (-81 Elo).
+    - Midgame dead-draw inflated datasets FAIL: clean15m_v2 (-111 Elo) and 15M_cleanv1_ab.
+
+rules:
+  # --- Hard Integrity Invariants ---
+  - metric: integrity.bad_wld_rows
+    max: 0
+    severity: error
+    description: Zero non-finite, negative, or non-normalized WLD rows.
+  - metric: integrity.zero_pol_rows
+    max: 0
+    severity: error
+    description: Zero invalid or all-zero policy rows.
+  - metric: integrity.top1_on_occ_frac
+    max: 0.0
+    severity: error
+    description: Policy top-1 move must never fall on an occupied square.
+  - metric: integrity.odd_own_gt_opp_frac
+    max: 0.25
+    severity: error
+    description: Guard against own/opp plane swap while allowing KataGomo pass/startPoses parity.
+  - metric: global.top1_dist_le2_frac
+    min: 0.96
+    severity: error
+    description: Policy top-1 locality guard against board/policy desynchronization or D4 mismatch.
+
+  # --- Ply Quota & Endgame Tail Bounds ---
+  - metric: ply_summary.ply_ge55_frac
+    min: 0.095
+    max: 0.130
+    severity: error
+    description: Endgame safety floor (~11% ply >= 55 prevents late-game VQ dead codebook collapse).
+  - metric: ply_summary.ply_ge80_frac
+    max: 0.035
+    severity: error
+    description: Cap ultra-late dead-draw tail (ply >= 80) so it does not crowd out ply 55-79.
+
+  # --- Global Value & Sharpness Balance ---
+  - metric: global.mean_d
+    min: 0.260
+    max: 0.340
+    severity: error
+    description: Keep global draw probability inside the sharp Mix9sVQ sweet spot (avoid dead-draw softening).
+  - metric: global.mean_abs_v
+    min: 0.540
+    severity: error
+    description: Minimum global value amplitude |W-L| so search retains decisive midgame cp separation.
+  - metric: global.soft_draw_frac
+    max: 0.215
+    severity: error
+    description: Cap dead-draw concentration (D >= 0.60 and |W-L| < 0.20).
+  - metric: global.near_mate_frac
+    min: 0.235
+    severity: error
+    description: Preserve sufficient tactical/forcing positions (|W-L| >= 0.985).
+
+  # --- Critical Midgame & Early-Endgame Fine Ply Bands (Where -45 Elo Regression Occurred) ---
+  - metric: ply_bands.36-45.mean_d
+    max: 0.395
+    severity: error
+    description: Prevent midgame 36-45 draw inflation.
+  - metric: ply_bands.36-45.mean_abs_v
+    min: 0.535
+    severity: error
+    description: Maintain 36-45 midgame value sharpness.
+  - metric: ply_bands.36-45.soft_draw_frac
+    max: 0.295
+    severity: error
+    description: Cap 36-45 dead-draw concentration.
+
+  - metric: ply_bands.46-54.mean_d
+    max: 0.440
+    severity: error
+    description: Prevent late-midgame 46-54 draw inflation.
+  - metric: ply_bands.46-54.mean_abs_v
+    min: 0.510
+    severity: error
+    description: Maintain 46-54 value sharpness.
+  - metric: ply_bands.46-54.soft_draw_frac
+    max: 0.350
+    severity: error
+    description: Cap 46-54 dead-draw concentration.
+
+  - metric: ply_bands.55-69.mean_d
+    max: 0.515
+    severity: error
+    description: Prevent early-endgame 55-69 draw flooding.
+  - metric: ply_bands.55-69.mean_abs_v
+    min: 0.460
+    severity: error
+    description: Maintain 55-69 value sharpness.
+
+  - metric: ply_bands.70-79.mean_d
+    max: 0.540
+    severity: error
+    description: Prevent 70-79 draw flooding.
+  - metric: ply_bands.70-79.mean_abs_v
+    min: 0.440
+    severity: error
+    description: Maintain 70-79 tactical/endgame value sharpness.
+
+  # --- Policy & Opening Geometry Guardrails (Warn on Mild Drift) ---
+  - metric: global.only_move_frac
+    min: 0.18
+    max: 0.30
+    severity: warn
+    description: Healthy forcing-move balance (top1 >= 0.85).
+  - metric: geometry.ply_le15_edge_frac
+    max: 0.30
+    severity: warn
+    description: Warn if early opening stones drift excessively to board edges (Chebyshev dist >= 6).
+  - metric: diversity.natural_dup_factor
+    min: 1.00
+    max: 1.50
+    severity: warn
+    description: Warn if sampled/exact board duplication spikes abnormally.
