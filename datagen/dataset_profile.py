@@ -27,7 +27,6 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-import glob
 import gzip
 import html
 import json
@@ -53,6 +52,10 @@ BOARD_SIZE = 15
 HW = BOARD_SIZE * BOARD_SIZE
 PROFILE_SCHEMA_VERSION = 1
 CONTRACT_SCHEMA_VERSION = 1
+
+# WLD validation tolerance aligned with katagomo/scripts/clean_npz.py:valid_wld_mask.
+WLD_BOUNDS_EPS = 1e-4
+WLD_SUM_TOL = 1e-3
 
 # 12 fine ply bands designed around Freestyle 15x15 tactical/endgame transitions.
 FINE_PLY_BANDS: tuple[tuple[str, int, int], ...] = (
@@ -97,7 +100,7 @@ _DIST2_MASK = (
     & (np.abs(_COLS[:, None] - _COLS[None, :]) <= 2)
 )
 
-# Precomputed D4 8-symmetry permutation table (8, 225).
+
 def _build_d4_perms() -> np.ndarray:
     perms = []
     for rot in range(4):
@@ -118,6 +121,31 @@ def _build_d4_perms() -> np.ndarray:
 _D4_PERMS = _build_d4_perms()
 
 
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader that fails closed on duplicate mapping keys."""
+
+
+def _construct_unique_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise ValueError(f"Duplicate YAML mapping key: {key!r}")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_unique_mapping,
+)
+
+
+def load_yaml_strict(text: str) -> Any:
+    """Parse YAML rejecting duplicate keys and unsafe tags."""
+    return yaml.load(text, Loader=_UniqueKeySafeLoader)
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
@@ -133,7 +161,38 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    _atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=False) + "\n")
+    # allow_nan=False guarantees strict RFC 8259 JSON with zero NaN/Infinity leakage.
+    _atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=False, allow_nan=False) + "\n")
+
+
+def discover_shard_files(root: Path, suffix: str) -> list[str]:
+    """Deterministically discover all regular files ending with `suffix` under `root`.
+
+    Uses literal `os.walk(root, followlinks=False)` (never `glob`, so directory names containing
+    `[`, `]`, `*`, `?` are matched literally and never redirected to sibling paths). Recursively
+    scans both root and nested subdirectories (matching trainer discovery), while skipping
+    symlinked directories and KataGomo `vdata*` validation subdirs when `tdata*` siblings exist.
+    """
+    if not root.is_dir():
+        raise FileNotFoundError(f"Dataset directory does not exist: {root}")
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        # Prune symlinked subdirectories and hidden/temp directories deterministically.
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if not d.startswith(".") and not os.path.islink(os.path.join(dirpath, d))
+        )
+        # In raw KataGomo selfplay output dirs that contain both `tdata` and `vdata`, exclude `vdata`.
+        if "tdata" in dirnames and "vdata" in dirnames:
+            dirnames[:] = [d for d in dirnames if d != "vdata"]
+        for fn in sorted(filenames):
+            if fn.startswith(".") or not fn.endswith(suffix):
+                continue
+            full = os.path.join(dirpath, fn)
+            if os.path.isfile(full):
+                found.append(full)
+    found.sort()
+    return found
 
 
 def _d4_canonical_keys_58(own_bits: np.ndarray, opp_bits: np.ndarray) -> np.ndarray:
@@ -160,6 +219,7 @@ class _BandAccum:
 
     __slots__ = (
         "count",
+        "wld_valid_n",
         "sum_w",
         "sum_l",
         "sum_d",
@@ -199,6 +259,7 @@ class _BandAccum:
 
     def __init__(self) -> None:
         self.count = 0
+        self.wld_valid_n = 0
         self.sum_w = 0.0
         self.sum_l = 0.0
         self.sum_d = 0.0
@@ -237,6 +298,7 @@ class _BandAccum:
 
     def merge(self, other: "_BandAccum") -> None:
         self.count += other.count
+        self.wld_valid_n += other.wld_valid_n
         self.sum_w += other.sum_w
         self.sum_l += other.sum_l
         self.sum_d += other.sum_d
@@ -303,6 +365,7 @@ class _BandAccum:
                 "mean_eff_moves": None,
                 "mean_nz_cells": None,
                 "top1_dist_le2_frac": None,
+                "top1_on_occ_rows": 0,
                 "top1_on_occ_frac": None,
                 "stone_center_frac": None,
                 "stone_mid_frac": None,
@@ -310,28 +373,45 @@ class _BandAccum:
                 "stone_border_frac": None,
                 "mean_bbox_span": None,
             }
-        mean_v = self.sum_v / n
-        var_v = max(0.0, (self.sum_v2 / n) - mean_v * mean_v)
+        wn = self.wld_valid_n
+        if wn > 0:
+            mean_v = self.sum_v / wn
+            var_v = max(0.0, (self.sum_v2 / wn) - mean_v * mean_v)
+            w_out = round(self.sum_w / wn, 5)
+            l_out = round(self.sum_l / wn, 5)
+            d_out = round(self.sum_d / wn, 5)
+            abs_v_out = round(self.sum_abs_v / wn, 5)
+            signed_v_out = round(mean_v, 5)
+            std_v_out = round(math.sqrt(var_v), 5)
+            d_hist_out = {lbl: round(int(self.d_hist[i]) / wn, 5) for i, lbl in enumerate(D_HIST_LABELS)}
+            nm_out = round(self.near_mate / wn, 5)
+            dec_out = round(self.decisive / wn, 5)
+            mod_out = round(self.moderate / wn, 5)
+            bal_out = round(self.balanced / wn, 5)
+            sd_out = round(self.soft_draw / wn, 5)
+        else:
+            w_out = l_out = d_out = abs_v_out = signed_v_out = std_v_out = None
+            d_hist_out = {lbl: 0.0 for lbl in D_HIST_LABELS}
+            nm_out = dec_out = mod_out = bal_out = sd_out = None
+
         pn = self.pol_valid_n
         st = self.stone_total
         return {
             "count": int(n),
             "frac": round(n / max(total_rows, 1), 6),
-            "mean_w": round(self.sum_w / n, 5),
-            "mean_l": round(self.sum_l / n, 5),
-            "mean_d": round(self.sum_d / n, 5),
-            "mean_abs_v": round(self.sum_abs_v / n, 5),
-            "mean_signed_v": round(mean_v, 5),
-            "std_v": round(math.sqrt(var_v), 5),
-            "d_hist": {
-                lbl: round(int(self.d_hist[i]) / n, 5) for i, lbl in enumerate(D_HIST_LABELS)
-            },
-            "near_mate_frac": round(self.near_mate / n, 5),
-            "decisive_frac": round(self.decisive / n, 5),
-            "moderate_frac": round(self.moderate / n, 5),
-            "balanced_frac": round(self.balanced / n, 5),
-            "soft_draw_frac": round(self.soft_draw / n, 5),
-            "even_ply_frac": round(self.even_n / n, 5),
+            "mean_w": w_out,
+            "mean_l": l_out,
+            "mean_d": d_out,
+            "mean_abs_v": abs_v_out,
+            "mean_signed_v": signed_v_out,
+            "std_v": std_v_out,
+            "d_hist": d_hist_out,
+            "near_mate_frac": nm_out,
+            "decisive_frac": dec_out,
+            "moderate_frac": mod_out,
+            "balanced_frac": bal_out,
+            "soft_draw_frac": sd_out,
+            "even_ply_frac": round(self.even_n / wn, 5) if wn else None,
             "even_ply_mean_v": round(self.even_v_sum / self.even_n, 5) if self.even_n else None,
             "odd_ply_mean_v": round(self.odd_v_sum / self.odd_n, 5) if self.odd_n else None,
             "td0_draw_frac": round(self.td0_draw_n / self.td0_valid_n, 5) if self.td0_valid_n else None,
@@ -343,6 +423,7 @@ class _BandAccum:
             "mean_eff_moves": round(self.sum_eff_moves / pn, 4) if pn else None,
             "mean_nz_cells": round(self.sum_nz_cells / pn, 3) if pn else None,
             "top1_dist_le2_frac": round(self.top1_dist_le2_n / pn, 5) if pn else None,
+            "top1_on_occ_rows": int(self.top1_on_occ_n),
             "top1_on_occ_frac": round(self.top1_on_occ_n / pn, 6) if pn else None,
             "stone_center_frac": round(self.stone_center / st, 5) if st else None,
             "stone_mid_frac": round(self.stone_mid / st, 5) if st else None,
@@ -355,6 +436,7 @@ class _BandAccum:
 def _update_band_accum(
     acc: _BandAccum,
     mask: np.ndarray,
+    wld_ok: np.ndarray,
     w: np.ndarray,
     l: np.ndarray,
     d: np.ndarray,
@@ -379,40 +461,46 @@ def _update_band_accum(
     if not np.any(mask):
         return
     n = int(mask.sum())
-    wm = w[mask]
-    lm = l[mask]
-    dm = d[mask]
-    vm = v[mask]
-    avm = abs_v[mask]
-    pm = ply[mask]
-
     acc.count += n
-    acc.sum_w += float(wm.sum(dtype=np.float64))
-    acc.sum_l += float(lm.sum(dtype=np.float64))
-    acc.sum_d += float(dm.sum(dtype=np.float64))
-    acc.sum_abs_v += float(avm.sum(dtype=np.float64))
-    acc.sum_v += float(vm.sum(dtype=np.float64))
-    acc.sum_v2 += float(np.square(vm, dtype=np.float64).sum(dtype=np.float64))
 
-    dbins = np.searchsorted(D_HIST_EDGES, dm, side="right")
-    acc.d_hist += np.bincount(dbins, minlength=len(D_HIST_LABELS))
+    # Only accumulate valid finite WLD rows so corrupted NaN/Inf rows never poison JSON output.
+    mw = mask & wld_ok
+    if np.any(mw):
+        wn = int(mw.sum())
+        wm = w[mw]
+        lm = l[mw]
+        dm = d[mw]
+        vm = v[mw]
+        avm = abs_v[mw]
+        pmw = ply[mw]
 
-    acc.near_mate += int((avm >= 0.985).sum())
-    acc.decisive += int((avm >= 0.80).sum())
-    acc.moderate += int(((avm >= 0.20) & (avm < 0.80)).sum())
-    acc.balanced += int((avm < 0.20).sum())
-    acc.soft_draw += int(((dm >= 0.60) & (avm < 0.20)).sum())
+        acc.wld_valid_n += wn
+        acc.sum_w += float(wm.sum(dtype=np.float64))
+        acc.sum_l += float(lm.sum(dtype=np.float64))
+        acc.sum_d += float(dm.sum(dtype=np.float64))
+        acc.sum_abs_v += float(avm.sum(dtype=np.float64))
+        acc.sum_v += float(vm.sum(dtype=np.float64))
+        acc.sum_v2 += float(np.square(vm, dtype=np.float64).sum(dtype=np.float64))
 
-    ev = (pm & 1) == 0
-    od = ~ev
-    en = int(ev.sum())
-    on = n - en
-    if en:
-        acc.even_n += en
-        acc.even_v_sum += float(vm[ev].sum(dtype=np.float64))
-    if on:
-        acc.odd_n += on
-        acc.odd_v_sum += float(vm[od].sum(dtype=np.float64))
+        dbins = np.searchsorted(D_HIST_EDGES, dm, side="right")
+        acc.d_hist += np.bincount(dbins, minlength=len(D_HIST_LABELS))
+
+        acc.near_mate += int((avm >= 0.985).sum())
+        acc.decisive += int((avm >= 0.80).sum())
+        acc.moderate += int(((avm >= 0.20) & (avm < 0.80)).sum())
+        acc.balanced += int((avm < 0.20).sum())
+        acc.soft_draw += int(((dm >= 0.60) & (avm < 0.20)).sum())
+
+        ev = (pmw & 1) == 0
+        od = ~ev
+        en = int(ev.sum())
+        on = wn - en
+        if en:
+            acc.even_n += en
+            acc.even_v_sum += float(vm[ev].sum(dtype=np.float64))
+        if on:
+            acc.odd_n += on
+            acc.odd_v_sum += float(vm[od].sum(dtype=np.float64))
 
     tv = td0_valid[mask]
     if np.any(tv):
@@ -438,6 +526,7 @@ def _update_band_accum(
         acc.top1_dist_le2_n += int(d2.sum())
         acc.top1_on_occ_n += int(oc.sum())
 
+    pm = ply[mask]
     acc.stone_total += int(pm.sum(dtype=np.int64))
     acc.stone_center += int(stone_center[mask].sum(dtype=np.int64))
     acc.stone_mid += int(stone_mid[mask].sum(dtype=np.int64))
@@ -474,12 +563,13 @@ def _profile_single_npz_shard(
                 "odd_own_gt_opp_rows": 0,
                 "bad_wld_rows": 0,
                 "zero_pol_rows": 0,
+                "missing_pol_rows": 0,
                 "pol_sum_min": math.inf,
                 "pol_sum_max": -math.inf,
                 "pol_sum_total": 0.0,
                 "pol_sum_n": 0,
-                "d4_keys": [],
-                "d4_macro_idx": [],
+                "d4_keys": np.empty(0, dtype="S58"),
+                "d4_macro_idx": np.empty(0, dtype=np.int8),
                 "teacher_meta": None,
             }
 
@@ -515,8 +605,9 @@ def _profile_single_npz_shard(
                 td0_sum = gt[:, 0] + gt[:, 1] + gt[:, 2]
                 td0_valid = (
                     np.isfinite(gt[:, 0:3]).all(axis=1)
-                    & (gt[:, 0:3].min(axis=1) >= -1e-4)
-                    & (np.abs(td0_sum - 1.0) <= 0.05)
+                    & (gt[:, 0:3].min(axis=1) >= -WLD_BOUNDS_EPS)
+                    & (gt[:, 0:3].max(axis=1) <= 1.0 + WLD_BOUNDS_EPS)
+                    & (np.abs(td0_sum - 1.0) <= WLD_SUM_TOL)
                 )
                 td0_draw = gt[:, 2] > 0.5
         elif "teacher_wld" in keys:
@@ -532,20 +623,23 @@ def _profile_single_npz_shard(
         l = wld[:, 1].astype(np.float64)
         d = wld[:, 2].astype(np.float64)
         wld_sum = w + l + d
-        bad_wld = (
-            (~np.isfinite(w))
-            | (~np.isfinite(l))
-            | (~np.isfinite(d))
-            | (w < -1e-4)
-            | (l < -1e-4)
-            | (d < -1e-4)
-            | (np.abs(wld_sum - 1.0) > 0.05)
+        wld_ok = (
+            np.isfinite(w)
+            & np.isfinite(l)
+            & np.isfinite(d)
+            & (w >= -WLD_BOUNDS_EPS)
+            & (l >= -WLD_BOUNDS_EPS)
+            & (d >= -WLD_BOUNDS_EPS)
+            & (w <= 1.0 + WLD_BOUNDS_EPS)
+            & (l <= 1.0 + WLD_BOUNDS_EPS)
+            & (d <= 1.0 + WLD_BOUNDS_EPS)
+            & (np.abs(wld_sum - 1.0) <= WLD_SUM_TOL)
         )
-        bad_wld_rows = int(bad_wld.sum())
-        v = w - l
+        bad_wld_rows = int((~wld_ok).sum())
+        v = np.where(wld_ok, w - l, 0.0)
         abs_v = np.abs(v)
 
-        # Extract policy.
+        # Extract policy; count missing policy arrays explicitly instead of silently skipping.
         pol_arr: np.ndarray | None = None
         if "policyTargetsNCMove" in keys:
             pol_arr = z["policyTargetsNCMove"][:, 0, :HW].astype(np.float32, copy=False)
@@ -571,12 +665,15 @@ def _profile_single_npz_shard(
     top1_dist_le2 = np.zeros(n, dtype=bool)
     top1_on_occ = np.zeros(n, dtype=bool)
     zero_pol_rows = 0
+    missing_pol_rows = 0
     pol_sum_min = math.inf
     pol_sum_max = -math.inf
     pol_sum_total = 0.0
     pol_sum_n = 0
 
-    if pol_arr is not None:
+    if pol_arr is None:
+        missing_pol_rows = n
+    else:
         fin = np.isfinite(pol_arr).all(axis=1) & (pol_arr.min(axis=1) >= 0.0)
         ps = pol_arr.sum(axis=1, dtype=np.float64)
         pol_valid = fin & (ps > 0.0)
@@ -593,7 +690,6 @@ def _profile_single_npz_shard(
             top1[pol_valid] = p_norm[np.arange(len(ps_v)), t1_idx]
             nz_cells[pol_valid] = (pol_arr[pol_valid] > 0).sum(axis=1)
 
-            # Entropy H = -sum(p * log(p)) over p > 0
             log_p = np.where(p_norm > 0.0, np.log(np.maximum(p_norm, 1e-30)), 0.0)
             h_val = -(p_norm * log_p).sum(axis=1)
             h_val = np.maximum(h_val, 0.0)
@@ -603,7 +699,6 @@ def _profile_single_npz_shard(
             occ_v = occ[pol_valid]
             top1_on_occ[pol_valid] = occ_v[np.arange(len(ps_v)), t1_idx]
 
-            # Vectorized top1 Chebyshev distance <= 2 to any occupied stone (empty board counts as local).
             ply_v = ply[pol_valid]
             near = (_DIST2_MASK[t1_idx] & occ_v).any(axis=1) | (ply_v == 0)
             top1_dist_le2[pol_valid] = near
@@ -615,7 +710,6 @@ def _profile_single_npz_shard(
     stone_edge = (occ_u8[:, _IS_EDGE_CELL]).sum(axis=1)
     stone_border = (occ_u8[:, _IS_BORDER_CELL]).sum(axis=1)
 
-    # Bounding-box span = max(max_r - min_r, max_c - min_c) + 1 for non-empty boards.
     r_occ = np.where(occ, _ROWS[None, :], -1)
     r_occ_min = np.where(occ, _ROWS[None, :], BOARD_SIZE)
     c_occ = np.where(occ, _COLS[None, :], -1)
@@ -630,7 +724,7 @@ def _profile_single_npz_shard(
     g_acc = _BandAccum()
     all_mask = np.ones(n, dtype=bool)
     _update_band_accum(
-        g_acc, all_mask, w, l, d, v, abs_v, ply, td0_valid, td0_draw,
+        g_acc, all_mask, wld_ok, w, l, d, v, abs_v, ply, td0_valid, td0_draw,
         pol_valid, top1, ent, eff_moves, nz_cells, top1_dist_le2, top1_on_occ,
         stone_center, stone_mid, stone_edge, stone_border, bbox_span,
     )
@@ -640,7 +734,7 @@ def _profile_single_npz_shard(
         acc = _BandAccum()
         m = (ply >= lo) & (ply <= hi)
         _update_band_accum(
-            acc, m, w, l, d, v, abs_v, ply, td0_valid, td0_draw,
+            acc, m, wld_ok, w, l, d, v, abs_v, ply, td0_valid, td0_draw,
             pol_valid, top1, ent, eff_moves, nz_cells, top1_dist_le2, top1_on_occ,
             stone_center, stone_mid, stone_edge, stone_border, bbox_span,
         )
@@ -653,15 +747,13 @@ def _profile_single_npz_shard(
         m = (ply >= lo) & (ply <= hi)
         macro_idx_arr[m] = midx
         _update_band_accum(
-            acc, m, w, l, d, v, abs_v, ply, td0_valid, td0_draw,
+            acc, m, wld_ok, w, l, d, v, abs_v, ply, td0_valid, td0_draw,
             pol_valid, top1, ent, eff_moves, nz_cells, top1_dist_le2, top1_on_occ,
             stone_center, stone_mid, stone_edge, stone_border, bbox_span,
         )
         macro_accs[label] = acc
 
     # D4 diversity keys (exact or deterministically sampled).
-    d4_keys: np.ndarray
-    d4_macro: np.ndarray
     if d4_keep_prob >= 1.0:
         d4_keys = _d4_canonical_keys_58(own, opp)
         d4_macro = macro_idx_arr
@@ -688,6 +780,7 @@ def _profile_single_npz_shard(
         "odd_own_gt_opp_rows": odd_own_gt_opp_rows,
         "bad_wld_rows": bad_wld_rows,
         "zero_pol_rows": zero_pol_rows,
+        "missing_pol_rows": missing_pol_rows,
         "pol_sum_min": pol_sum_min,
         "pol_sum_max": pol_sum_max,
         "pol_sum_total": pol_sum_total,
@@ -761,6 +854,31 @@ def _compute_d4_diversity(
     }
 
 
+def _estimate_total_npz_rows(files: Sequence[str]) -> int:
+    """Estimate total rows across `files`, skipping leading empty shards."""
+    non_empty_rows: list[int] = []
+    # Check up to 8 evenly spaced files (and fall back to linear scan until first non-empty shard).
+    probe_indices = sorted(set(np.linspace(0, len(files) - 1, min(8, len(files)), dtype=int).tolist()))
+    for idx in probe_indices:
+        with np.load(files[idx]) as z:
+            if "binaryInputNCHWPacked" in z.files:
+                r = int(z["binaryInputNCHWPacked"].shape[0])
+                if r > 0:
+                    non_empty_rows.append(r)
+    if not non_empty_rows:
+        for fp in files:
+            with np.load(fp) as z:
+                if "binaryInputNCHWPacked" in z.files:
+                    r = int(z["binaryInputNCHWPacked"].shape[0])
+                    if r > 0:
+                        non_empty_rows.append(r)
+                        break
+    if not non_empty_rows:
+        return 0
+    avg = sum(non_empty_rows) / len(non_empty_rows)
+    return int(round(avg * len(files)))
+
+
 def profile_ab_jsonl_dir(
     data_dir: str | Path,
     name: str | None = None,
@@ -770,13 +888,12 @@ def profile_ab_jsonl_dir(
     """Profile a raw Momoku Alpha-Beta `.jsonl.gz` selfplay directory."""
     t0 = time.time()
     root = Path(data_dir).resolve()
-    files = sorted(glob.glob(str(root / "*.jsonl.gz")))
-    if not files:
-        files = sorted(glob.glob(str(root / "**" / "*.jsonl.gz"), recursive=True))
-    if not files:
+    all_files = discover_shard_files(root, ".jsonl.gz")
+    if not all_files:
         raise FileNotFoundError(f"No .jsonl.gz shards found under {root}")
-    if max_files > 0:
-        files = files[:max_files]
+    discovered_count = len(all_files)
+    is_partial = max_files > 0 and max_files < discovered_count
+    files = all_files[:max_files] if max_files > 0 else all_files
 
     end_hist: Counter[str] = Counter()
     bd_hist: Counter[str] = Counter()
@@ -785,6 +902,9 @@ def profile_ab_jsonl_dir(
     band_counts = {b[0]: [0, 0, 0, 0] for b in MACRO_PLY_BANDS}  # [total, draw_game, mate, depth_sum]
     total_games = 0
     total_plies = 0
+    total_draw_plies = 0
+    total_mate_plies = 0
+    total_depth_sum = 0
     dup_game_hashes: Counter[str] = Counter()
     op_center = op_mid = op_edge = op_total = 0
 
@@ -831,10 +951,15 @@ def profile_ab_jsonl_dir(
                     if dp <= 0:
                         continue
                     total_plies += 1
+                    total_depth_sum += dp
+                    if is_draw:
+                        total_draw_plies += 1
                     ply_hist[min(ply, HW)] += 1
                     bd_val = str(bds[i]) if i < len(bds) else "?"
                     bd_hist[bd_val if bd_val else "exact_empty"] += 1
                     is_mate = abs(int(sc)) >= mate_thresh
+                    if is_mate:
+                        total_mate_plies += 1
                     for lbl, lo, hi in MACRO_PLY_BANDS:
                         if lo <= ply <= hi:
                             st = band_counts[lbl]
@@ -865,11 +990,18 @@ def profile_ab_jsonl_dir(
         "name": name or root.name,
         "dataset_dir": str(root),
         "dataset_kind": "ab_jsonl_gz",
+        "is_partial": is_partial,
+        "shards_discovered": discovered_count,
         "num_shards": len(files),
         "total_games": total_games,
         "unique_games": uniq_games,
         "dup_game_frac": round(extra_dup_games / max(total_games, 1), 5),
         "total_rows": total_plies,
+        "global_ab": {
+            "draw_game_frac": round(total_draw_plies / max(total_plies, 1), 5) if total_plies else None,
+            "mate_frac": round(total_mate_plies / max(total_plies, 1), 5) if total_plies else None,
+            "mean_depth": round(total_depth_sum / max(total_plies, 1), 3) if total_plies else None,
+        },
         "ply_percentiles": _percentiles_from_hist(ply_hist, (10, 25, 50, 75, 90, 95, 99)),
         "ply_ge55_frac": round(int(ply_hist[55:].sum()) / max(total_plies, 1), 6),
         "ply_ge80_frac": round(int(ply_hist[80:].sum()) / max(total_plies, 1), 6),
@@ -899,23 +1031,22 @@ def profile_npz_dataset(
     """Scan all `.npz` shards in `data_dir` and build a comprehensive `profile.json`."""
     t0 = time.time()
     root = Path(data_dir).resolve()
-    files = sorted(glob.glob(str(root / "*.npz")))
-    if not files:
-        files = sorted(glob.glob(str(root / "**" / "*.npz"), recursive=True))
-    if not files:
+    all_files = discover_shard_files(root, ".npz")
+    if not all_files:
         # Auto-fallback to AB .jsonl.gz if present.
-        if glob.glob(str(root / "*.jsonl.gz")) or glob.glob(str(root / "**" / "*.jsonl.gz"), recursive=True):
+        if discover_shard_files(root, ".jsonl.gz"):
             return profile_ab_jsonl_dir(root, name=name, max_files=max_shards)
         raise FileNotFoundError(f"No .npz or .jsonl.gz shards found under {root}")
-    if max_shards > 0:
-        files = files[:max_shards]
 
-    # Estimate total rows from first shard to compute deterministic D4 sample rate.
-    with np.load(files[0]) as z0:
-        est_per_shard = int(z0["binaryInputNCHWPacked"].shape[0])
-    est_total = max(1, est_per_shard * len(files))
+    discovered_count = len(all_files)
+    is_partial = max_shards > 0 and max_shards < discovered_count
+    files = all_files[:max_shards] if max_shards > 0 else all_files
 
-    if exact_d4:
+    est_total = _estimate_total_npz_rows(files)
+    if est_total == 0:
+        d4_keep_prob = 0.0
+        d4_mode = "empty"
+    elif exact_d4:
         d4_keep_prob = 1.0
         d4_mode = "exact"
     elif d4_max_rows <= 0:
@@ -948,6 +1079,7 @@ def profile_npz_dataset(
     odd_own_gt_opp_rows = 0
     bad_wld_rows = 0
     zero_pol_rows = 0
+    missing_pol_rows = 0
     pol_sum_min = math.inf
     pol_sum_max = -math.inf
     pol_sum_total = 0.0
@@ -959,7 +1091,8 @@ def profile_npz_dataset(
 
     for r in results:
         total_rows += r["rows"]
-        kinds[r["kind"]] += 1
+        if r["kind"] != "empty":
+            kinds[r["kind"]] += 1
         ply_hist += r["ply_hist"]
         g_acc.merge(r["global"])
         for lbl in fine_accs:
@@ -970,6 +1103,7 @@ def profile_npz_dataset(
         odd_own_gt_opp_rows += r["odd_own_gt_opp_rows"]
         bad_wld_rows += r["bad_wld_rows"]
         zero_pol_rows += r["zero_pol_rows"]
+        missing_pol_rows += r["missing_pol_rows"]
         if r["pol_sum_n"] > 0:
             pol_sum_min = min(pol_sum_min, r["pol_sum_min"])
             pol_sum_max = max(pol_sum_max, r["pol_sum_max"])
@@ -986,10 +1120,10 @@ def profile_npz_dataset(
     fine_out = {lbl: fine_accs[lbl].finalize(total_rows) for lbl, _, _ in FINE_PLY_BANDS}
     macro_out = {lbl: macro_accs[lbl].finalize(total_rows) for lbl, _, _ in MACRO_PLY_BANDS}
 
-    ply_ge55_frac = round(int(ply_hist[55:].sum()) / max(total_rows, 1), 6)
-    ply_ge80_frac = round(int(ply_hist[80:].sum()) / max(total_rows, 1), 6)
-    ply_ge95_frac = round(int(ply_hist[95:].sum()) / max(total_rows, 1), 6)
-    ply_lt55_frac = round(int(ply_hist[:55].sum()) / max(total_rows, 1), 6)
+    ply_ge55_frac = round(int(ply_hist[55:].sum()) / max(total_rows, 1), 6) if total_rows else 0.0
+    ply_ge80_frac = round(int(ply_hist[80:].sum()) / max(total_rows, 1), 6) if total_rows else 0.0
+    ply_ge95_frac = round(int(ply_hist[95:].sum()) / max(total_rows, 1), 6) if total_rows else 0.0
+    ply_lt55_frac = round(int(ply_hist[:55].sum()) / max(total_rows, 1), 6) if total_rows else 0.0
 
     # Read optional sibling manifest.json and audit.json for rich provenance.
     provenance: dict[str, Any] = {}
@@ -997,6 +1131,7 @@ def profile_npz_dataset(
     if manifest_p.is_file():
         try:
             m = json.loads(manifest_p.read_text(encoding="utf-8"))
+            p1_tea = m.get("phase1_teachers") or m.get("phase1_teacher") or {}
             provenance["manifest"] = {
                 "build_id": m.get("build_id"),
                 "name": m.get("name"),
@@ -1007,7 +1142,7 @@ def profile_npz_dataset(
                 "ab_max_ply": m.get("config", {}).get("ab_max_ply"),
                 "mcts": m.get("mcts"),
                 "ab": m.get("ab"),
-                "evalraw_provenance": m.get("phase1_teacher", {}).get("evalraw_provenance"),
+                "evalraw_provenance": p1_tea.get("evalraw_provenance") if isinstance(p1_tea, Mapping) else None,
             }
         except Exception as exc:
             provenance["manifest_error"] = str(exc)
@@ -1036,6 +1171,8 @@ def profile_npz_dataset(
         "name": name or root.name,
         "dataset_dir": str(root),
         "dataset_kind": dataset_kind,
+        "is_partial": is_partial,
+        "shards_discovered": discovered_count,
         "num_shards": len(files),
         "total_rows": int(total_rows),
         "ply_summary": {
@@ -1063,6 +1200,8 @@ def profile_npz_dataset(
         "integrity": {
             "bad_wld_rows": bad_wld_rows,
             "zero_pol_rows": zero_pol_rows,
+            "missing_pol_rows": missing_pol_rows,
+            "top1_on_occ_rows": int(g_acc.top1_on_occ_n),
             "top1_on_occ_frac": global_stats["top1_on_occ_frac"],
             "odd_stone_rows": odd_stone_rows,
             "odd_own_gt_opp_rows": odd_own_gt_opp_rows,
@@ -1131,13 +1270,16 @@ def validate_contract_schema(contract: Any) -> list[dict[str, Any]]:
         metric = r.get("metric")
         if not isinstance(metric, str) or not metric.strip():
             raise ValueError(f"Contract rule #{idx} requires non-empty string `metric`")
-        lo = r.get("min")
-        hi = r.get("max")
-        if lo is None and hi is None:
+        has_min = "min" in r
+        has_max = "max" in r
+        if not has_min and not has_max:
             raise ValueError(f"Contract rule #{idx} ({metric}) must set at least one of `min` or `max`")
-        if lo is not None and not _is_real_number(lo):
+        # Fail closed on explicit null (`min:` / `max: null`) instead of silently dropping the bound.
+        lo = r["min"] if has_min else None
+        hi = r["max"] if has_max else None
+        if has_min and not _is_real_number(lo):
             raise ValueError(f"Contract rule #{idx} ({metric}) has invalid `min`: {lo!r}")
-        if hi is not None and not _is_real_number(hi):
+        if has_max and not _is_real_number(hi):
             raise ValueError(f"Contract rule #{idx} ({metric}) has invalid `max`: {hi!r}")
         if lo is not None and hi is not None and float(lo) > float(hi):
             raise ValueError(f"Contract rule #{idx} ({metric}) has min ({lo}) > max ({hi})")
@@ -1162,12 +1304,31 @@ def validate_contract_schema(contract: Any) -> list[dict[str, Any]]:
 def check_profile_contract(
     profile: Mapping[str, Any],
     contract: Mapping[str, Any],
+    allow_partial: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate a profile against a validated distribution contract."""
+    """Evaluate a profile against a validated distribution contract (fail-closed on partial scans)."""
     rules = validate_contract_schema(contract)
     results: list[dict[str, Any]] = []
     errors = 0
     warnings = 0
+
+    if bool(profile.get("is_partial")) and not allow_partial:
+        errors += 1
+        results.append(
+            {
+                "metric": "is_partial",
+                "status": "FAIL",
+                "severity": "error",
+                "actual": 1.0,
+                "min": None,
+                "max": 0.0,
+                "reason": "partial_profile_rejected",
+                "description": (
+                    f"Profile only scanned {profile.get('num_shards')}/{profile.get('shards_discovered')} shards; "
+                    "re-run full profile without --max-shards (or pass --allow-partial for smoke checks)."
+                ),
+            }
+        )
 
     for rule in rules:
         metric = rule["metric"]
@@ -1232,18 +1393,29 @@ DEFAULT_DIFF_THRESHOLDS: dict[str, tuple[float, float]] = {
     "ply_ge80_frac": (0.015, 0.030),
     "ply_ge55_frac": (0.010, 0.025),
     "stone_edge_frac": (0.040, 0.080),
+    "mate_frac": (0.020, 0.040),
+    "draw_game_frac": (0.030, 0.060),
+    "dup_game_frac": (0.010, 0.025),
+    "mean_depth": (1.500, 3.000),
 }
 
 
 def diff_profiles(base: Mapping[str, Any], cand: Mapping[str, Any]) -> dict[str, Any]:
     """Compute structured metric deltas between a baseline and candidate profile."""
+    b_kind = base.get("dataset_kind")
+    c_kind = cand.get("dataset_kind")
+    b_is_ab = b_kind == "ab_jsonl_gz"
+    c_is_ab = c_kind == "ab_jsonl_gz"
+    if b_is_ab != c_is_ab:
+        raise ValueError(
+            f"Cannot diff incompatible dataset kinds: base={b_kind!r} vs cand={c_kind!r}"
+        )
 
     def _entry(metric_path: str, key_for_thresh: str) -> dict[str, Any]:
         _, bv = _resolve_metric(base, metric_path)
         _, cv = _resolve_metric(cand, metric_path)
         delta = None
         rel_pct = None
-        level = "OK"
         if _is_real_number(bv) and _is_real_number(cv):
             bf, cf = float(bv), float(cv)
             delta = round(cf - bf, 6)
@@ -1254,54 +1426,78 @@ def diff_profiles(base: Mapping[str, Any], cand: Mapping[str, Any]) -> dict[str,
                 level = "ALERT"
             elif abs(delta) >= w_thr:
                 level = "WARN"
+            else:
+                level = "OK"
+        else:
+            level = "N/A"
         return {
             "metric": metric_path,
-            "base": bv,
-            "cand": cv,
+            "base": bv if _is_real_number(bv) else None,
+            "cand": cv if _is_real_number(cv) else None,
             "delta": delta,
             "rel_pct": rel_pct,
             "level": level,
         }
 
-    global_rows = [
-        _entry("total_rows", "total_rows"),
-        _entry("ply_summary.ply_ge55_frac", "ply_ge55_frac"),
-        _entry("ply_summary.ply_ge80_frac", "ply_ge80_frac"),
-        _entry("ply_summary.ply_ge95_frac", "ply_ge80_frac"),
-        _entry("global.mean_w", "mean_w"),
-        _entry("global.mean_l", "mean_l"),
-        _entry("global.mean_d", "mean_d"),
-        _entry("global.mean_abs_v", "mean_abs_v"),
-        _entry("global.soft_draw_frac", "soft_draw_frac"),
-        _entry("global.near_mate_frac", "near_mate_frac"),
-        _entry("global.decisive_frac", "decisive_frac"),
-        _entry("global.mean_top1", "mean_top1"),
-        _entry("global.only_move_frac", "only_move_frac"),
-        _entry("global.multi_branch_frac", "only_move_frac"),
-        _entry("global.mean_entropy", "mean_entropy"),
-        _entry("global.mean_nz_cells", "mean_nz_cells"),
-        _entry("geometry.ply_le15_center_frac", "stone_edge_frac"),
-        _entry("geometry.ply_le15_edge_frac", "stone_edge_frac"),
-        _entry("diversity.natural_dup_factor", "natural_dup_factor"),
-    ]
-
-    macro_rows: list[dict[str, Any]] = []
-    for lbl, _, _ in MACRO_PLY_BANDS:
-        for field in ("frac", "mean_d", "mean_abs_v", "soft_draw_frac", "only_move_frac", "mean_entropy"):
-            macro_rows.append(_entry(f"macro_bands.{lbl}.{field}", field))
-
-    fine_rows: list[dict[str, Any]] = []
-    for lbl, _, _ in FINE_PLY_BANDS:
-        for field in ("frac", "mean_d", "mean_abs_v", "soft_draw_frac", "mean_top1", "mean_entropy"):
-            fine_rows.append(_entry(f"ply_bands.{lbl}.{field}", field))
+    if b_is_ab:
+        global_rows = [
+            _entry("total_games", "total_games"),
+            _entry("unique_games", "unique_games"),
+            _entry("dup_game_frac", "dup_game_frac"),
+            _entry("total_rows", "total_rows"),
+            _entry("ply_ge55_frac", "ply_ge55_frac"),
+            _entry("ply_ge80_frac", "ply_ge80_frac"),
+            _entry("global_ab.draw_game_frac", "draw_game_frac"),
+            _entry("global_ab.mate_frac", "mate_frac"),
+            _entry("global_ab.mean_depth", "mean_depth"),
+            _entry("opening_geometry.center_le3_frac", "stone_edge_frac"),
+            _entry("opening_geometry.edge_ge6_frac", "stone_edge_frac"),
+        ]
+        macro_rows: list[dict[str, Any]] = []
+        for lbl, _, _ in MACRO_PLY_BANDS:
+            for field in ("frac", "draw_game_frac", "mate_frac", "mean_depth"):
+                macro_rows.append(_entry(f"ab_macro_bands.{lbl}.{field}", field))
+        fine_rows: list[dict[str, Any]] = []
+    else:
+        global_rows = [
+            _entry("total_rows", "total_rows"),
+            _entry("ply_summary.ply_ge55_frac", "ply_ge55_frac"),
+            _entry("ply_summary.ply_ge80_frac", "ply_ge80_frac"),
+            _entry("ply_summary.ply_ge95_frac", "ply_ge80_frac"),
+            _entry("global.mean_w", "mean_w"),
+            _entry("global.mean_l", "mean_l"),
+            _entry("global.mean_d", "mean_d"),
+            _entry("global.mean_abs_v", "mean_abs_v"),
+            _entry("global.soft_draw_frac", "soft_draw_frac"),
+            _entry("global.near_mate_frac", "near_mate_frac"),
+            _entry("global.decisive_frac", "decisive_frac"),
+            _entry("global.mean_top1", "mean_top1"),
+            _entry("global.only_move_frac", "only_move_frac"),
+            _entry("global.multi_branch_frac", "only_move_frac"),
+            _entry("global.mean_entropy", "mean_entropy"),
+            _entry("global.mean_nz_cells", "mean_nz_cells"),
+            _entry("geometry.ply_le15_center_frac", "stone_edge_frac"),
+            _entry("geometry.ply_le15_edge_frac", "stone_edge_frac"),
+            _entry("diversity.natural_dup_factor", "natural_dup_factor"),
+        ]
+        macro_rows = []
+        for lbl, _, _ in MACRO_PLY_BANDS:
+            for field in ("frac", "mean_d", "mean_abs_v", "soft_draw_frac", "only_move_frac", "mean_entropy"):
+                macro_rows.append(_entry(f"macro_bands.{lbl}.{field}", field))
+        fine_rows = []
+        for lbl, _, _ in FINE_PLY_BANDS:
+            for field in ("frac", "mean_d", "mean_abs_v", "soft_draw_frac", "mean_top1", "mean_entropy"):
+                fine_rows.append(_entry(f"ply_bands.{lbl}.{field}", field))
 
     all_rows = global_rows + macro_rows + fine_rows
     return {
         "schema_version": PROFILE_SCHEMA_VERSION,
+        "dataset_kind": b_kind,
         "base_name": base.get("name"),
         "cand_name": cand.get("name"),
         "alert_count": sum(1 for r in all_rows if r["level"] == "ALERT"),
         "warn_count": sum(1 for r in all_rows if r["level"] == "WARN"),
+        "na_count": sum(1 for r in all_rows if r["level"] == "N/A"),
         "global": global_rows,
         "macro_bands": macro_rows,
         "ply_bands": fine_rows,
@@ -1310,9 +1506,10 @@ def diff_profiles(base: Mapping[str, Any], cand: Mapping[str, Any]) -> dict[str,
 
 def format_profile_table(profile: Mapping[str, Any]) -> str:
     """Format a compact, high-signal terminal summary table for one profile."""
+    partial_tag = f" [PARTIAL {profile.get('num_shards')}/{profile.get('shards_discovered')} shards]" if profile.get("is_partial") else ""
     if profile.get("dataset_kind") == "ab_jsonl_gz":
         lines = [
-            f"=== AB Raw Profile: {profile['name']} ({profile['total_games']:,} games, {profile['total_rows']:,} searched plies) ===",
+            f"=== AB Raw Profile: {profile['name']}{partial_tag} ({profile['total_games']:,} games, {profile['total_rows']:,} searched plies) ===",
             f"  unique_games={profile['unique_games']:,} (dup={profile['dup_game_frac']*100:.2f}%), "
             f"ply_ge55={profile['ply_ge55_frac']*100:.2f}%, ply_ge80={profile['ply_ge80_frac']*100:.2f}%",
             f"  end_reasons={profile['end_reason_hist']}",
@@ -1339,7 +1536,7 @@ def format_profile_table(profile: Mapping[str, Any]) -> str:
         return format(float(val) * scale, fmt)
 
     lines = [
-        f"=== Dataset Profile: {profile['name']} ({profile['total_rows']:,} rows, {profile['num_shards']} shards, {profile['dataset_kind']}) ===",
+        f"=== Dataset Profile: {profile['name']}{partial_tag} ({profile['total_rows']:,} rows, {profile['num_shards']} shards, {profile['dataset_kind']}) ===",
         f"  WLD=[{_f(g['mean_w'])}, {_f(g['mean_l'])}, {_f(g['mean_d'])}]  |W-L|={_f(g['mean_abs_v'])}  "
         f"soft_draw={_f(g['soft_draw_frac'], '.2f', 100)}%  near_mate={_f(g['near_mate_frac'], '.2f', 100)}%  "
         f"decisive={_f(g['decisive_frac'], '.2f', 100)}%",
@@ -1352,7 +1549,8 @@ def format_profile_table(profile: Mapping[str, Any]) -> str:
         f"  Geometry (ply<=15): center={_f(geo['ply_le15_center_frac'], '.1f', 100)}%  "
         f"mid={_f(geo['ply_le15_mid_frac'], '.1f', 100)}%  edge={_f(geo['ply_le15_edge_frac'], '.1f', 100)}%  "
         f"D4_dup({div['mode']})={_f(div['natural_dup_factor'], '.3f')}  "
-        f"odd_own>opp={integ['odd_own_gt_opp_frac']*100:.2f}%  occ_pol={_f(integ['top1_on_occ_frac'], '.5f')}",
+        f"odd_own>opp={integ['odd_own_gt_opp_frac']*100:.2f}%  "
+        f"occ_pol_rows={integ['top1_on_occ_rows']}  missing_pol={integ['missing_pol_rows']}  bad_wld={integ['bad_wld_rows']}",
         "",
         f"  {'fine_ply':<8} | {'frac%':>6} | {'mean_D':>6} | {'|W-L|':>6} | {'softD%':>6} | {'mate%':>5} | {'top1':>6} | {'only%':>5} | {'H':>5} | {'nz':>5}",
         "  " + "-" * 83,
@@ -1375,7 +1573,7 @@ def format_diff_table(diff: Mapping[str, Any]) -> str:
     """Format a readable side-by-side terminal diff between two profiles."""
     lines = [
         f"=== Dataset Profile Diff: {diff['base_name']} -> {diff['cand_name']} "
-        f"(ALERTS={diff['alert_count']}, WARNS={diff['warn_count']}) ===",
+        f"(ALERTS={diff['alert_count']}, WARNS={diff['warn_count']}, N/A={diff.get('na_count', 0)}) ===",
         f"  {'metric':<36} | {'base':>10} | {'cand':>10} | {'delta':>10} | {'rel%':>7} | {'flag'}",
         "  " + "-" * 88,
     ]
@@ -1421,17 +1619,14 @@ def _svg_polyline_chart(
         f'<svg viewBox="0 0 {width} {height}" class="chart" role="img" aria-label="{html.escape(title)}">',
         f'<text x="{pad_l}" y="20" class="chart-title">{html.escape(title)}</text>',
     ]
-    # Horizontal grid lines
     for k in range(5):
         yv = y_min + (y_max - y_min) * k / 4.0
         yy = _y(yv)
         parts.append(f'<line x1="{pad_l}" y1="{yy:.1f}" x2="{width-pad_r}" y2="{yy:.1f}" class="grid"/>')
         parts.append(f'<text x="{pad_l-8}" y="{yy+4:.1f}" text-anchor="end" class="axis">{yv:.2f}</text>')
-    # X labels
     for i, lbl in enumerate(x_labels):
         xx = _x(i)
         parts.append(f'<text x="{xx:.1f}" y="{height-24}" text-anchor="middle" class="axis">{html.escape(lbl)}</text>')
-    # Series polylines
     for name, color, vals in series:
         pts: list[str] = []
         circles: list[str] = []
@@ -1447,7 +1642,6 @@ def _svg_polyline_chart(
         if pts:
             parts.append(f'<polyline fill="none" stroke="{color}" stroke-width="2.2" points="{" ".join(pts)}"/>')
             parts.extend(circles)
-    # Legend
     lx = pad_l
     for name, color, _ in series:
         parts.append(f'<rect x="{lx}" y="{height-14}" width="10" height="10" fill="{color}" rx="2"/>')
@@ -1465,21 +1659,11 @@ def render_html_report(
     """Render a standalone, offline-capable HTML report comparing 1..N profiles."""
     if not profiles:
         raise ValueError("At least one profile is required to render HTML report")
+    is_ab_flags = {p.get("dataset_kind") == "ab_jsonl_gz" for p in profiles}
+    if len(is_ab_flags) > 1:
+        raise ValueError("Cannot mix ab_jsonl_gz and NPZ profiles in a single HTML report")
+    is_ab = next(iter(is_ab_flags))
     palette = ("#2563eb", "#dc2626", "#16a34a", "#d97706", "#7c3aed", "#0891b2")
-    x_labels = [b[0] for b in FINE_PLY_BANDS]
-
-    def _series(metric: str) -> list[tuple[str, str, list[float | None]]]:
-        out = []
-        for i, p in enumerate(profiles):
-            color = palette[i % len(palette)]
-            vals = [p.get("ply_bands", {}).get(lbl, {}).get(metric) for lbl in x_labels]
-            out.append((str(p.get("name", f"ds{i}")), color, vals))
-        return out
-
-    chart_d = _svg_polyline_chart("Mean Draw Probability (mean_d) across 12 Ply Bands", x_labels, _series("mean_d"), 0.0, 1.0)
-    chart_v = _svg_polyline_chart("Value Sharpness (mean |W-L|) across 12 Ply Bands", x_labels, _series("mean_abs_v"), 0.0, 1.0)
-    chart_sd = _svg_polyline_chart("Dead-Draw Concentration (D>=0.6 & |W-L|<0.2)", x_labels, _series("soft_draw_frac"), 0.0, 1.0)
-    chart_ent = _svg_polyline_chart("Policy Entropy (H) across 12 Ply Bands", x_labels, _series("mean_entropy"), 0.0, 3.5)
 
     def _fmt(v: Any, pct: bool = False) -> str:
         if v is None:
@@ -1488,51 +1672,6 @@ def render_html_report(
             return f"{v:,}"
         fv = float(v)
         return f"{fv*100:.2f}%" if pct else f"{fv:.4f}"
-
-    summary_rows_html = []
-    for i, p in enumerate(profiles):
-        g = p.get("global", {})
-        ps = p.get("ply_summary", {})
-        geo = p.get("geometry", {})
-        div = p.get("diversity", {})
-        color = palette[i % len(palette)]
-        summary_rows_html.append(
-            "<tr>"
-            f'<td><span class="dot" style="background:{color}"></span><strong>{html.escape(str(p.get("name")))}</strong></td>'
-            f"<td>{_fmt(p.get('total_rows'))}</td>"
-            f"<td>{_fmt(g.get('mean_d'), True)}</td>"
-            f"<td>{_fmt(g.get('mean_abs_v'))}</td>"
-            f"<td>{_fmt(g.get('soft_draw_frac'), True)}</td>"
-            f"<td>{_fmt(g.get('near_mate_frac'), True)}</td>"
-            f"<td>{_fmt(ps.get('ply_ge55_frac'), True)}</td>"
-            f"<td>{_fmt(ps.get('ply_ge80_frac'), True)}</td>"
-            f"<td>{_fmt(g.get('only_move_frac'), True)}</td>"
-            f"<td>{_fmt(g.get('mean_entropy'))}</td>"
-            f"<td>{_fmt(geo.get('ply_le15_edge_frac'), True)}</td>"
-            f"<td>{_fmt(div.get('natural_dup_factor'))}</td>"
-            "</tr>"
-        )
-
-    macro_table_rows = []
-    for lbl, _, _ in MACRO_PLY_BANDS:
-        for i, p in enumerate(profiles):
-            b = p.get("macro_bands", {}).get(lbl, {})
-            color = palette[i % len(palette)]
-            macro_table_rows.append(
-                "<tr>"
-                f"<td><strong>{html.escape(lbl)}</strong></td>"
-                f'<td><span class="dot" style="background:{color}"></span>{html.escape(str(p.get("name")))}</td>'
-                f"<td>{_fmt(b.get('frac'), True)}</td>"
-                f"<td>{_fmt(b.get('mean_d'), True)}</td>"
-                f"<td>{_fmt(b.get('mean_abs_v'))}</td>"
-                f"<td>{_fmt(b.get('soft_draw_frac'), True)}</td>"
-                f"<td>{_fmt(b.get('near_mate_frac'), True)}</td>"
-                f"<td>{_fmt(b.get('mean_top1'))}</td>"
-                f"<td>{_fmt(b.get('only_move_frac'), True)}</td>"
-                f"<td>{_fmt(b.get('mean_entropy'))}</td>"
-                f"<td>{_fmt(b.get('mean_nz_cells'))}</td>"
-                "</tr>"
-            )
 
     contract_html = ""
     if contract_result is not None:
@@ -1558,6 +1697,138 @@ def render_html_report(
             "<table><thead><tr><th>Status</th><th>Metric</th><th>Actual</th><th>Allowed Range</th><th>Note</th></tr></thead>"
             f"<tbody>{''.join(crows)}</tbody></table></section>"
         )
+
+    if is_ab:
+        x_labels = [b[0] for b in MACRO_PLY_BANDS]
+
+        def _ab_series(metric: str) -> list[tuple[str, str, list[float | None]]]:
+            out = []
+            for i, p in enumerate(profiles):
+                vals = [p.get("ab_macro_bands", {}).get(lbl, {}).get(metric) for lbl in x_labels]
+                out.append((str(p.get("name", f"ab{i}")), palette[i % len(palette)], vals))
+            return out
+
+        c1 = _svg_polyline_chart("AB Tactical Mate Density (|sc|>=20k) by Ply Band", x_labels, _ab_series("mate_frac"), 0.0, 1.0)
+        c2 = _svg_polyline_chart("AB Draw-Game Position Share by Ply Band", x_labels, _ab_series("draw_game_frac"), 0.0, 1.0)
+        c3 = _svg_polyline_chart("AB Mean Search Depth by Ply Band", x_labels, _ab_series("mean_depth"), 0.0, 40.0)
+        c4 = _svg_polyline_chart("AB Ply-Band Share", x_labels, _ab_series("frac"), 0.0, 1.0)
+
+        sum_rows = []
+        for i, p in enumerate(profiles):
+            ga = p.get("global_ab", {})
+            og = p.get("opening_geometry", {})
+            color = palette[i % len(palette)]
+            sum_rows.append(
+                "<tr>"
+                f'<td><span class="dot" style="background:{color}"></span><strong>{html.escape(str(p.get("name")))}</strong></td>'
+                f"<td>{_fmt(p.get('total_games'))}</td>"
+                f"<td>{_fmt(p.get('total_rows'))}</td>"
+                f"<td>{_fmt(p.get('dup_game_frac'), True)}</td>"
+                f"<td>{_fmt(ga.get('draw_game_frac'), True)}</td>"
+                f"<td>{_fmt(ga.get('mate_frac'), True)}</td>"
+                f"<td>{_fmt(ga.get('mean_depth'))}</td>"
+                f"<td>{_fmt(p.get('ply_ge55_frac'), True)}</td>"
+                f"<td>{_fmt(p.get('ply_ge80_frac'), True)}</td>"
+                f"<td>{_fmt(og.get('center_le3_frac'), True)}</td>"
+                f"<td>{_fmt(og.get('edge_ge6_frac'), True)}</td>"
+                "</tr>"
+            )
+        macro_rows = []
+        for lbl in x_labels:
+            for i, p in enumerate(profiles):
+                b = p.get("ab_macro_bands", {}).get(lbl, {})
+                color = palette[i % len(palette)]
+                macro_rows.append(
+                    "<tr>"
+                    f"<td><strong>{html.escape(lbl)}</strong></td>"
+                    f'<td><span class="dot" style="background:{color}"></span>{html.escape(str(p.get("name")))}</td>'
+                    f"<td>{_fmt(b.get('frac'), True)}</td>"
+                    f"<td>{_fmt(b.get('draw_game_frac'), True)}</td>"
+                    f"<td>{_fmt(b.get('mate_frac'), True)}</td>"
+                    f"<td>{_fmt(b.get('mean_depth'))}</td>"
+                    "</tr>"
+                )
+        summary_table = (
+            "<table><thead><tr><th>Dataset</th><th>Games</th><th>Plies</th><th>Dup Games</th><th>Draw Share</th>"
+            "<th>Mate Density</th><th>Mean Depth</th><th>Ply ≥55</th><th>Ply ≥80</th><th>Open Center</th><th>Open Edge</th></tr></thead>"
+            f"<tbody>{''.join(sum_rows)}</tbody></table>"
+        )
+        macro_table = (
+            "<table><thead><tr><th>Band</th><th>Dataset</th><th>Share</th><th>Draw-Game Share</th>"
+            "<th>Mate Density</th><th>Mean Depth</th></tr></thead>"
+            f"<tbody>{''.join(macro_rows)}</tbody></table>"
+        )
+        charts_html = f'<div class="grid-charts"><div class="card">{c1}</div><div class="card">{c2}</div><div class="card">{c3}</div><div class="card">{c4}</div></div>'
+    else:
+        x_labels = [b[0] for b in FINE_PLY_BANDS]
+
+        def _series(metric: str) -> list[tuple[str, str, list[float | None]]]:
+            out = []
+            for i, p in enumerate(profiles):
+                color = palette[i % len(palette)]
+                vals = [p.get("ply_bands", {}).get(lbl, {}).get(metric) for lbl in x_labels]
+                out.append((str(p.get("name", f"ds{i}")), color, vals))
+            return out
+
+        chart_d = _svg_polyline_chart("Mean Draw Probability (mean_d) across 12 Ply Bands", x_labels, _series("mean_d"), 0.0, 1.0)
+        chart_v = _svg_polyline_chart("Value Sharpness (mean |W-L|) across 12 Ply Bands", x_labels, _series("mean_abs_v"), 0.0, 1.0)
+        chart_sd = _svg_polyline_chart("Dead-Draw Concentration (D>=0.6 & |W-L|<0.2)", x_labels, _series("soft_draw_frac"), 0.0, 1.0)
+        chart_ent = _svg_polyline_chart("Policy Entropy (H) across 12 Ply Bands", x_labels, _series("mean_entropy"), 0.0, 3.5)
+
+        summary_rows_html = []
+        for i, p in enumerate(profiles):
+            g = p.get("global", {})
+            ps = p.get("ply_summary", {})
+            geo = p.get("geometry", {})
+            div = p.get("diversity", {})
+            color = palette[i % len(palette)]
+            summary_rows_html.append(
+                "<tr>"
+                f'<td><span class="dot" style="background:{color}"></span><strong>{html.escape(str(p.get("name")))}</strong></td>'
+                f"<td>{_fmt(p.get('total_rows'))}</td>"
+                f"<td>{_fmt(g.get('mean_d'), True)}</td>"
+                f"<td>{_fmt(g.get('mean_abs_v'))}</td>"
+                f"<td>{_fmt(g.get('soft_draw_frac'), True)}</td>"
+                f"<td>{_fmt(g.get('near_mate_frac'), True)}</td>"
+                f"<td>{_fmt(ps.get('ply_ge55_frac'), True)}</td>"
+                f"<td>{_fmt(ps.get('ply_ge80_frac'), True)}</td>"
+                f"<td>{_fmt(g.get('only_move_frac'), True)}</td>"
+                f"<td>{_fmt(g.get('mean_entropy'))}</td>"
+                f"<td>{_fmt(geo.get('ply_le15_edge_frac'), True)}</td>"
+                f"<td>{_fmt(div.get('natural_dup_factor'))}</td>"
+                "</tr>"
+            )
+        macro_table_rows = []
+        for lbl, _, _ in MACRO_PLY_BANDS:
+            for i, p in enumerate(profiles):
+                b = p.get("macro_bands", {}).get(lbl, {})
+                color = palette[i % len(palette)]
+                macro_table_rows.append(
+                    "<tr>"
+                    f"<td><strong>{html.escape(lbl)}</strong></td>"
+                    f'<td><span class="dot" style="background:{color}"></span>{html.escape(str(p.get("name")))}</td>'
+                    f"<td>{_fmt(b.get('frac'), True)}</td>"
+                    f"<td>{_fmt(b.get('mean_d'), True)}</td>"
+                    f"<td>{_fmt(b.get('mean_abs_v'))}</td>"
+                    f"<td>{_fmt(b.get('soft_draw_frac'), True)}</td>"
+                    f"<td>{_fmt(b.get('near_mate_frac'), True)}</td>"
+                    f"<td>{_fmt(b.get('mean_top1'))}</td>"
+                    f"<td>{_fmt(b.get('only_move_frac'), True)}</td>"
+                    f"<td>{_fmt(b.get('mean_entropy'))}</td>"
+                    f"<td>{_fmt(b.get('mean_nz_cells'))}</td>"
+                    "</tr>"
+                )
+        summary_table = (
+            "<table><thead><tr><th>Dataset</th><th>Rows</th><th>Mean D</th><th>Mean |W-L|</th><th>Soft Draw</th>"
+            "<th>Near Mate</th><th>Ply ≥55</th><th>Ply ≥80</th><th>Only-Move</th><th>Policy H</th><th>Edge (≤15)</th><th>D4 Dup</th></tr></thead>"
+            f"<tbody>{''.join(summary_rows_html)}</tbody></table>"
+        )
+        macro_table = (
+            "<table><thead><tr><th>Band</th><th>Dataset</th><th>Share</th><th>Mean D</th><th>Mean |W-L|</th><th>Soft Draw</th>"
+            "<th>Near Mate</th><th>Top1</th><th>Only-Move</th><th>Policy H</th><th>NZ Cells</th></tr></thead>"
+            f"<tbody>{''.join(macro_table_rows)}</tbody></table>"
+        )
+        charts_html = f'<div class="grid-charts"><div class="card">{chart_d}</div><div class="card">{chart_v}</div><div class="card">{chart_sd}</div><div class="card">{chart_ent}</div></div>'
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1599,35 +1870,14 @@ def render_html_report(
 
 <section>
 <h2>Global Summary Comparison</h2>
-<table>
-  <thead>
-    <tr>
-      <th>Dataset</th><th>Rows</th><th>Mean D</th><th>Mean |W-L|</th><th>Soft Draw</th><th>Near Mate</th>
-      <th>Ply ≥55</th><th>Ply ≥80</th><th>Only-Move</th><th>Policy H</th><th>Edge (≤15)</th><th>D4 Dup</th>
-    </tr>
-  </thead>
-  <tbody>{''.join(summary_rows_html)}</tbody>
-</table>
+{summary_table}
 </section>
 
-<div class="grid-charts">
-  <div class="card">{chart_d}</div>
-  <div class="card">{chart_v}</div>
-  <div class="card">{chart_sd}</div>
-  <div class="card">{chart_ent}</div>
-</div>
+{charts_html}
 
 <section>
 <h2>Macro Ply-Band Breakdown (0-15 / 16-35 / 36-54 / 55-79 / 80+)</h2>
-<table>
-  <thead>
-    <tr>
-      <th>Band</th><th>Dataset</th><th>Share</th><th>Mean D</th><th>Mean |W-L|</th><th>Soft Draw</th>
-      <th>Near Mate</th><th>Top1</th><th>Only-Move</th><th>Policy H</th><th>NZ Cells</th>
-    </tr>
-  </thead>
-  <tbody>{''.join(macro_table_rows)}</tbody>
-</table>
+{macro_table}
 </section>
 </body>
 </html>
@@ -1644,9 +1894,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_prof = sub.add_parser("profile", help="Scan a dataset directory and emit profile.json (+ optional HTML).")
     p_prof.add_argument("--dir", required=True, help="Dataset directory (.npz or AB .jsonl.gz shards)")
     p_prof.add_argument("--name", default=None, help="Logical dataset label (defaults to directory basename)")
-    p_prof.add_argument("--out", default=None, help="Output profile JSON path (default: <dir>/profile.json)")
+    p_prof.add_argument("--out", default=None, help="Output profile JSON path (default: <dir>/profile.json, or profile.partial.json when --max-shards is partial)")
     p_prof.add_argument("--html", default=None, help="Optional standalone HTML report output path")
     p_prof.add_argument("--contract", default=None, help="Optional YAML distribution contract to evaluate")
+    p_prof.add_argument("--allow-partial", action="store_true", help="Allow contract checks against partial (--max-shards) profiles")
     p_prof.add_argument("--workers", type=int, default=4, help="Parallel shard reader threads (default: 4)")
     p_prof.add_argument("--d4-max-rows", type=int, default=500_000, help="Target sample rows for D4 uniqueness (default: 500000; 0 disables)")
     p_prof.add_argument("--exact-d4", action="store_true", help="Compute exact D4 uniqueness across 100% of rows")
@@ -1662,6 +1913,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_chk = sub.add_parser("check", help="Validate a profile against a YAML distribution contract (fail-closed).")
     p_chk.add_argument("--profile", required=True, help="profile.json path or dataset directory containing profile.json")
     p_chk.add_argument("--contract", required=True, help="YAML distribution contract path")
+    p_chk.add_argument("--allow-partial", action="store_true", help="Allow checking partial (--max-shards) profiles")
     p_chk.add_argument("--json", default=None, help="Optional output path for contract check result JSON")
     p_chk.add_argument("--html", default=None, help="Optional output path for HTML report with contract badge")
 
@@ -1670,6 +1922,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rep.add_argument("--out", required=True, help="Output HTML path")
     p_rep.add_argument("--title", default="Momoku Dataset X-Ray Comparison", help="HTML report title")
     p_rep.add_argument("--contract", default=None, help="Optional contract YAML checked against the last profile")
+    p_rep.add_argument("--allow-partial", action="store_true", help="Allow contract check against partial profiles")
 
     args = parser.parse_args(argv)
 
@@ -1683,15 +1936,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             seed=args.seed,
             max_shards=args.max_shards,
         )
-        out_path = Path(args.out) if args.out else (Path(args.dir) / "profile.json")
+        default_name = "profile.partial.json" if prof.get("is_partial") else "profile.json"
+        out_path = Path(args.out) if args.out else (Path(args.dir) / default_name)
         _atomic_write_json(out_path, prof)
         print(format_profile_table(prof))
         print(f"\nWrote profile: {out_path} ({prof['elapsed_s']:.2f}s)")
 
         c_res = None
         if args.contract:
-            contract = yaml.safe_load(Path(args.contract).read_text(encoding="utf-8"))
-            c_res = check_profile_contract(prof, contract)
+            contract = load_yaml_strict(Path(args.contract).read_text(encoding="utf-8"))
+            c_res = check_profile_contract(prof, contract, allow_partial=args.allow_partial)
             _print_contract_result(c_res)
         if args.html:
             html_doc = render_html_report([prof], contract_result=c_res, title=f"Dataset X-Ray: {prof['name']}")
@@ -1720,8 +1974,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.cmd == "check":
         prof = load_profile_or_dir(args.profile)
-        contract = yaml.safe_load(Path(args.contract).read_text(encoding="utf-8"))
-        c_res = check_profile_contract(prof, contract)
+        contract = load_yaml_strict(Path(args.contract).read_text(encoding="utf-8"))
+        c_res = check_profile_contract(prof, contract, allow_partial=args.allow_partial)
         _print_contract_result(c_res)
         if args.json:
             _atomic_write_json(Path(args.json), c_res)
@@ -1734,8 +1988,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         profs = [load_profile_or_dir(p) for p in args.profiles]
         c_res = None
         if args.contract:
-            contract = yaml.safe_load(Path(args.contract).read_text(encoding="utf-8"))
-            c_res = check_profile_contract(profs[-1], contract)
+            contract = load_yaml_strict(Path(args.contract).read_text(encoding="utf-8"))
+            c_res = check_profile_contract(profs[-1], contract, allow_partial=args.allow_partial)
         html_doc = render_html_report(profs, contract_result=c_res, title=args.title)
         _atomic_write_text(Path(args.out), html_doc)
         print(f"Wrote HTML report ({len(profs)} dataset(s)): {args.out}")

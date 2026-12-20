@@ -16,10 +16,14 @@ rules:
     max: 0
     severity: error
     description: Zero invalid or all-zero policy rows.
-  - metric: integrity.top1_on_occ_frac
-    max: 0.0
+  - metric: integrity.missing_pol_rows
+    max: 0
     severity: error
-    description: Policy top-1 move must never fall on an occupied square.
+    description: Zero rows from shards missing policy target arrays.
+  - metric: integrity.top1_on_occ_rows
+    max: 0
+    severity: error
+    description: Exact zero-tolerance check that policy top-1 move never falls on an occupied square.
   - metric: integrity.odd_own_gt_opp_frac
     max: 0.25
     severity: error
