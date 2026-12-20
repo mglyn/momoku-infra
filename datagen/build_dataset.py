@@ -2079,7 +2079,7 @@ def _strict_bool(raw: Mapping[str, Any], key: str, default: bool) -> bool:
 
 
 def _strict_int(raw: Mapping[str, Any], key: str, default: int) -> int:
-    if key not in raw or raw[key] is None:
+    if key not in raw:
         return default
     val = raw[key]
     if type(val) is not int:
