@@ -37,6 +37,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import tempfile
 import time
 from typing import Any
 import uuid
@@ -59,6 +60,19 @@ from clean_npz import (  # noqa: E402
     valid_board_mask,
     valid_wld_mask,
     validate_npz_shard_schema,
+)
+from dataset_profile import (  # noqa: E402
+    FINE_PLY_BANDS,
+    check_profile_contract,
+    extract_manifest_provenance,
+    finalize_npz_results,
+    format_contract_result,
+    format_profile_table,
+    load_yaml_strict,
+    profile_npz_arrays,
+    profile_npz_dataset,
+    render_html_report,
+    validate_contract_schema,
 )
 from unify_dataset import (  # noqa: E402
     ON_BOARD_PACKED,
@@ -150,11 +164,11 @@ def sha256_file(path: str | Path) -> str:
     return h.hexdigest()
 
 
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
-        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -162,6 +176,10 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         except OSError:
             pass
         raise
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    _atomic_write_text(path, json.dumps(payload, indent=2, allow_nan=False) + "\n")
 
 
 def _find_existing_data_shards(
@@ -192,7 +210,10 @@ POL_SCALE = 60000
 DEFAULT_POLICY_SUM = 30000
 AUDIT_FILENAME = "audit.json"
 MANIFEST_FILENAME = "manifest.json"
+PROFILE_FILENAME = "profile.json"
+REPORT_HTML_FILENAME = "dataset_report.html"
 BUILD_LOCK_FILENAME = ".build.lock"
+_FINE_PLY_BAND_MAP: dict[str, tuple[int, int]] = {lbl: (lo, hi) for lbl, lo, hi in FINE_PLY_BANDS}
 
 VALID_TEACHER_MODES = ("paired_teacher", "pure_b24_npz", "evalraw_npz")
 VALID_AB_BD_POLICIES = ("strict_empty", "include_fallback_e")
@@ -279,6 +300,54 @@ def _strict_bool_value(key: str, val: Any) -> bool:
     return val
 
 
+def _strict_real_value(
+    key: str,
+    val: Any,
+    *,
+    lo: float = 0.0,
+    hi: float = 1.0,
+    strict_lo: bool = False,
+    strict_hi: bool = False,
+) -> float:
+    """Validate a finite numeric config value (rejecting bool, None, NaN, Inf, and out-of-range)."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"Config key {key!r} must be a finite number, got {type(val).__name__} ({val!r}).")
+    fv = float(val)
+    if not math.isfinite(fv):
+        raise ValueError(f"Config key {key!r} must be finite, got {val!r}.")
+    lo_ok = (fv > lo) if strict_lo else (fv >= lo)
+    hi_ok = (fv < hi) if strict_hi else (fv <= hi)
+    if not (lo_ok and hi_ok):
+        lbr = "(" if strict_lo else "["
+        rbr = ")" if strict_hi else "]"
+        raise ValueError(f"Config key {key!r} must be in {lbr}{lo}, {hi}{rbr}, got {fv}.")
+    return fv
+
+
+def _validate_ply_band_probs(key: str, mapping: Any) -> dict[str, float]:
+    """Validate per-fine-ply-band keep probability overrides (exact FINE_PLY_BANDS keys, values in [0, 1])."""
+    if not isinstance(mapping, Mapping):
+        raise ValueError(f"Config key {key!r} must be a mapping of ply-band -> keep_prob, got {type(mapping).__name__}.")
+    out: dict[str, float] = {}
+    for band, prob in mapping.items():
+        if not isinstance(band, str) or band not in _FINE_PLY_BAND_MAP:
+            raise ValueError(
+                f"Config key {key!r} contains unknown ply band {band!r}; "
+                f"valid bands: {list(_FINE_PLY_BAND_MAP.keys())}"
+            )
+        out[band] = _strict_real_value(f"{key}.{band}", prob, lo=0.0, hi=1.0)
+    return out
+
+
+def _build_ply_keep_table(base_prob: float, by_band: Mapping[str, float]) -> np.ndarray:
+    """Build a 226-entry float64 keep-probability lookup table indexed by stone count (0..HW)."""
+    tbl = np.full(HW + 1, float(base_prob), dtype=np.float64)
+    for band, prob in by_band.items():
+        lo, hi = _FINE_PLY_BAND_MAP[band]
+        tbl[lo : min(hi, HW) + 1] = float(prob)
+    return tbl
+
+
 @dataclass
 class TeacherSourceSpec:
     name: str
@@ -337,6 +406,15 @@ class DatasetBuildConfig:
     ab_draw_cap_policy: str = "keep"
     ab_min_ply: int = 3
     ab_max_ply: int = HW - 1
+    mcts_min_ply: int = 0
+    mcts_max_ply: int = HW - 1
+    mcts_draw_keep_prob: float = 1.0
+    mcts_draw_keep_by_ply_band: dict[str, float] = field(default_factory=dict)
+    ab_draw_keep_prob: float = 1.0
+    ab_draw_keep_by_ply_band: dict[str, float] = field(default_factory=dict)
+    draw_threshold: float = 0.5
+    auto_profile: bool = True
+    contract_path: str = ""
     min_source_frac: float = 0.001
     max_row_deficit: int = 0
     overwrite: bool = False
@@ -345,6 +423,7 @@ class DatasetBuildConfig:
     def __post_init__(self) -> None:
         self.overwrite = _strict_bool_value("overwrite", self.overwrite)
         self.keep_temp = _strict_bool_value("keep_temp", self.keep_temp)
+        self.auto_profile = _strict_bool_value("auto_profile", self.auto_profile)
 
 
 def hash_buckets(canon_board: np.ndarray, num_buckets: int) -> np.ndarray:
@@ -758,6 +837,36 @@ def validate_build_config(cfg: DatasetBuildConfig) -> None:
             f"ab_min_ply/ab_max_ply must satisfy 0 <= ab_min_ply <= ab_max_ply < {HW}, "
             f"got ({cfg.ab_min_ply}, {cfg.ab_max_ply})"
         )
+    if type(cfg.mcts_min_ply) is not int or type(cfg.mcts_max_ply) is not int:
+        raise ValueError(
+            f"mcts_min_ply and mcts_max_ply must be integers, got ({cfg.mcts_min_ply!r}, {cfg.mcts_max_ply!r})"
+        )
+    if not (0 <= cfg.mcts_min_ply <= cfg.mcts_max_ply < HW):
+        raise ValueError(
+            f"mcts_min_ply/mcts_max_ply must satisfy 0 <= mcts_min_ply <= mcts_max_ply < {HW}, "
+            f"got ({cfg.mcts_min_ply}, {cfg.mcts_max_ply})"
+        )
+    cfg.mcts_draw_keep_prob = _strict_real_value("mcts_draw_keep_prob", cfg.mcts_draw_keep_prob, lo=0.0, hi=1.0)
+    cfg.mcts_draw_keep_by_ply_band = _validate_ply_band_probs(
+        "mcts_draw_keep_by_ply_band", cfg.mcts_draw_keep_by_ply_band
+    )
+    cfg.ab_draw_keep_prob = _strict_real_value("ab_draw_keep_prob", cfg.ab_draw_keep_prob, lo=0.0, hi=1.0)
+    cfg.ab_draw_keep_by_ply_band = _validate_ply_band_probs(
+        "ab_draw_keep_by_ply_band", cfg.ab_draw_keep_by_ply_band
+    )
+    cfg.draw_threshold = _strict_real_value(
+        "draw_threshold", cfg.draw_threshold, lo=0.0, hi=1.0, strict_lo=True, strict_hi=True
+    )
+    if not isinstance(cfg.contract_path, str):
+        raise ValueError(f"contract_path must be a string path, got {type(cfg.contract_path).__name__}")
+    if cfg.contract_path.strip():
+        if not cfg.auto_profile:
+            raise ValueError("contract_path requires auto_profile=true (cannot enforce distribution contract without profiling).")
+        cp = Path(cfg.contract_path)
+        if not cp.is_file():
+            raise FileNotFoundError(f"Distribution contract file not found: {cfg.contract_path}")
+        raw_contract = load_yaml_strict(cp.read_text(encoding="utf-8"))
+        validate_contract_schema(raw_contract)
     if not (0.0 <= cfg.min_source_frac <= 1.0):
         raise ValueError(f"min_source_frac must be in [0, 1], got {cfg.min_source_frac}")
     if cfg.max_row_deficit < 0:
@@ -829,8 +938,8 @@ def _managed_top_level_shards(out_dir: Path, shard_prefix: str) -> list[Path]:
     return sorted(p for p in out_dir.iterdir() if p.is_file() and num_pat.fullmatch(p.name))
 
 
-def _preflight_inputs_and_output_dir(cfg: DatasetBuildConfig, out_dir: Path) -> None:
-    """Validate all input files/pairings and output-directory cleanliness BEFORE touching any existing output."""
+def _preflight_inputs(cfg: DatasetBuildConfig) -> None:
+    """Validate all input files/pairings BEFORE touching output_dir or acquiring any lock."""
     # 1. Holdout files must exist
     for p in list(cfg.exclude_json_books) + list(cfg.exclude_jsonl_bench):
         if not os.path.isfile(p):
@@ -847,6 +956,11 @@ def _preflight_inputs_and_output_dir(cfg: DatasetBuildConfig, out_dir: Path) -> 
         for ab in cfg.raw_ab_sources:
             if not _list_files_literal(ab.src_dir, ".jsonl.gz"):
                 raise DatasetAuditError(f"AB source {ab.name!r} has 0 .jsonl.gz files in {ab.src_dir}")
+
+
+def _preflight_inputs_and_output_dir(cfg: DatasetBuildConfig, out_dir: Path) -> None:
+    """Validate all input files/pairings and output-directory cleanliness BEFORE touching any existing output."""
+    _preflight_inputs(cfg)
 
     # 4. Output directory safety: forbid nested/foreign data shards even under overwrite=True!
     if out_dir.exists():
@@ -899,6 +1013,9 @@ def _phase1_index_teachers(cfg: DatasetBuildConfig, work_dir: Path, inv_perms: n
     total = 0
     evalraw_meta_ref: tuple[str, dict[str, Any]] | None = None
     evalraw_no_meta_src: str | None = None
+    evalraw_meta_shards = 0
+    katago_sha256_seen: dict[str, str] = {}
+    katago_sha256_shards = 0
     try:
         for ts in cfg.teacher_sources:
             pairs = _pair_teacher_files(ts)
@@ -956,6 +1073,22 @@ def _phase1_index_teachers(cfg: DatasetBuildConfig, work_dir: Path, inv_perms: n
                                     f"Teacher provenance mismatch between {evalraw_meta_ref[0]} ({evalraw_meta_ref[1]}) "
                                     f"and {shard_label} ({prov_sig}). Refusing to mix incompatible teacher caches."
                                 )
+                            evalraw_meta_shards += 1
+                            if "katago_sha256" in meta_obj:
+                                ksha = meta_obj["katago_sha256"]
+                                if not isinstance(ksha, str) or not ksha.strip():
+                                    raise DatasetAuditError(
+                                        f"Teacher shard {shard_label} teacher_meta_json has invalid 'katago_sha256': {ksha!r}."
+                                    )
+                                ksha_clean = ksha.strip()
+                                if katago_sha256_seen and ksha_clean not in katago_sha256_seen:
+                                    prev_sha, prev_lbl = next(iter(katago_sha256_seen.items()))
+                                    raise DatasetAuditError(
+                                        f"Teacher katago_sha256 mismatch between {prev_lbl} ({prev_sha}) "
+                                        f"and {shard_label} ({ksha_clean}). Refusing to mix teacher caches from different katago binaries."
+                                    )
+                                katago_sha256_seen.setdefault(ksha_clean, shard_label)
+                                katago_sha256_shards += 1
                         else:
                             if evalraw_meta_ref is not None:
                                 raise DatasetAuditError(
@@ -1036,10 +1169,16 @@ def _phase1_index_teachers(cfg: DatasetBuildConfig, work_dir: Path, inv_perms: n
     finally:
         for fh in tea_fhs:
             fh.close()
+    evalraw_prov_out: dict[str, Any] | None = None
+    if evalraw_meta_ref is not None:
+        evalraw_prov_out = dict(evalraw_meta_ref[1])
+        if katago_sha256_seen:
+            evalraw_prov_out["katago_sha256"] = next(iter(katago_sha256_seen.keys()))
+            evalraw_prov_out["katago_sha256_coverage"] = f"{katago_sha256_shards}/{evalraw_meta_shards}"
     return {
         "total_indexed": total,
         "per_source": per_source,
-        "evalraw_provenance": evalraw_meta_ref[1] if evalraw_meta_ref is not None else None,
+        "evalraw_provenance": evalraw_prov_out,
         "elapsed_s": round(time.time() - t0, 2),
     }
 
@@ -1052,7 +1191,12 @@ def _phase2a_ingest_mcts(
     total_raw = 0
     total_kept = 0
     total_excl = 0
+    dropped_ply_bounds = 0
+    dropped_draw_shaping = 0
+    raw_td0_draw_rows = 0
     per_source_in: dict[str, int] = {}
+    mcts_ply_keep_table = _build_ply_keep_table(cfg.mcts_draw_keep_prob, cfg.mcts_draw_keep_by_ply_band)
+    mcts_shape_rng = np.random.default_rng([cfg.seed, 0x4D435453])
     try:
         for src_id, ms in enumerate(cfg.raw_mcts_sources):
             files = discover_mcts_train_npz_files(ms.src_dir)
@@ -1064,6 +1208,7 @@ def _phase2a_ingest_mcts(
                     bn = z["binaryInputNCHWPacked"][:, :3, :].astype(np.uint8, copy=False)
                     gt_all = z["globalTargetsNC"].astype(np.float32, copy=False)
                     wld = gt_all[:, 16:19]
+                    td0 = gt_all[:, 0:3]
                     pol = z["policyTargetsNCMove"][:, 0, :HW].astype(np.float32, copy=False)
                 total_raw += len(bn)
                 no_overlap = ~np.any((bn[:, 1, :] & bn[:, 2, :]) != 0, axis=1)
@@ -1077,7 +1222,7 @@ def _phase2a_ingest_mcts(
                 pol_ok = np.isfinite(pol).all(axis=1) & (pol >= 0.0).all(axis=1) & (pol.sum(axis=1) > 0.0)
                 valid = valid_board_mask(bn) & no_overlap & valid_wld_mask(wld) & wt_ok & pol_ok
                 if not np.all(valid):
-                    bn_chk, wld, pol = bn[valid].copy(), wld[valid], pol[valid]
+                    bn_chk, wld, td0, pol = bn[valid].copy(), wld[valid], td0[valid], pol[valid]
                 else:
                     bn_chk = bn.copy()
                 if len(bn_chk) == 0:
@@ -1088,9 +1233,33 @@ def _phase2a_ingest_mcts(
                 n_ex = int((~keep).sum())
                 total_excl += n_ex
                 if n_ex:
-                    cb, cp, stones, wld = cb[keep], cp[keep], stones[keep], wld[keep]
+                    cb, cp, stones, wld, td0 = cb[keep], cp[keep], stones[keep], wld[keep], td0[keep]
                 if len(cb) == 0:
                     continue
+                if cfg.mcts_min_ply > 0 or cfg.mcts_max_ply < HW - 1:
+                    ply_ok = (stones >= cfg.mcts_min_ply) & (stones <= cfg.mcts_max_ply)
+                    n_ply_drop = int((~ply_ok).sum())
+                    if n_ply_drop:
+                        dropped_ply_bounds += n_ply_drop
+                        cb, cp, stones, wld, td0 = cb[ply_ok], cp[ply_ok], stones[ply_ok], wld[ply_ok], td0[ply_ok]
+                    if len(cb) == 0:
+                        continue
+                td0_ok = valid_wld_mask(td0)
+                raw_d = np.where(td0_ok, td0[:, 2], wld[:, 2])
+                is_draw = raw_d > cfg.draw_threshold
+                raw_td0_draw_rows += int(is_draw.sum())
+                kp = mcts_ply_keep_table[np.minimum(stones, HW)]
+                need_sample = is_draw & (kp < 1.0)
+                if np.any(need_sample):
+                    shape_keep = np.ones(len(cb), dtype=bool)
+                    idx_ns = np.nonzero(need_sample)[0]
+                    shape_keep[idx_ns] = mcts_shape_rng.random(len(idx_ns)) < kp[idx_ns]
+                    n_drop_draw = int((~shape_keep).sum())
+                    if n_drop_draw:
+                        dropped_draw_shaping += n_drop_draw
+                        cb, cp, stones, wld = cb[shape_keep], cp[shape_keep], stones[shape_keep], wld[shape_keep]
+                    if len(cb) == 0:
+                        continue
                 unp = np.unpackbits(cb, axis=2, bitorder="big")[:, :, :HW]
                 occ = (unp[:, 0, :] | unp[:, 1, :]).astype(bool)
                 pol_u16 = normalize_pol_u16(cp, occ)
@@ -1119,6 +1288,9 @@ def _phase2a_ingest_mcts(
         "raw_rows": total_raw,
         "kept_rows": total_kept,
         "leak_excluded": total_excl,
+        "dropped_ply_bounds_rows": dropped_ply_bounds,
+        "dropped_draw_shaping_rows": dropped_draw_shaping,
+        "raw_td0_draw_rows": raw_td0_draw_rows,
         "per_source_in": per_source_in,
         "elapsed_s": round(time.time() - t0, 2),
     }
@@ -1135,7 +1307,10 @@ def _phase2b_ingest_ab(
     total_excl = 0
     dropped_draw_cap = 0
     dropped_ply_bounds = 0
+    dropped_draw_shaping = 0
     per_source_in: dict[str, int] = {}
+    ab_ply_keep_table = _build_ply_keep_table(cfg.ab_draw_keep_prob, cfg.ab_draw_keep_by_ply_band)
+    ab_shape_rng = np.random.default_rng([cfg.seed, 0x41425348])
 
     chunk = 65_536
     buf_planes = np.zeros((chunk, 3, HW), dtype=np.uint8)
@@ -1296,6 +1471,11 @@ def _phase2b_ingest_ab(
                             if cfg.ab_draw_cap_policy == "drop_endgame" and end_reason == "draw_cap" and ply >= 55:
                                 dropped_draw_cap += 1
                                 continue
+                            if w == "D":
+                                kp = float(ab_ply_keep_table[ply])
+                                if kp <= 0.0 or (kp < 1.0 and ab_shape_rng.random() >= kp):
+                                    dropped_draw_shaping += 1
+                                    continue
                             total_plies += 1
                             stm_is_b = (ply & 1) == 0
                             own_l = b_pts if stm_is_b else w_pts
@@ -1343,6 +1523,7 @@ def _phase2b_ingest_ab(
         "leak_excluded": total_excl,
         "dropped_draw_cap_rows": dropped_draw_cap,
         "dropped_ply_bounds_rows": dropped_ply_bounds,
+        "dropped_draw_shaping_rows": dropped_draw_shaping,
         "per_source_in": per_source_in,
         "elapsed_s": round(time.time() - t0, 2),
     }
@@ -1377,16 +1558,23 @@ def _count_bucket_teacher_hits(cfg: DatasetBuildConfig, work_dir: Path) -> tuple
 
 
 def _phase3_and_4_blend_and_write(
-    cfg: DatasetBuildConfig, work_dir: Path, stage_out_dir: Path
+    cfg: DatasetBuildConfig, work_dir: Path, stage_out_dir: Path, *, dry_run: bool = False
 ) -> dict[str, Any]:
     t0 = time.time()
-    stage_out_dir.mkdir(parents=True, exist_ok=True)
     n_out_shards = max(1, math.ceil(cfg.total_rows / cfg.shard_size))
     shard_tmp_dir = work_dir / "out_shards"
-    shard_tmp_dir.mkdir(parents=True, exist_ok=True)
-    shard_fhs = [open(shard_tmp_dir / f"s_{s:04d}.bin", "wb") for s in range(n_out_shards)]
+    shard_fhs: list[Any] = []
+    if not dry_run:
+        stage_out_dir.mkdir(parents=True, exist_ok=True)
+        shard_tmp_dir.mkdir(parents=True, exist_ok=True)
+        shard_fhs = [open(shard_tmp_dir / f"s_{s:04d}.bin", "wb") for s in range(n_out_shards)]
 
     rng = np.random.default_rng(cfg.seed)
+    dry_d4_keep_prob = min(1.0, 500_000.0 / float(max(cfg.total_rows, 1)))
+    dry_d4_mode = "exact" if dry_d4_keep_prob >= 1.0 else "sampled"
+    dry_d4_rng = np.random.default_rng([cfg.seed, 0x44345052])
+    dry_profile_chunks: list[dict[str, Any]] = []
+
     target_mcts_end = int(round(cfg.mcts_rows * cfg.ply_ge55_frac))
     target_mcts_mid = cfg.mcts_rows - target_mcts_end
     target_ab_end = int(round(cfg.ab_rows * cfg.ply_ge55_frac))
@@ -1448,6 +1636,21 @@ def _phase3_and_4_blend_and_write(
                     n = len(boards)
                     if n == 0:
                         return keep
+                if dry_run:
+                    dry_profile_chunks.append(
+                        profile_npz_arrays(
+                            boards[:, 0, :],
+                            boards[:, 1, :],
+                            wlds,
+                            qpols.astype(np.float32, copy=False),
+                            td0_valid=np.ones(n, dtype=bool),
+                            td0_draw=(wlds[:, 2] > 0.5),
+                            d4_keep_prob=dry_d4_keep_prob,
+                            rng=dry_d4_rng,
+                            kind="katago_npz",
+                        )
+                    )
+                    return keep
                 rec = np.empty(n, dtype=OUT_ROW_DTYPE)
                 rec["board"] = boards
                 rec["stm"] = stms
@@ -1570,58 +1773,72 @@ def _phase3_and_4_blend_and_write(
         for fh in shard_fhs:
             fh.close()
 
-    # Phase 4: shuffle each shard & write compressed .npz files into stage_out_dir in parallel (deterministic seeds)
-    stage_out_resolved = stage_out_dir.resolve()
-    shard_seeds = rng.integers(0, (1 << 63) - 1, size=n_out_shards, dtype=np.uint64)
-
-    def _write_one_shard(s: int) -> tuple[str, str, int] | None:
-        p_bin = shard_tmp_dir / f"s_{s:04d}.bin"
-        try:
-            arr = np.fromfile(p_bin, dtype=OUT_ROW_DTYPE)
-        finally:
-            p_bin.unlink(missing_ok=True)
-        if len(arr) == 0:
-            return None
-        perm = np.random.default_rng(int(shard_seeds[s])).permutation(len(arr))
-        arr = arr[perm]
-        n = len(arr)
-        bn = np.empty((n, 3, PACKED_BYTES), dtype=np.uint8)
-        bn[:, 0, :] = ON_BOARD_PACKED
-        bn[:, 1:3, :] = arr["board"]
-        gi = arr["stm"].reshape(n, 1).astype(np.int8)
-        gt = np.zeros((n, 27), dtype=np.float32)
-        for slot in (0, 4, 8, 12, 16):
-            gt[:, slot:slot + 3] = arr["wld"]
-        gt[:, 25:27] = 1.0
-        pt = np.zeros((n, 1, HW + 1), dtype=np.int16)
-        pt[:, 0, :HW] = arr["qpol"]
-        shard_name = f"{cfg.shard_prefix}_{s:04d}.npz"
-        shard_path = stage_out_dir / shard_name
-        if shard_path.parent.resolve() != stage_out_resolved:
-            raise DatasetAuditError(f"Shard path escaped staging directory: {shard_path}")
-        np.savez_compressed(
-            shard_path,
-            binaryInputNCHWPacked=bn,
-            globalInputNC=gi,
-            globalTargetsNC=gt,
-            policyTargetsNCMove=pt,
-        )
-        return shard_name, sha256_file(shard_path), n
-
     shard_sha256s: dict[str, str] = {}
     written_rows = 0
-    max_phase4_workers = min(8, max(1, os.cpu_count() or 1), n_out_shards)
-    if max_phase4_workers <= 1:
-        results = [_write_one_shard(s) for s in range(n_out_shards)]
+    dry_run_profile: dict[str, Any] | None = None
+    if dry_run:
+        written_rows = stats["mcts_mid_kept"] + stats["mcts_end_kept"] + stats["ab_mid_kept"] + stats["ab_end_kept"]
+        dry_run_profile = finalize_npz_results(
+            dry_profile_chunks,
+            name=f"{Path(cfg.output_dir).name} (dry-run)",
+            dataset_dir=str(Path(cfg.output_dir)),
+            num_shards=0,
+            shards_discovered=0,
+            is_partial=False,
+            d4_mode=dry_d4_mode if written_rows > 0 else "empty",
+            elapsed_s=time.time() - t0,
+        )
     else:
-        with ThreadPoolExecutor(max_workers=max_phase4_workers) as pool:
-            results = list(pool.map(_write_one_shard, range(n_out_shards)))
-    for res in results:
-        if res is None:
-            continue
-        shard_name, digest, n = res
-        shard_sha256s[shard_name] = digest
-        written_rows += n
+        # Phase 4: shuffle each shard & write compressed .npz files into stage_out_dir in parallel (deterministic seeds)
+        stage_out_resolved = stage_out_dir.resolve()
+        shard_seeds = rng.integers(0, (1 << 63) - 1, size=n_out_shards, dtype=np.uint64)
+
+        def _write_one_shard(s: int) -> tuple[str, str, int] | None:
+            p_bin = shard_tmp_dir / f"s_{s:04d}.bin"
+            try:
+                arr = np.fromfile(p_bin, dtype=OUT_ROW_DTYPE)
+            finally:
+                p_bin.unlink(missing_ok=True)
+            if len(arr) == 0:
+                return None
+            perm = np.random.default_rng(int(shard_seeds[s])).permutation(len(arr))
+            arr = arr[perm]
+            n = len(arr)
+            bn = np.empty((n, 3, PACKED_BYTES), dtype=np.uint8)
+            bn[:, 0, :] = ON_BOARD_PACKED
+            bn[:, 1:3, :] = arr["board"]
+            gi = arr["stm"].reshape(n, 1).astype(np.int8)
+            gt = np.zeros((n, 27), dtype=np.float32)
+            for slot in (0, 4, 8, 12, 16):
+                gt[:, slot:slot + 3] = arr["wld"]
+            gt[:, 25:27] = 1.0
+            pt = np.zeros((n, 1, HW + 1), dtype=np.int16)
+            pt[:, 0, :HW] = arr["qpol"]
+            shard_name = f"{cfg.shard_prefix}_{s:04d}.npz"
+            shard_path = stage_out_dir / shard_name
+            if shard_path.parent.resolve() != stage_out_resolved:
+                raise DatasetAuditError(f"Shard path escaped staging directory: {shard_path}")
+            np.savez_compressed(
+                shard_path,
+                binaryInputNCHWPacked=bn,
+                globalInputNC=gi,
+                globalTargetsNC=gt,
+                policyTargetsNCMove=pt,
+            )
+            return shard_name, sha256_file(shard_path), n
+
+        max_phase4_workers = min(8, max(1, os.cpu_count() or 1), n_out_shards)
+        if max_phase4_workers <= 1:
+            results = [_write_one_shard(s) for s in range(n_out_shards)]
+        else:
+            with ThreadPoolExecutor(max_workers=max_phase4_workers) as pool:
+                results = list(pool.map(_write_one_shard, range(n_out_shards)))
+        for res in results:
+            if res is None:
+                continue
+            shard_name, digest, n = res
+            shard_sha256s[shard_name] = digest
+            written_rows += n
 
     mcts_total_kept = stats["mcts_mid_kept"] + stats["mcts_end_kept"]
     ab_total_kept = stats["ab_mid_kept"] + stats["ab_end_kept"]
@@ -1664,6 +1881,7 @@ def _phase3_and_4_blend_and_write(
             "ge80_draw_cap_frac": round(ab_ge80_draw_cap / max(ab_ge80_total, 1), 5),
         },
         "dropped_bad_qpol": stats["dropped_bad_qpol"],
+        "dry_run_profile": dry_run_profile,
         "elapsed_s": round(time.time() - t0, 2),
     }
 
@@ -1894,6 +2112,8 @@ def _publish_staged_with_rollback(
     manifest_payload: dict[str, Any],
     overwrite: bool,
     allow_hardlink: bool = True,
+    profile_payload: dict[str, Any] | None = None,
+    report_html: str | None = None,
 ) -> None:
     """Stage onto the target filesystem, verify SHA-256, and commit with full rollback on failure."""
     pub_stage = out_dir.parent / f".stage_pub_{build_id}"
@@ -1935,11 +2155,17 @@ def _publish_staged_with_rollback(
         _atomic_write_json(pub_stage / AUDIT_FILENAME, audit_payload)
         _atomic_write_json(pub_stage / MANIFEST_FILENAME, manifest_payload)
         staged_names.extend([AUDIT_FILENAME, MANIFEST_FILENAME])
+        if profile_payload is not None:
+            _atomic_write_json(pub_stage / PROFILE_FILENAME, profile_payload)
+            staged_names.append(PROFILE_FILENAME)
+        if report_html is not None:
+            _atomic_write_text(pub_stage / REPORT_HTML_FILENAME, report_html)
+            staged_names.append(REPORT_HTML_FILENAME)
 
         # 2. Move old managed files into same-FS backup directory (reversible via os.replace)
         if overwrite:
             old_managed = _managed_top_level_shards(out_dir, shard_prefix)
-            for meta_name in (AUDIT_FILENAME, MANIFEST_FILENAME):
+            for meta_name in (AUDIT_FILENAME, MANIFEST_FILENAME, PROFILE_FILENAME, REPORT_HTML_FILENAME):
                 mp = out_dir / meta_name
                 if mp.is_file():
                     old_managed.append(mp)
@@ -1984,16 +2210,99 @@ def _publish_staged_with_rollback(
             shutil.rmtree(pub_backup, ignore_errors=True)
 
 
-def run_build(cfg: DatasetBuildConfig) -> dict[str, Any]:
+def run_build(cfg: DatasetBuildConfig, *, dry_run: bool = False) -> dict[str, Any]:
     t_all = time.time()
     self_test_d4()
     validate_build_config(cfg)
 
     out_dir = Path(cfg.output_dir)
+    build_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
+
+    if dry_run:
+        _preflight_inputs(cfg)
+        temp_base = (
+            Path(cfg.temp_root)
+            if cfg.temp_root
+            else Path(tempfile.mkdtemp(prefix=f"momoku_dryrun_{build_id}_"))
+        )
+        work_dir = temp_base / f"build_{build_id}"
+        work_dir.mkdir(parents=True, exist_ok=False)
+        try:
+            perms, inv_perms = _build_d4_tables()
+            excl = load_all_excluded_keys(cfg.exclude_json_books, cfg.exclude_jsonl_bench, inv_perms)
+            p1 = _phase1_index_teachers(cfg, work_dir, inv_perms)
+            p2a = _phase2a_ingest_mcts(cfg, work_dir, excl, inv_perms) if cfg.mcts_rows > 0 else {}
+            p2b = _phase2b_ingest_ab(cfg, work_dir, excl, perms, inv_perms) if cfg.ab_rows > 0 else {}
+            p34 = _phase3_and_4_blend_and_write(cfg, work_dir, work_dir / "unused_stage", dry_run=True)
+            profile = p34["dry_run_profile"]
+            assert profile is not None
+
+            dry_violations: list[str] = []
+            written = int(p34["written_rows"])
+            if written < cfg.total_rows - cfg.max_row_deficit or written > cfg.total_rows:
+                dry_violations.append(
+                    f"Dry-run row count {written:,d} outside allowed [{cfg.total_rows - cfg.max_row_deficit:,d}, {cfg.total_rows:,d}]"
+                )
+            ply_s = profile["ply_summary"]
+            if abs(ply_s["ply_ge55_frac"] - cfg.ply_ge55_frac) > 0.015:
+                dry_violations.append(
+                    f"Dry-run ply>=55 frac {ply_s['ply_ge55_frac']:.5f} differs from expected {cfg.ply_ge55_frac:.5f} (tol=0.015)"
+                )
+            if cfg.max_ply_ge80_frac is not None and ply_s["ply_ge80_frac"] > cfg.max_ply_ge80_frac:
+                dry_violations.append(f"Dry-run ply>=80 frac {ply_s['ply_ge80_frac']:.5f} exceeds cap {cfg.max_ply_ge80_frac:.5f}")
+            if cfg.max_ply_ge95_frac is not None and ply_s["ply_ge95_frac"] > cfg.max_ply_ge95_frac:
+                dry_violations.append(f"Dry-run ply>=95 frac {ply_s['ply_ge95_frac']:.5f} exceeds cap {cfg.max_ply_ge95_frac:.5f}")
+            if cfg.ab_rows > 0 and cfg.max_draw_cap_ge80_frac is not None:
+                dc_frac = p34["ab_stats"]["ge80_draw_cap_frac"]
+                if dc_frac > cfg.max_draw_cap_ge80_frac:
+                    dry_violations.append(
+                        f"AB ply>=80 draw_cap frac {dc_frac:.5f} exceeds cap {cfg.max_draw_cap_ge80_frac:.5f}"
+                    )
+            for label, counts in (
+                ("MCTS", p34["mcts_stats"]["per_source_kept"] if cfg.mcts_rows > 0 else None),
+                ("AB", p34["ab_stats"]["per_source_kept"] if cfg.ab_rows > 0 else None),
+            ):
+                if counts and cfg.min_source_frac > 0.0:
+                    tot = sum(counts.values())
+                    if tot > 0:
+                        for name, cnt in counts.items():
+                            if cnt / tot < cfg.min_source_frac:
+                                dry_violations.append(
+                                    f"{label} source {name!r} has only {cnt:,d}/{tot:,d} rows ({cnt / tot:.5f} < min_source_frac={cfg.min_source_frac})"
+                                )
+
+            manifest: dict[str, Any] = {
+                "schema_version": 1,
+                "dry_run": True,
+                "build_id": build_id,
+                "config": asdict(cfg),
+                "phase1_teachers": p1,
+                "phase2a_mcts": p2a,
+                "phase2b_ab": p2b,
+                "mcts": p34["mcts_stats"],
+                "ab": p34["ab_stats"],
+                "total_written": written,
+                "violations": dry_violations,
+                "elapsed_total_s": round(time.time() - t_all, 2),
+            }
+            profile["provenance"]["manifest"] = extract_manifest_provenance(manifest)
+            contract_check: dict[str, Any] | None = None
+            if cfg.contract_path.strip():
+                contract_obj = load_yaml_strict(Path(cfg.contract_path).read_text(encoding="utf-8"))
+                contract_check = check_profile_contract(profile, contract_obj)
+            manifest["profile"] = profile
+            manifest["contract_check"] = contract_check
+            manifest["pass"] = len(dry_violations) == 0 and (contract_check is None or bool(contract_check["pass"]))
+            return manifest
+        finally:
+            if not cfg.keep_temp:
+                shutil.rmtree(work_dir, ignore_errors=True)
+                if not cfg.temp_root:
+                    shutil.rmtree(temp_base, ignore_errors=True)
+
     # Pre-check inputs & output directory BEFORE acquiring lock or mutating any existing shards
     _preflight_inputs_and_output_dir(cfg, out_dir)
 
-    build_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
     temp_base = Path(cfg.temp_root) if cfg.temp_root else (out_dir.parent / f".tmp_build_{build_id}")
     work_dir = temp_base / f"build_{build_id}"
     stage_out_dir = work_dir / "staged_out"
@@ -2009,7 +2318,7 @@ def run_build(cfg: DatasetBuildConfig) -> dict[str, Any]:
             p1 = _phase1_index_teachers(cfg, work_dir, inv_perms)
             p2a = _phase2a_ingest_mcts(cfg, work_dir, excl, inv_perms) if cfg.mcts_rows > 0 else {}
             p2b = _phase2b_ingest_ab(cfg, work_dir, excl, perms, inv_perms) if cfg.ab_rows > 0 else {}
-            p34 = _phase3_and_4_blend_and_write(cfg, work_dir, stage_out_dir)
+            p34 = _phase3_and_4_blend_and_write(cfg, work_dir, stage_out_dir, dry_run=False)
 
             # Audit staged shards BEFORE replacing any pre-existing files in out_dir!
             audit = audit_dataset_from_disk(
@@ -2053,6 +2362,52 @@ def run_build(cfg: DatasetBuildConfig) -> dict[str, Any]:
                 "elapsed_total_s": round(time.time() - t_all, 2),
             }
 
+            profile_payload: dict[str, Any] | None = None
+            report_html: str | None = None
+            if cfg.auto_profile or cfg.contract_path.strip():
+                prof_workers = min(8, max(1, os.cpu_count() or 1))
+                profile_payload = profile_npz_dataset(
+                    stage_out_dir,
+                    name=out_dir.name,
+                    workers=prof_workers,
+                    seed=cfg.seed,
+                )
+                profile_payload["dataset_dir"] = str(out_dir.resolve())
+                profile_payload["name"] = out_dir.name
+                profile_payload["provenance"]["manifest"] = extract_manifest_provenance(manifest)
+                profile_payload["provenance"]["audit"] = {
+                    "pass": audit["pass"],
+                    "violations": audit["violations"],
+                    "audited_at_utc": audit["audited_at_utc"],
+                    "leak_hits": audit["invariants"]["leak_hits"],
+                }
+                contract_result: dict[str, Any] | None = None
+                if cfg.contract_path.strip():
+                    contract_obj = load_yaml_strict(Path(cfg.contract_path).read_text(encoding="utf-8"))
+                    contract_result = check_profile_contract(profile_payload, contract_obj)
+                    manifest["contract_check"] = contract_result
+                    if not contract_result["pass"]:
+                        errs = [
+                            f"{r['metric']}={r['actual']} (allowed [{r['min']}, {r['max']}]) — {r['description']}"
+                            for r in contract_result["results"]
+                            if r["status"] == "FAIL"
+                        ]
+                        raise DatasetAuditError(
+                            f"Staged distribution contract {contract_result['contract_name']!r} FAILED "
+                            "(existing output left untouched):\n  - " + "\n  - ".join(errs)
+                        )
+                manifest["profile_summary"] = {
+                    "global": profile_payload["global"],
+                    "ply_summary": profile_payload["ply_summary"],
+                    "integrity": profile_payload["integrity"],
+                }
+                report_html = render_html_report(
+                    [profile_payload],
+                    title=f"Dataset X-Ray — {out_dir.name}",
+                    contract_result=contract_result,
+                )
+                manifest["elapsed_total_s"] = round(time.time() - t_all, 2)
+
             _publish_staged_with_rollback(
                 stage_out_dir,
                 out_dir,
@@ -2063,6 +2418,8 @@ def run_build(cfg: DatasetBuildConfig) -> dict[str, Any]:
                 manifest_payload=manifest,
                 overwrite=cfg.overwrite,
                 allow_hardlink=not cfg.keep_temp,
+                profile_payload=profile_payload,
+                report_html=report_html,
             )
         finally:
             if not cfg.keep_temp:
@@ -2088,7 +2445,7 @@ def _strict_int(raw: Mapping[str, Any], key: str, default: int) -> int:
 
 
 def load_build_config(path: str | Path) -> DatasetBuildConfig:
-    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    raw = load_yaml_strict(Path(path).read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"Build config {path} must be a YAML/JSON mapping")
 
@@ -2109,6 +2466,21 @@ def load_build_config(path: str | Path) -> DatasetBuildConfig:
     else:
         mcts_rows = total_rows // 2
         ab_rows = total_rows - mcts_rows
+
+    contract_raw = raw.get("contract_path", "")
+    if contract_raw is None:
+        contract_str = ""
+    elif isinstance(contract_raw, str):
+        contract_str = contract_raw
+    else:
+        raise ValueError(f"Config key 'contract_path' must be a string path, got {type(contract_raw).__name__}")
+
+    mcts_band_raw = raw.get("mcts_draw_keep_by_ply_band", {})
+    ab_band_raw = raw.get("ab_draw_keep_by_ply_band", {})
+    if mcts_band_raw is None:
+        raise ValueError("Config key 'mcts_draw_keep_by_ply_band' must be a mapping, got null")
+    if ab_band_raw is None:
+        raise ValueError("Config key 'ab_draw_keep_by_ply_band' must be a mapping, got null")
 
     return DatasetBuildConfig(
         output_dir=str(raw["output_dir"]),
@@ -2138,6 +2510,21 @@ def load_build_config(path: str | Path) -> DatasetBuildConfig:
         ab_draw_cap_policy=str(raw.get("ab_draw_cap_policy", "keep")),
         ab_min_ply=_strict_int(raw, "ab_min_ply", 3),
         ab_max_ply=_strict_int(raw, "ab_max_ply", HW - 1),
+        mcts_min_ply=_strict_int(raw, "mcts_min_ply", 0),
+        mcts_max_ply=_strict_int(raw, "mcts_max_ply", HW - 1),
+        mcts_draw_keep_prob=_strict_real_value(
+            "mcts_draw_keep_prob", raw.get("mcts_draw_keep_prob", 1.0), lo=0.0, hi=1.0
+        ),
+        mcts_draw_keep_by_ply_band=_validate_ply_band_probs("mcts_draw_keep_by_ply_band", mcts_band_raw),
+        ab_draw_keep_prob=_strict_real_value(
+            "ab_draw_keep_prob", raw.get("ab_draw_keep_prob", 1.0), lo=0.0, hi=1.0
+        ),
+        ab_draw_keep_by_ply_band=_validate_ply_band_probs("ab_draw_keep_by_ply_band", ab_band_raw),
+        draw_threshold=_strict_real_value(
+            "draw_threshold", raw.get("draw_threshold", 0.5), lo=0.0, hi=1.0, strict_lo=True, strict_hi=True
+        ),
+        auto_profile=_strict_bool(raw, "auto_profile", True),
+        contract_path=contract_str,
         min_source_frac=float(raw.get("min_source_frac", 0.001)),
         max_row_deficit=int(raw.get("max_row_deficit", 0)),
         overwrite=_strict_bool(raw, "overwrite", False),
@@ -2158,6 +2545,13 @@ def main(argv: list[str] | None = None) -> int:
     bp.add_argument("--ab-draw-cap-policy", choices=VALID_AB_DRAW_CAP_POLICIES, default=None)
     bp.add_argument("--ab-min-ply", type=int, default=None, help="Minimum AB ply to ingest (inclusive, default 3)")
     bp.add_argument("--ab-max-ply", type=int, default=None, help="Maximum AB ply to ingest (inclusive, default 224)")
+    bp.add_argument("--mcts-min-ply", type=int, default=None, help="Minimum MCTS ply to ingest (inclusive, default 0)")
+    bp.add_argument("--mcts-max-ply", type=int, default=None, help="Maximum MCTS ply to ingest (inclusive, default 224)")
+    bp.add_argument("--mcts-draw-keep-prob", type=float, default=None, help="Keep probability for MCTS draw rows (TD0_D > draw_threshold)")
+    bp.add_argument("--ab-draw-keep-prob", type=float, default=None, help="Keep probability for AB draw-game rows (w == 'D')")
+    bp.add_argument("--contract", default=None, help="Optional YAML distribution contract enforced fail-closed before publish")
+    bp.add_argument("--no-auto-profile", action="store_true", default=False, help="Skip writing profile.json & dataset_report.html")
+    bp.add_argument("--dry-run", action="store_true", default=False, help="Preview exact post-shaping distribution & contract check without writing shards")
     bp.add_argument("--seed", type=int, default=None)
 
     ap_aud = sub.add_parser("audit", help="Re-run independent reload-from-disk audit on an existing dataset dir")
@@ -2183,10 +2577,30 @@ def main(argv: list[str] | None = None) -> int:
                 cfg.ab_min_ply = args.ab_min_ply
             if args.ab_max_ply is not None:
                 cfg.ab_max_ply = args.ab_max_ply
+            if args.mcts_min_ply is not None:
+                cfg.mcts_min_ply = args.mcts_min_ply
+            if args.mcts_max_ply is not None:
+                cfg.mcts_max_ply = args.mcts_max_ply
+            if args.mcts_draw_keep_prob is not None:
+                cfg.mcts_draw_keep_prob = args.mcts_draw_keep_prob
+            if args.ab_draw_keep_prob is not None:
+                cfg.ab_draw_keep_prob = args.ab_draw_keep_prob
+            if args.contract is not None:
+                cfg.contract_path = args.contract
+            if args.no_auto_profile:
+                cfg.auto_profile = False
             if args.seed is not None:
                 cfg.seed = args.seed
-            manifest = run_build(cfg)
-            print(json.dumps(manifest, indent=2))
+            manifest = run_build(cfg, dry_run=args.dry_run)
+            if args.dry_run:
+                print(format_profile_table(manifest["profile"]), file=sys.stderr)
+                if manifest.get("contract_check") is not None:
+                    print(format_contract_result(manifest["contract_check"]), file=sys.stderr)
+                if manifest.get("violations"):
+                    print("Dry-run violations:\n  - " + "\n  - ".join(manifest["violations"]), file=sys.stderr)
+                print(json.dumps(manifest, indent=2, allow_nan=False))
+                return 0 if manifest["pass"] else 2
+            print(json.dumps(manifest, indent=2, allow_nan=False))
             return 0
         else:
             ds_dir = Path(args.dir)

@@ -26,7 +26,8 @@ def _parse_katago_cfg(path: Path) -> dict[str, str]:
 
 
 class TestDatagenStageDefaults(unittest.TestCase):
-    def test_mcts_gold_config_has_verified_long_endgame_defaults(self):
+    def test_mcts_gold_config_has_verified_tight_draw_defaults(self):
+        """Verify empirically calibrated tight-draw Freestyle 15x15 gold defaults (mix9_freestyle_gold.yaml)."""
         cfg = _parse_katago_cfg(REPO_ROOT / "katagomo/configs/selfplay_f15_5090dv2_gold.cfg")
         expected = {
             "basicRules": "FREESTYLE",
@@ -34,7 +35,7 @@ class TestDatagenStageDefaults(unittest.TestCase):
             "firstPassWinRules": "false",
             "bSizes": "15",
             "allowRectangleProb": "0.0",
-            "maxMovesPerGame": "225",
+            "maxMovesPerGame": "110",
             "maxVisits": "400",
             "cheapSearchProb": "0.75",
             "cheapSearchVisits": "100",
@@ -44,9 +45,9 @@ class TestDatagenStageDefaults(unittest.TestCase):
             "sidePositionProb": "0.05",
             "allowResignation": "false",
             "allowEarlyDraw": "true",
-            "earlyDrawThreshold": "0.95",
-            "earlyDrawConsecTurns": "8",
-            "earlyDrawProbSelfplay": "0.75",
+            "earlyDrawThreshold": "0.85",
+            "earlyDrawConsecTurns": "4",
+            "earlyDrawProbSelfplay": "0.92",
         }
         for k, v in expected.items():
             self.assertEqual(cfg.get(k), v, f"Unexpected gold config value for {k}")

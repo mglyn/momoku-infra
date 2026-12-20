@@ -523,6 +523,53 @@ class EvalrawStreamingTests(unittest.TestCase):
                     _write_shard_atomic(dst_fail, full, wld, pol_f16, teacher_meta={"model_sha256": "abc"})
             self.assertEqual(sorted(p.name for p in tdp.iterdir()), ["shard_0000.npz"])
 
+    def test_katago_binary_sha256_provenance_written_and_enforced_on_resume(self):
+        """PR #27: katago_sha256 is recorded in teacher_meta_json and fails closed on binary mismatch."""
+        import json
+        from datagen.label_teacher_stream import compute_file_sha256
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            in_dir = tdp / "in_npz"
+            out_dir = tdp / "out_cache"
+            in_dir.mkdir()
+            _write_input_shard(in_dir / "s0.npz", n_random=6, seed=101)
+
+            model_a = tdp / "b24.bin.gz"
+            model_a.write_bytes(b"fake-model-bytes-v1")
+            katago_a = _make_mock_katago(tdp)
+            exp_ksha = compute_file_sha256(katago_a)
+
+            meta_a = build_teacher_meta(
+                model_path=model_a, symmetries=8, use_vcf=1, katago_bin=katago_a
+            )
+            self.assertEqual(meta_a["katago_sha256"], exp_ksha)
+
+            tasks = discover_shards([in_dir], out_dir, expected_meta=meta_a)
+            self.assertEqual(len(tasks), 1)
+            run_streaming_label(
+                katago_bin=katago_a,
+                model_path=model_a,
+                tasks=tasks,
+                symmetries=8,
+                use_vcf=1,
+            )
+            with np.load(out_dir / "s0.npz", allow_pickle=False) as z:
+                saved_meta = json.loads(str(z["teacher_meta_json"].item()))
+            self.assertEqual(saved_meta["katago_sha256"], exp_ksha)
+
+            # Same katago binary -> verified resume skips shard cleanly
+            self.assertEqual(discover_shards([in_dir], out_dir, expected_meta=meta_a), [])
+
+            # Different katago binary -> fail closed on katago_sha256 mismatch
+            katago_b = tdp / "other_katago.bin"
+            katago_b.write_bytes(b"different-katago-binary-v2")
+            meta_b = build_teacher_meta(
+                model_path=model_a, symmetries=8, use_vcf=1, katago_bin=katago_b
+            )
+            with self.assertRaisesRegex(ValueError, "katago_sha256"):
+                discover_shards([in_dir], out_dir, expected_meta=meta_b)
+
 
 if __name__ == "__main__":
     unittest.main()

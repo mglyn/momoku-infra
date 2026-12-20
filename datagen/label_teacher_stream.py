@@ -124,14 +124,15 @@ def build_teacher_meta(
     use_vcf: int,
     shortcircuit: bool = True,
     fastcuda_mode: str | None = None,
+    katago_bin: Path | None = None,
 ) -> dict[str, Any]:
-    """Build provenance metadata binding cached teacher labels to model & inference settings."""
+    """Build provenance metadata binding cached teacher labels to model, binary & inference settings."""
     mode = (
         fastcuda_mode
         if fastcuda_mode is not None
         else os.environ.get("KATAGO_FASTCUDA_MODE", "")
     ).strip()
-    return {
+    meta: dict[str, Any] = {
         "schema_version": TEACHER_CACHE_SCHEMA_VERSION,
         "model_sha256": compute_file_sha256(Path(model_path)),
         "symmetries": int(symmetries),
@@ -139,6 +140,9 @@ def build_teacher_meta(
         "shortcircuit": bool(shortcircuit),
         "fastcuda_mode": mode,
     }
+    if katago_bin is not None:
+        meta["katago_sha256"] = compute_file_sha256(Path(katago_bin))
+    return meta
 
 
 def _check_no_dir_overlap(input_dirs: list[Path], output_dir: Path) -> None:
@@ -362,6 +366,15 @@ def _check_cached_shard(
                             f"provenance mismatch on {field!r}: "
                             f"cached={meta.get(field)!r}, expected={expected_meta[field]!r}"
                         )
+                if "katago_sha256" in meta:
+                    cached_ksha = meta["katago_sha256"]
+                    if not isinstance(cached_ksha, str) or not cached_ksha.strip():
+                        raise ValueError(f"invalid cached katago_sha256: {cached_ksha!r}")
+                    if "katago_sha256" in expected_meta and cached_ksha != expected_meta["katago_sha256"]:
+                        raise ValueError(
+                            f"provenance mismatch on 'katago_sha256': "
+                            f"cached={cached_ksha!r}, expected={expected_meta['katago_sha256']!r}"
+                        )
 
             dst_packed = np.ascontiguousarray(d["binaryInputNCHWPacked"], dtype=np.uint8)
             teacher_wld = d["teacher_wld"]
@@ -535,6 +548,7 @@ def run_streaming_label(
             use_vcf=use_vcf,
             shortcircuit=not no_shortcircuit,
             fastcuda_mode=eff_mode,
+            katago_bin=katago_bin,
         )
 
     with tempfile.NamedTemporaryFile("w", suffix=".cfg", delete=False, encoding="utf-8") as cf:
@@ -747,6 +761,7 @@ def main(argv: list[str] | None = None) -> int:
         symmetries=args.symmetries,
         use_vcf=args.vcf,
         shortcircuit=not args.no_shortcircuit,
+        katago_bin=args.katago,
     )
     tasks = discover_shards(
         args.in_dir,
