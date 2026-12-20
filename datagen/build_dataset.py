@@ -1293,7 +1293,7 @@ def _phase2a_ingest_mcts(
         "leak_excluded": total_excl,
         "dropped_ply_bounds_rows": dropped_ply_bounds,
         "dropped_draw_shaping_rows": dropped_draw_shaping,
-        "raw_td0_draw_rows": raw_td0_draw_rows,
+        "raw_td0_draw_rows": raw_td0_draw_rows if mcts_shaping_active else None,
         "per_source_in": per_source_in,
         "elapsed_s": round(time.time() - t0, 2),
     }

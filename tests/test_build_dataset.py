@@ -1476,6 +1476,32 @@ ply_ge55_frac: 0.0
             self.assertEqual(prof["ply_bands"]["36-45"]["count"], 0)
             self.assertEqual(prof["ply_bands"]["111+"]["count"], 0)
             self.assertEqual(prof["ply_bands"]["16-25"]["count"], 16)
+            # PR27-12: verify TD0-decisive rows (WLD_D=0.80, NOT WLD_D=0.05) were kept!
+            # Kept 16-25 rows = 4 MCTS (WLD_D=0.80) + 2 MCTS (WLD_D=0.50) + 10 AB draw (~0.66 D) -> mean_d > 0.65
+            # (If WLD were mistakenly used instead of TD0, MCTS 16-25 D would be 0.05*4+0.50*2 and band mean_d < 0.50.)
+            self.assertGreater(prof["ply_bands"]["16-25"]["mean_d"], 0.65)
+
+            # Verify MCTS per-ply-band override (`mcts_draw_keep_by_ply_band={"36-45": 0.0}` with base 1.0)
+            cfg_mband = bod.DatasetBuildConfig(
+                output_dir=str(tdp / "out_mband"),
+                teacher_sources=[bod.TeacherSourceSpec(name="tea", src_dir=str(tea_dir), mode="evalraw_npz")],
+                raw_mcts_sources=[bod.RawMctsSourceSpec(name="m0", src_dir=str(mcts_dir))],
+                raw_ab_sources=[],
+                total_rows=14,
+                mcts_rows=14,
+                ab_rows=0,
+                ply_lt55_frac=1.0,
+                ply_ge55_frac=0.0,
+                mcts_max_ply=110,
+                mcts_draw_keep_prob=1.0,
+                mcts_draw_keep_by_ply_band={"36-45": 0.0},
+                seed=77,
+            )
+            dr_mband = bod.run_build(cfg_mband, dry_run=True)
+            self.assertTrue(dr_mband["pass"])
+            self.assertEqual(dr_mband["phase2a_mcts"]["dropped_draw_shaping_rows"], 6)
+            self.assertEqual(dr_mband["profile"]["ply_bands"]["36-45"]["count"], 0)
+            self.assertEqual(dr_mband["profile"]["ply_bands"]["16-25"]["count"], 14)
 
             # Fractional keep prob is 100% deterministic for a fixed seed across two dry-runs
             cfg_frac = bod.DatasetBuildConfig(
