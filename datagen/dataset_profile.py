@@ -127,6 +127,14 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
 
 
 def _assert_unique_mapping_node(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> None:
+    checked = getattr(loader, "_checked_mapping_nodes", None)
+    if checked is None:
+        checked = set()
+        setattr(loader, "_checked_mapping_nodes", checked)
+    node_id = id(node)
+    if node_id in checked:
+        return
+    checked.add(node_id)
     seen_explicit: set[Any] = set()
     merge_count = 0
     for key_node, value_node in node.value:
