@@ -1125,6 +1125,104 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
             self.assertEqual(aud_b3["invariants"]["non_standard_parity_rows"], 1)
             self.assertEqual(aud_b3["invariants"]["odd_own_gt_opp_frac"], 0.0)
 
+    def test_ab_min_max_ply_bounds_filtering_and_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            ab_dir = tdp / "ab"
+            tea_dir = tdp / "tea"
+            ab_dir.mkdir()
+            tea_dir.mkdir()
+
+            # One 16-move non-terminal AB game starting at op=3 -> search plies 3..15 (13 records)
+            moves = _make_strictly_non_terminal_moves(16, seed=777)
+            rec = {
+                "v": 2,
+                "op": 3,
+                "w": "B",
+                "end": "five",
+                "mv": [f"{x},{y}" for x, y in moves],
+                "sc": [50] * 13,
+                "dp": [14] * 13,
+                "bd": [""] * 13,
+                "pt": [0] * 13,
+            }
+            with gzip.open(ab_dir / "w00_s0000.jsonl.gz", "wt", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec) + "\n")
+
+            # Build matching evalraw teacher for all 13 plies (3..15)
+            bns, wlds, pols = [], [], []
+            for ply in range(3, 16):
+                bn, _ = _pack_board_from_moves(moves[:ply])
+                bns.append(bn)
+                wlds.append([0.55, 0.25, 0.20])
+                p = np.zeros(225, dtype=np.float32)
+                x, y = moves[ply]
+                p[y * 15 + x] = 1.0
+                pols.append(p)
+            _write_evalraw_teacher(
+                tea_dir / "w00_s0000.npz",
+                bns,
+                wlds,
+                pols,
+                teacher_meta={"model_sha256": "abc123", "symmetries": 8, "vcf": 1, "shortcircuit": True},
+            )
+
+            # Filter strictly to 5 <= ply <= 12 (8 kept; 5 dropped: plies 3,4,13,14,15)
+            out_dir = tdp / "out_ab_bounds"
+            cfg = bod.DatasetBuildConfig(
+                output_dir=str(out_dir),
+                teacher_sources=[bod.TeacherSourceSpec(name="tea_ab", src_dir=str(tea_dir), mode="evalraw_npz")],
+                raw_mcts_sources=[],
+                raw_ab_sources=[bod.RawAbSourceSpec(name="ab0", src_dir=str(ab_dir), default_version=2)],
+                shard_prefix="mix9_ply",
+                shard_size=100,
+                num_buckets=2,
+                total_rows=8,
+                mcts_rows=0,
+                ab_rows=8,
+                ply_lt55_frac=1.0,
+                ply_ge55_frac=0.0,
+                ab_min_ply=5,
+                ab_max_ply=12,
+            )
+            man = bod.run_build(cfg)
+            self.assertTrue(man["audit_pass"])
+            self.assertEqual(man["total_written"], 8)
+            self.assertEqual(man["phase2b_ab"]["dropped_ply_bounds_rows"], 5)
+            self.assertEqual(man["ply_bands"]["ply_0_4"], 0)
+            with np.load(out_dir / "mix9_ply_0000.npz") as z:
+                unp = np.unpackbits(z["binaryInputNCHWPacked"][:, 1:3, :], axis=2, bitorder="big")[:, :, :225]
+                stones = (unp[:, 0, :] | unp[:, 1, :]).sum(axis=1)
+                self.assertEqual(int(stones.min()), 5)
+                self.assertEqual(int(stones.max()), 12)
+
+            # Validation rejects inverted, out-of-range, and non-int (bool/float) bounds
+            for bad_min, bad_max in [(10, 5), (-1, 80), (5, 225), (True, 80), (5, 80.5)]:
+                bad_cfg = bod.DatasetBuildConfig(
+                    output_dir=str(tdp / "out_bad"),
+                    teacher_sources=[bod.TeacherSourceSpec(name="tea_ab", src_dir=str(tea_dir), mode="evalraw_npz")],
+                    raw_mcts_sources=[],
+                    raw_ab_sources=[bod.RawAbSourceSpec(name="ab0", src_dir=str(ab_dir), default_version=2)],
+                    total_rows=8,
+                    mcts_rows=0,
+                    ab_rows=8,
+                    ply_lt55_frac=1.0,
+                    ply_ge55_frac=0.0,
+                    ab_min_ply=bad_min,
+                    ab_max_ply=bad_max,
+                )
+                with self.assertRaises(ValueError):
+                    bod.validate_build_config(bad_cfg)
+
+            # YAML loader rejects bool/float ab_min_ply/ab_max_ply via _strict_int
+            bad_yaml = tdp / "bad_bounds.yaml"
+            bad_yaml.write_text(
+                yaml.safe_dump({"output_dir": str(tdp / "x"), "ab_min_ply": True}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                bod.load_build_config(bad_yaml)
+
 
 if __name__ == "__main__":
     unittest.main()
