@@ -570,6 +570,36 @@ class EvalrawStreamingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "katago_sha256"):
                 discover_shards([in_dir], out_dir, expected_meta=meta_b)
 
+            # PR27-05: caller-supplied teacher_meta without katago_sha256 auto-populates from resolved binary,
+            # and conflicting katago_sha256 fails closed before Popen.
+            out_dir2 = tdp / "out_cache_caller_meta"
+            meta_no_ksha = build_teacher_meta(model_path=model_a, symmetries=8, use_vcf=1)
+            self.assertNotIn("katago_sha256", meta_no_ksha)
+            tasks2 = discover_shards([in_dir], out_dir2, expected_meta=meta_no_ksha)
+            run_streaming_label(
+                katago_bin=katago_a,
+                model_path=model_a,
+                tasks=tasks2,
+                symmetries=8,
+                use_vcf=1,
+                teacher_meta=meta_no_ksha,
+            )
+            with np.load(out_dir2 / "s0.npz", allow_pickle=False) as z:
+                saved_meta2 = json.loads(str(z["teacher_meta_json"].item()))
+            self.assertEqual(saved_meta2["katago_sha256"], exp_ksha)
+
+            out_dir3 = tdp / "out_cache_conflict"
+            tasks3 = discover_shards([in_dir], out_dir3)
+            with self.assertRaisesRegex(ValueError, "katago_sha256"):
+                run_streaming_label(
+                    katago_bin=katago_a,
+                    model_path=model_a,
+                    tasks=tasks3,
+                    symmetries=8,
+                    use_vcf=1,
+                    teacher_meta={**meta_no_ksha, "katago_sha256": "0" * 64},
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

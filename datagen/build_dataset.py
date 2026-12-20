@@ -1196,7 +1196,8 @@ def _phase2a_ingest_mcts(
     raw_td0_draw_rows = 0
     per_source_in: dict[str, int] = {}
     mcts_ply_keep_table = _build_ply_keep_table(cfg.mcts_draw_keep_prob, cfg.mcts_draw_keep_by_ply_band)
-    mcts_shape_rng = np.random.default_rng([cfg.seed, 0x4D435453])
+    mcts_shaping_active = bool(np.any(mcts_ply_keep_table < 1.0))
+    mcts_shape_rng = np.random.default_rng([cfg.seed, 0x4D435453]) if mcts_shaping_active else None
     try:
         for src_id, ms in enumerate(cfg.raw_mcts_sources):
             files = discover_mcts_train_npz_files(ms.src_dir)
@@ -1244,22 +1245,24 @@ def _phase2a_ingest_mcts(
                         cb, cp, stones, wld, td0 = cb[ply_ok], cp[ply_ok], stones[ply_ok], wld[ply_ok], td0[ply_ok]
                     if len(cb) == 0:
                         continue
-                td0_ok = valid_wld_mask(td0)
-                raw_d = np.where(td0_ok, td0[:, 2], wld[:, 2])
-                is_draw = raw_d > cfg.draw_threshold
-                raw_td0_draw_rows += int(is_draw.sum())
-                kp = mcts_ply_keep_table[np.minimum(stones, HW)]
-                need_sample = is_draw & (kp < 1.0)
-                if np.any(need_sample):
-                    shape_keep = np.ones(len(cb), dtype=bool)
-                    idx_ns = np.nonzero(need_sample)[0]
-                    shape_keep[idx_ns] = mcts_shape_rng.random(len(idx_ns)) < kp[idx_ns]
-                    n_drop_draw = int((~shape_keep).sum())
-                    if n_drop_draw:
-                        dropped_draw_shaping += n_drop_draw
-                        cb, cp, stones, wld = cb[shape_keep], cp[shape_keep], stones[shape_keep], wld[shape_keep]
-                    if len(cb) == 0:
-                        continue
+                if mcts_shaping_active:
+                    assert mcts_shape_rng is not None
+                    td0_ok = valid_wld_mask(td0)
+                    raw_d = np.where(td0_ok, td0[:, 2], wld[:, 2])
+                    is_draw = raw_d > cfg.draw_threshold
+                    raw_td0_draw_rows += int(is_draw.sum())
+                    kp = mcts_ply_keep_table[np.minimum(stones, HW)]
+                    need_sample = is_draw & (kp < 1.0)
+                    if np.any(need_sample):
+                        shape_keep = np.ones(len(cb), dtype=bool)
+                        idx_ns = np.nonzero(need_sample)[0]
+                        shape_keep[idx_ns] = mcts_shape_rng.random(len(idx_ns)) < kp[idx_ns]
+                        n_drop_draw = int((~shape_keep).sum())
+                        if n_drop_draw:
+                            dropped_draw_shaping += n_drop_draw
+                            cb, cp, stones, wld = cb[shape_keep], cp[shape_keep], stones[shape_keep], wld[shape_keep]
+                        if len(cb) == 0:
+                            continue
                 unp = np.unpackbits(cb, axis=2, bitorder="big")[:, :, :HW]
                 occ = (unp[:, 0, :] | unp[:, 1, :]).astype(bool)
                 pol_u16 = normalize_pol_u16(cp, occ)
@@ -1310,7 +1313,8 @@ def _phase2b_ingest_ab(
     dropped_draw_shaping = 0
     per_source_in: dict[str, int] = {}
     ab_ply_keep_table = _build_ply_keep_table(cfg.ab_draw_keep_prob, cfg.ab_draw_keep_by_ply_band)
-    ab_shape_rng = np.random.default_rng([cfg.seed, 0x41425348])
+    ab_shaping_active = bool(np.any(ab_ply_keep_table < 1.0))
+    ab_shape_rng = np.random.default_rng([cfg.seed, 0x41425348]) if ab_shaping_active else None
 
     chunk = 65_536
     buf_planes = np.zeros((chunk, 3, HW), dtype=np.uint8)
@@ -1471,7 +1475,8 @@ def _phase2b_ingest_ab(
                             if cfg.ab_draw_cap_policy == "drop_endgame" and end_reason == "draw_cap" and ply >= 55:
                                 dropped_draw_cap += 1
                                 continue
-                            if w == "D":
+                            if ab_shaping_active and w == "D":
+                                assert ab_shape_rng is not None
                                 kp = float(ab_ply_keep_table[ply])
                                 if kp <= 0.0 or (kp < 1.0 and ab_shape_rng.random() >= kp):
                                     dropped_draw_shaping += 1
@@ -1636,6 +1641,9 @@ def _phase3_and_4_blend_and_write(
                     n = len(boards)
                     if n == 0:
                         return keep
+                # Consume exact same RNG shard-assignment draw in both dry-run and real builds
+                # so subsequent bucket & AB quota sampling stays 100% identical (PR27-01).
+                dests = rng.integers(0, n_out_shards, size=n)
                 if dry_run:
                     dry_profile_chunks.append(
                         profile_npz_arrays(
@@ -1659,7 +1667,6 @@ def _phase3_and_4_blend_and_write(
                 rec["src_id"] = src_ids
                 rec["wld"] = wlds
                 rec["qpol"] = qpols
-                dests = rng.integers(0, n_out_shards, size=n)
                 order = np.argsort(dests, kind="stable")
                 rec_s = rec[order]
                 dests_s = dests[order]
@@ -1886,6 +1893,77 @@ def _phase3_and_4_blend_and_write(
     }
 
 
+def _evaluate_distribution_audit_checks(
+    *,
+    scope_label: str,
+    total_rows: int,
+    expected_total_rows: int,
+    max_row_deficit: int,
+    odd_stone_rows: int,
+    odd_own_gt_opp_rows: int,
+    ply_ge55: int,
+    ply_ge80: int,
+    ply_ge95: int,
+    expected_ply_ge55_frac: float | None = None,
+    ply_ge55_tol: float = 0.015,
+    max_ply_ge80_frac: float | None = None,
+    max_ply_ge95_frac: float | None = None,
+    mcts_per_source_kept: Mapping[str, int] | None = None,
+    ab_per_source_kept: Mapping[str, int] | None = None,
+    min_source_frac: float = 0.0,
+    ab_ge80_draw_cap_frac: float | None = None,
+    max_draw_cap_ge80_frac: float | None = None,
+) -> tuple[list[str], float, float, float, float]:
+    """Shared statistical/distribution invariants enforced identically by on-disk audit and --dry-run."""
+    violations: list[str] = []
+    if total_rows <= 0:
+        violations.append(f"{scope_label} produced 0 rows")
+    if total_rows < expected_total_rows - max_row_deficit or total_rows > expected_total_rows:
+        violations.append(
+            f"Total row count {total_rows:,d} outside allowed [{expected_total_rows - max_row_deficit:,d}, {expected_total_rows:,d}]"
+        )
+    odd_own_gt_opp_frac = odd_own_gt_opp_rows / max(odd_stone_rows, 1)
+    if odd_stone_rows > 0 and odd_own_gt_opp_frac > 0.25:
+        violations.append(
+            f"Suspected own/opp plane swap ({scope_label}): {odd_own_gt_opp_rows:,d}/{odd_stone_rows:,d} "
+            f"({odd_own_gt_opp_frac:.3%}) odd-stone rows have own > opp (limit 25%)"
+        )
+    ply_ge55_frac = ply_ge55 / max(total_rows, 1)
+    ply_ge80_frac = ply_ge80 / max(total_rows, 1)
+    ply_ge95_frac = ply_ge95 / max(total_rows, 1)
+
+    if expected_ply_ge55_frac is not None and abs(ply_ge55_frac - expected_ply_ge55_frac) > ply_ge55_tol:
+        violations.append(
+            f"{scope_label} ply>=55 frac {ply_ge55_frac:.5f} differs from expected {expected_ply_ge55_frac:.5f} (tol={ply_ge55_tol})"
+        )
+    if max_ply_ge80_frac is not None and ply_ge80_frac > max_ply_ge80_frac:
+        violations.append(f"{scope_label} ply>=80 frac {ply_ge80_frac:.5f} exceeds cap {max_ply_ge80_frac:.5f}")
+    if max_ply_ge95_frac is not None and ply_ge95_frac > max_ply_ge95_frac:
+        violations.append(f"{scope_label} ply>=95 frac {ply_ge95_frac:.5f} exceeds cap {max_ply_ge95_frac:.5f}")
+    if (
+        max_draw_cap_ge80_frac is not None
+        and ab_ge80_draw_cap_frac is not None
+        and ab_ge80_draw_cap_frac > max_draw_cap_ge80_frac
+    ):
+        violations.append(
+            f"AB ply>=80 draw_cap frac {ab_ge80_draw_cap_frac:.5f} exceeds cap {max_draw_cap_ge80_frac:.5f}"
+        )
+
+    for label, counts in (("MCTS", mcts_per_source_kept), ("AB", ab_per_source_kept)):
+        if not counts or min_source_frac <= 0.0:
+            continue
+        tot = sum(counts.values())
+        if tot <= 0:
+            continue
+        for name, cnt in counts.items():
+            frac = cnt / tot
+            if frac < min_source_frac:
+                violations.append(
+                    f"{label} source {name!r} has only {cnt:,d}/{tot:,d} rows ({frac:.5f} < min_source_frac={min_source_frac})"
+                )
+    return violations, odd_own_gt_opp_frac, ply_ge55_frac, ply_ge80_frac, ply_ge95_frac
+
+
 def audit_dataset_from_disk(
     out_dir: str | Path,
     *,
@@ -2002,18 +2080,8 @@ def audit_dataset_from_disk(
                 if k58[i].tobytes() in exclude_keys:
                     leak_hits += 1
 
-    if total_rows < expected_total_rows - max_row_deficit or total_rows > expected_total_rows:
-        violations.append(
-            f"Total row count {total_rows:,d} outside allowed [{expected_total_rows - max_row_deficit:,d}, {expected_total_rows:,d}]"
-        )
     if bad_board_rows > 0:
         violations.append(f"Found {bad_board_rows} invalid board rows on disk")
-    odd_own_gt_opp_frac = odd_own_gt_opp_rows / max(odd_stone_rows, 1)
-    if odd_stone_rows > 0 and odd_own_gt_opp_frac > 0.25:
-        violations.append(
-            f"Suspected own/opp plane swap on disk: {odd_own_gt_opp_rows:,d}/{odd_stone_rows:,d} "
-            f"({odd_own_gt_opp_frac:.3%}) odd-stone rows have own > opp (limit 25%)"
-        )
     if bad_stm_rows > 0:
         violations.append(f"Found {bad_stm_rows} globalInputNC stm/stone-parity mismatches on disk")
     if bad_wld_rows > 0:
@@ -2028,42 +2096,29 @@ def audit_dataset_from_disk(
     ply_ge55 = int(ply_hist[55:].sum())
     ply_ge80 = int(ply_hist[80:].sum())
     ply_ge95 = int(ply_hist[95:].sum())
-    ply_ge55_frac = ply_ge55 / max(total_rows, 1)
-    ply_ge80_frac = ply_ge80 / max(total_rows, 1)
-    ply_ge95_frac = ply_ge95 / max(total_rows, 1)
-
-    if expected_ply_ge55_frac is not None and abs(ply_ge55_frac - expected_ply_ge55_frac) > ply_ge55_tol:
-        violations.append(
-            f"On-disk ply>=55 frac {ply_ge55_frac:.5f} differs from expected {expected_ply_ge55_frac:.5f} (tol={ply_ge55_tol})"
+    dist_violations, odd_own_gt_opp_frac, ply_ge55_frac, ply_ge80_frac, ply_ge95_frac = (
+        _evaluate_distribution_audit_checks(
+            scope_label="On-disk",
+            total_rows=total_rows,
+            expected_total_rows=expected_total_rows,
+            max_row_deficit=max_row_deficit,
+            odd_stone_rows=odd_stone_rows,
+            odd_own_gt_opp_rows=odd_own_gt_opp_rows,
+            ply_ge55=ply_ge55,
+            ply_ge80=ply_ge80,
+            ply_ge95=ply_ge95,
+            expected_ply_ge55_frac=expected_ply_ge55_frac,
+            ply_ge55_tol=ply_ge55_tol,
+            max_ply_ge80_frac=max_ply_ge80_frac,
+            max_ply_ge95_frac=max_ply_ge95_frac,
+            mcts_per_source_kept=mcts_per_source_kept,
+            ab_per_source_kept=ab_per_source_kept,
+            min_source_frac=min_source_frac,
+            ab_ge80_draw_cap_frac=ab_ge80_draw_cap_frac,
+            max_draw_cap_ge80_frac=max_draw_cap_ge80_frac,
         )
-    if max_ply_ge80_frac is not None and ply_ge80_frac > max_ply_ge80_frac:
-        violations.append(f"On-disk ply>=80 frac {ply_ge80_frac:.5f} exceeds cap {max_ply_ge80_frac:.5f}")
-    if max_ply_ge95_frac is not None and ply_ge95_frac > max_ply_ge95_frac:
-        violations.append(f"On-disk ply>=95 frac {ply_ge95_frac:.5f} exceeds cap {max_ply_ge95_frac:.5f}")
-    if (
-        max_draw_cap_ge80_frac is not None
-        and ab_ge80_draw_cap_frac is not None
-        and ab_ge80_draw_cap_frac > max_draw_cap_ge80_frac
-    ):
-        violations.append(
-            f"AB ply>=80 draw_cap frac {ab_ge80_draw_cap_frac:.5f} exceeds cap {max_draw_cap_ge80_frac:.5f}"
-        )
-
-    def _check_source_floor(label: str, counts: Mapping[str, int] | None) -> None:
-        if not counts or min_source_frac <= 0.0:
-            return
-        tot = sum(counts.values())
-        if tot <= 0:
-            return
-        for name, cnt in counts.items():
-            frac = cnt / tot
-            if frac < min_source_frac:
-                violations.append(
-                    f"{label} source {name!r} has only {cnt:,d}/{tot:,d} rows ({frac:.5f} < min_source_frac={min_source_frac})"
-                )
-
-    _check_source_floor("MCTS", mcts_per_source_kept)
-    _check_source_floor("AB", ab_per_source_kept)
+    )
+    violations.extend(dist_violations)
 
     return {
         "schema_version": 1,
@@ -2237,39 +2292,36 @@ def run_build(cfg: DatasetBuildConfig, *, dry_run: bool = False) -> dict[str, An
             profile = p34["dry_run_profile"]
             assert profile is not None
 
-            dry_violations: list[str] = []
             written = int(p34["written_rows"])
-            if written < cfg.total_rows - cfg.max_row_deficit or written > cfg.total_rows:
-                dry_violations.append(
-                    f"Dry-run row count {written:,d} outside allowed [{cfg.total_rows - cfg.max_row_deficit:,d}, {cfg.total_rows:,d}]"
+            fb = profile["ply_bands"]
+            ply_ge55 = sum(int(fb[b]["count"]) for b in ("55-69", "70-79", "80-94", "95-110", "111+"))
+            ply_ge80 = sum(int(fb[b]["count"]) for b in ("80-94", "95-110", "111+"))
+            ply_ge95 = sum(int(fb[b]["count"]) for b in ("95-110", "111+"))
+            integ = profile["integrity"]
+            dry_violations, _, _, _, _ = _evaluate_distribution_audit_checks(
+                scope_label="Dry-run",
+                total_rows=written,
+                expected_total_rows=cfg.total_rows,
+                max_row_deficit=cfg.max_row_deficit,
+                odd_stone_rows=int(integ["odd_stone_rows"]),
+                odd_own_gt_opp_rows=int(integ["odd_own_gt_opp_rows"]),
+                ply_ge55=ply_ge55,
+                ply_ge80=ply_ge80,
+                ply_ge95=ply_ge95,
+                expected_ply_ge55_frac=cfg.ply_ge55_frac,
+                max_ply_ge80_frac=cfg.max_ply_ge80_frac,
+                max_ply_ge95_frac=cfg.max_ply_ge95_frac,
+                mcts_per_source_kept=p34["mcts_stats"]["per_source_kept"] if cfg.mcts_rows > 0 else None,
+                ab_per_source_kept=p34["ab_stats"]["per_source_kept"] if cfg.ab_rows > 0 else None,
+                min_source_frac=cfg.min_source_frac,
+                ab_ge80_draw_cap_frac=p34["ab_stats"]["ge80_draw_cap_frac"] if cfg.ab_rows > 0 else None,
+                max_draw_cap_ge80_frac=cfg.max_draw_cap_ge80_frac,
+            )
+            if profile["diversity"].get("mode") == "sampled":
+                profile["diversity"]["dry_run_note"] = (
+                    "Exact global/ply_bands/geometry/integrity metrics match real build bit-for-bit; "
+                    "D4 diversity is independently sampled above 500k rows."
                 )
-            ply_s = profile["ply_summary"]
-            if abs(ply_s["ply_ge55_frac"] - cfg.ply_ge55_frac) > 0.015:
-                dry_violations.append(
-                    f"Dry-run ply>=55 frac {ply_s['ply_ge55_frac']:.5f} differs from expected {cfg.ply_ge55_frac:.5f} (tol=0.015)"
-                )
-            if cfg.max_ply_ge80_frac is not None and ply_s["ply_ge80_frac"] > cfg.max_ply_ge80_frac:
-                dry_violations.append(f"Dry-run ply>=80 frac {ply_s['ply_ge80_frac']:.5f} exceeds cap {cfg.max_ply_ge80_frac:.5f}")
-            if cfg.max_ply_ge95_frac is not None and ply_s["ply_ge95_frac"] > cfg.max_ply_ge95_frac:
-                dry_violations.append(f"Dry-run ply>=95 frac {ply_s['ply_ge95_frac']:.5f} exceeds cap {cfg.max_ply_ge95_frac:.5f}")
-            if cfg.ab_rows > 0 and cfg.max_draw_cap_ge80_frac is not None:
-                dc_frac = p34["ab_stats"]["ge80_draw_cap_frac"]
-                if dc_frac > cfg.max_draw_cap_ge80_frac:
-                    dry_violations.append(
-                        f"AB ply>=80 draw_cap frac {dc_frac:.5f} exceeds cap {cfg.max_draw_cap_ge80_frac:.5f}"
-                    )
-            for label, counts in (
-                ("MCTS", p34["mcts_stats"]["per_source_kept"] if cfg.mcts_rows > 0 else None),
-                ("AB", p34["ab_stats"]["per_source_kept"] if cfg.ab_rows > 0 else None),
-            ):
-                if counts and cfg.min_source_frac > 0.0:
-                    tot = sum(counts.values())
-                    if tot > 0:
-                        for name, cnt in counts.items():
-                            if cnt / tot < cfg.min_source_frac:
-                                dry_violations.append(
-                                    f"{label} source {name!r} has only {cnt:,d}/{tot:,d} rows ({cnt / tot:.5f} < min_source_frac={cfg.min_source_frac})"
-                                )
 
             manifest: dict[str, Any] = {
                 "schema_version": 1,
@@ -2471,7 +2523,9 @@ def load_build_config(path: str | Path) -> DatasetBuildConfig:
     if contract_raw is None:
         contract_str = ""
     elif isinstance(contract_raw, str):
-        contract_str = contract_raw
+        if contract_raw and not contract_raw.strip():
+            raise ValueError("Config key 'contract_path' must not be whitespace-only.")
+        contract_str = contract_raw.strip()
     else:
         raise ValueError(f"Config key 'contract_path' must be a string path, got {type(contract_raw).__name__}")
 
@@ -2551,7 +2605,7 @@ def main(argv: list[str] | None = None) -> int:
     bp.add_argument("--ab-draw-keep-prob", type=float, default=None, help="Keep probability for AB draw-game rows (w == 'D')")
     bp.add_argument("--contract", default=None, help="Optional YAML distribution contract enforced fail-closed before publish")
     bp.add_argument("--no-auto-profile", action="store_true", default=False, help="Skip writing profile.json & dataset_report.html")
-    bp.add_argument("--dry-run", action="store_true", default=False, help="Preview exact post-shaping distribution & contract check without writing shards")
+    bp.add_argument("--dry-run", action="store_true", default=False, help="Preview exact post-shaping distribution & contract check without writing to output_dir (uses temp work dir)")
     bp.add_argument("--seed", type=int, default=None)
 
     ap_aud = sub.add_parser("audit", help="Re-run independent reload-from-disk audit on an existing dataset dir")
@@ -2586,7 +2640,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.ab_draw_keep_prob is not None:
                 cfg.ab_draw_keep_prob = args.ab_draw_keep_prob
             if args.contract is not None:
-                cfg.contract_path = args.contract
+                if not args.contract.strip():
+                    raise ValueError(
+                        "--contract must be a non-empty path (omit --contract to inherit config, "
+                        "or edit contract_path in YAML explicitly)."
+                    )
+                cfg.contract_path = args.contract.strip()
             if args.no_auto_profile:
                 cfg.auto_profile = False
             if args.seed is not None:

@@ -44,7 +44,7 @@ See the [benchmarks](docs/LINE_FUSION.md) and [model development guide](training
 
 ```text
 FlashKataGomo MCTS Selfplay (GPU: RTX 5090 / 5090 D v2)
-        │  raw KataGomo .npz (400v/100v, cheapSearchProb=0.75, 225-ply, 50% SGF pool + 50% policy-init)
+        │  raw KataGomo .npz (400v/100v, cheapSearchProb=0.75, 110-ply, earlyDraw=0.85/4/0.92, 50% SGF + 50% policy-init)
         │
         │   ┌─── Momoku Alpha-Beta Selfplay (CPU cluster/host: datagen/momoku_ab_datagen.py)
         │   │    compact .jsonl.gz shards (50k nodes, 150-ply, perturb=0.10 ply<28)

@@ -1288,8 +1288,35 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bod.load_build_config(dup_yaml)
 
+            # PR27-06: YAML merge keys (<<: *anchor) remain supported in build configs
+            merge_yaml = tdp / "merge.yaml"
+            merge_yaml.write_text(
+                f"""
+base_tea: &base_tea
+  mode: evalraw_npz
+output_dir: {str(tdp / 'out')}
+teacher_sources:
+  - <<: *base_tea
+    name: t0
+    src_dir: {str(tea_dir)}
+raw_mcts_sources:
+  - name: m0
+    src_dir: {str(mcts_dir)}
+raw_ab_sources: []
+total_rows: 1
+mcts_rows: 1
+ab_rows: 0
+ply_lt55_frac: 1.0
+ply_ge55_frac: 0.0
+""",
+                encoding="utf-8",
+            )
+            cfg_merged = bod.load_build_config(merge_yaml)
+            self.assertEqual(cfg_merged.teacher_sources[0].mode, "evalraw_npz")
+            self.assertEqual(cfg_merged.teacher_sources[0].name, "t0")
+
     def test_pr27_mcts_ab_draw_shaping_ply_bounds_and_per_band_overrides(self) -> None:
-        """PR #27: MCTS & AB draw shaping, ply bounds, per-ply-band overrides, and determinism."""
+        """PR #27: MCTS TD0 priority/fallback, AB legal 5-in-a-row/draw shaping, ply bounds, and per-band overrides."""
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             tea_dir = tdp / "tea"
@@ -1299,11 +1326,6 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
             mcts_dir.mkdir()
             ab_dir.mkdir()
 
-            # Build MCTS positions:
-            # - 10 decisive rows at ply 20 (band 16-25, TD0=[1,0,0], WLD=[0.85,0.10,0.05])
-            # - 10 draw rows at ply 20 (band 16-25, TD0=[0,0,1], WLD=[0.10,0.10,0.80])
-            # - 10 draw rows at ply 40 (band 36-45, TD0=[0,0,1], WLD=[0.10,0.10,0.80])
-            # - 4 decisive rows at ply 120 (band 111+, above mcts_max_ply=110)
             all_boards: list[np.ndarray] = []
             all_tea_wlds: list[list[float]] = []
             all_tea_pols: list[np.ndarray] = []
@@ -1330,12 +1352,22 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
                     all_tea_wlds.append(wld)
                     all_tea_pols.append(pol)
 
-            _add_mcts(10, 20, [0.85, 0.10, 0.05], [1.0, 0.0, 0.0], 500)
-            _add_mcts(10, 20, [0.10, 0.10, 0.80], [0.0, 0.0, 1.0], 600)
-            _add_mcts(10, 40, [0.10, 0.10, 0.80], [0.0, 0.0, 1.0], 700)
+            # 1) Opposite TD0 vs WLD (PR27-08):
+            # - 4 rows ply 20: TD0=[1,0,0] (decisive), WLD=[0.10,0.10,0.80] -> MUST BE KEPT when draw_keep=0
+            # - 4 rows ply 20: TD0=[0,0,1] (draw), WLD=[0.85,0.10,0.05] -> MUST BE DROPPED when band draw_keep=0
+            # - 2 rows ply 20: TD0=[0.25,0.25,0.50] (exactly == threshold 0.5) -> strictly > 0.5, so KEPT
+            # - 2 rows ply 20: TD0=[0,0,0] (invalid) with WLD=[0.10,0.10,0.80] -> fallback to WLD -> DROPPED
+            # - 2 rows ply 20: TD0=[NaN,0,0] (invalid) with WLD=[0.10,0.10,0.80] -> fallback to WLD -> DROPPED
+            # - 6 rows ply 40: TD0=[0,0,1] (band 36-45) -> DROPPED when 36-45 draw_keep=0
+            # - 4 rows ply 120: decisive, above mcts_max_ply=110 -> DROPPED by ply bounds
+            _add_mcts(4, 20, [0.10, 0.10, 0.80], [1.0, 0.0, 0.0], 500)
+            _add_mcts(4, 20, [0.85, 0.10, 0.05], [0.0, 0.0, 1.0], 550)
+            _add_mcts(2, 20, [0.40, 0.10, 0.50], [0.25, 0.25, 0.50], 580)
+            _add_mcts(2, 20, [0.10, 0.10, 0.80], [0.0, 0.0, 0.0], 600)
+            _add_mcts(2, 20, [0.10, 0.10, 0.80], [float("nan"), 0.0, 0.0], 620)
+            _add_mcts(6, 40, [0.10, 0.10, 0.80], [0.0, 0.0, 1.0], 700)
             _add_mcts(4, 120, [0.90, 0.05, 0.05], [1.0, 0.0, 0.0], 800)
 
-            # Write MCTS shard with distinct TD0 (cols 0:3) vs search WLD (cols 16:19)
             n_m = len(m_boards)
             gt_m = np.zeros((n_m, 27), dtype=np.float32)
             gt_m[:, 0:3] = np.array(m_td0s, dtype=np.float32)
@@ -1351,42 +1383,69 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
                 policyTargetsNCMove=pt_m,
             )
 
-            # Build 2 AB games: 1 decisive (w="B") with 10 plies (ply 16..25), 1 draw (w="D") with 10 plies (ply 16..25)
-            ab_games = []
-            for g_idx, winner in enumerate(("B", "D")):
-                moves = _make_strictly_non_terminal_moves(26, seed=900 + g_idx)
-                op = 16
-                n_sc = 10
-                for step in range(n_sc):
+            # 2) Genuine legal AB games (PR27-08):
+            # - Game A: legal 9-ply Black 5-in-a-row win (`w="B", end="five"`, Black on (3..7,7), White on (3..6,8))
+            win_moves = [(3, 7), (3, 8), (4, 7), (4, 8), (5, 7), (5, 8), (6, 7), (6, 8), (7, 7)]
+            b_chk = [0] * 225
+            for idx_m, (mx, my) in enumerate(win_moves):
+                col = 1 if (idx_m % 2 == 0) else 2
+                b_chk[my * 15 + mx] = col
+                if idx_m < len(win_moves) - 1:
+                    self.assertFalse(check_five(b_chk, mx, my, col))
+                else:
+                    self.assertTrue(check_five(b_chk, mx, my, col))
+            # - Game B: genuine non-terminal 44-move draw_cap game spanning ply 16..43 (covers both 16-25 and 36-45)
+            draw_moves = _make_strictly_non_terminal_moves(44, seed=905)
+
+            ab_games = [
+                {
+                    "v": 2,
+                    "op": 3,
+                    "w": "B",
+                    "end": "five",
+                    "mv": [f"{x},{y}" for x, y in win_moves],
+                    "sc": [400] * 6,
+                    "dp": [10] * 6,
+                    "pt": [0] * 6,
+                    "bd": [""] * 6,
+                },
+                {
+                    "v": 2,
+                    "op": 16,
+                    "w": "D",
+                    "end": "draw_cap",
+                    "mv": [f"{x},{y}" for x, y in draw_moves],
+                    "sc": [0] * 28,
+                    "dp": [10] * 28,
+                    "pt": [0] * 28,
+                    "bd": [""] * 28,
+                },
+            ]
+            for g in ab_games:
+                op = g["op"]
+                mvs_xy = [tuple(map(int, s.split(","))) for s in g["mv"]]
+                for step in range(len(g["sc"])):
                     ply = op + step
-                    bn, _ = _pack_board_from_moves(moves[:ply])
+                    bn, _ = _pack_board_from_moves(mvs_xy[:ply])
                     occ = np.unpackbits(bn[1] | bn[2], count=225, bitorder="big").astype(bool)
                     pol = np.zeros(225, dtype=np.float32)
                     pol[int(np.where(~occ)[0][0])] = 1.0
                     all_boards.append(bn)
-                    all_tea_wlds.append([0.85, 0.10, 0.05] if winner == "B" else [0.10, 0.10, 0.80])
+                    all_tea_wlds.append([0.85, 0.10, 0.05] if g["w"] == "B" else [0.10, 0.10, 0.80])
                     all_tea_pols.append(pol)
-                ab_games.append(
-                    {
-                        "v": 2,
-                        "op": op,
-                        "w": winner,
-                        "end": "five" if winner == "B" else "draw_score",
-                        "mv": [f"{x},{y}" for x, y in moves],
-                        "sc": [400 if winner == "B" else 0] * n_sc,
-                        "dp": [10] * n_sc,
-                        "pt": [0] * n_sc,
-                        "bd": [""] * n_sc,
-                    }
-                )
             with gzip.open(ab_dir / "ab_0000.jsonl.gz", "wt", encoding="utf-8") as fh:
                 for g in ab_games:
                     fh.write(json.dumps(g) + "\n")
 
             _write_evalraw_teacher(tea_dir / "tea_0000.npz", all_boards, all_tea_wlds, all_tea_pols)
 
-            # Drop 100% of MCTS draws in band 36-45 while keeping 100% of draws in 16-25,
-            # cap MCTS at ply 110 (dropping all 4 ply-120 rows), and drop 100% of AB draw-game rows.
+            # Drop all MCTS draws (`mcts_draw_keep_prob=0.0`):
+            # - 4 ply-120 dropped by mcts_max_ply=110
+            # - 4 (TD0 draw) + 2 (TD0=0 fallback) + 2 (TD0=NaN fallback) + 6 (ply 40 TD0 draw) = 14 dropped by shaping
+            # - 4 (TD0 decisive despite WLD_D=0.80) + 2 (TD0_D == 0.5 exact boundary) = 6 MCTS rows KEPT!
+            # AB draw shaping: `ab_draw_keep_prob=0.0` with per-band override `{"16-25": 1.0}`:
+            # - 6 decisive win rows (ply 3..8) KEPT
+            # - 10 draw rows in band 16-25 KEPT, 18 draw rows in 26-35/36-45 (ply 26..43) DROPPED!
             out_dir = tdp / "out_shaped"
             cfg = bod.DatasetBuildConfig(
                 output_dir=str(out_dir),
@@ -1396,85 +1455,137 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
                 shard_prefix="shaped",
                 shard_size=100,
                 num_buckets=2,
-                total_rows=30,
-                mcts_rows=20,
-                ab_rows=10,
+                total_rows=22,
+                mcts_rows=6,
+                ab_rows=16,
                 ply_lt55_frac=1.0,
                 ply_ge55_frac=0.0,
                 mcts_max_ply=110,
-                mcts_draw_keep_prob=1.0,
-                mcts_draw_keep_by_ply_band={"36-45": 0.0},
+                mcts_draw_keep_prob=0.0,
                 ab_draw_keep_prob=0.0,
+                ab_draw_keep_by_ply_band={"16-25": 1.0},
                 seed=77,
             )
             man = bod.run_build(cfg)
             self.assertTrue(man["audit_pass"])
-            self.assertEqual(man["total_written"], 30)
+            self.assertEqual(man["total_written"], 22)
             self.assertEqual(man["phase2a_mcts"]["dropped_ply_bounds_rows"], 4)
-            self.assertEqual(man["phase2a_mcts"]["dropped_draw_shaping_rows"], 10)
-            self.assertEqual(man["phase2b_ab"]["dropped_draw_shaping_rows"], 10)
+            self.assertEqual(man["phase2a_mcts"]["dropped_draw_shaping_rows"], 14)
+            self.assertEqual(man["phase2b_ab"]["dropped_draw_shaping_rows"], 18)
             prof = json.loads((out_dir / "profile.json").read_text(encoding="utf-8"))
-            # Band 36-45 had 10 MCTS draws -> 0 kept; band 111+ had 4 rows -> 0 kept
             self.assertEqual(prof["ply_bands"]["36-45"]["count"], 0)
             self.assertEqual(prof["ply_bands"]["111+"]["count"], 0)
-            # Only 10 MCTS draws in 16-25 survived out of 30 total rows -> mean_d ~ (10*0.80 + 20*0.05)/30 = 0.30
-            self.assertLess(prof["global"]["mean_d"], 0.35)
+            self.assertEqual(prof["ply_bands"]["16-25"]["count"], 16)
 
             # Fractional keep prob is 100% deterministic for a fixed seed across two dry-runs
             cfg_frac = bod.DatasetBuildConfig(
                 output_dir=str(tdp / "out_frac"),
                 teacher_sources=[bod.TeacherSourceSpec(name="tea", src_dir=str(tea_dir), mode="evalraw_npz")],
                 raw_mcts_sources=[bod.RawMctsSourceSpec(name="m0", src_dir=str(mcts_dir))],
-                raw_ab_sources=[],
+                raw_ab_sources=[bod.RawAbSourceSpec(name="a0", src_dir=str(ab_dir), default_version=2)],
                 total_rows=10,
-                mcts_rows=10,
-                ab_rows=0,
+                mcts_rows=5,
+                ab_rows=5,
                 ply_lt55_frac=1.0,
                 ply_ge55_frac=0.0,
                 mcts_max_ply=110,
                 mcts_draw_keep_prob=0.5,
+                ab_draw_keep_prob=0.5,
                 max_row_deficit=10,
                 seed=1234,
             )
             dr1 = bod.run_build(cfg_frac, dry_run=True)
             dr2 = bod.run_build(cfg_frac, dry_run=True)
             self.assertEqual(dr1["phase2a_mcts"]["dropped_draw_shaping_rows"], dr2["phase2a_mcts"]["dropped_draw_shaping_rows"])
+            self.assertEqual(dr1["phase2b_ab"]["dropped_draw_shaping_rows"], dr2["phase2b_ab"]["dropped_draw_shaping_rows"])
             self.assertEqual(dr1["profile"]["global"], dr2["profile"]["global"])
 
     def test_pr27_auto_profile_contract_gate_rollback_and_dry_run_parity(self) -> None:
-        """PR #27: auto profile/HTML publish, fail-closed contract gate, overwrite cleanup, and exact --dry-run parity."""
+        """PR #27: multi-shard oversubscribed dry-run parity (PR27-01), empty --contract fail-closed (PR27-02), and odd-parity audit (PR27-03)."""
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             tea_dir = tdp / "tea"
             mcts_dir = tdp / "mcts"
+            ab_dir = tdp / "ab"
             tea_dir.mkdir()
             mcts_dir.mkdir()
+            ab_dir.mkdir()
 
-            boards: list[np.ndarray] = []
-            stms: list[int] = []
-            wlds: list[list[float]] = []
-            pols: list[np.ndarray] = []
-            for i in range(16):
-                mv = _make_strictly_non_terminal_moves(20, seed=1100 + i)
+            # Build 80 heterogeneous MCTS candidates (non-uniform WLD spanning 0.05..0.85, plies 18..42)
+            # + 40 heterogeneous AB candidates across 4 buckets -> sample 60 rows across 4 shards (shard_size=15).
+            # This oversubscribed multi-shard setup directly catches PR27-01 RNG drift!
+            all_boards: list[np.ndarray] = []
+            all_tea_wlds: list[list[float]] = []
+            all_tea_pols: list[np.ndarray] = []
+
+            m_boards: list[np.ndarray] = []
+            m_stms: list[int] = []
+            m_wlds: list[list[float]] = []
+            m_pols: list[np.ndarray] = []
+            for i in range(80):
+                ply = 18 + (i % 25)
+                mv = _make_strictly_non_terminal_moves(ply, seed=1100 + i)
                 bn, stm = _pack_board_from_moves(mv)
                 occ = np.unpackbits(bn[1] | bn[2], count=225, bitorder="big").astype(bool)
                 pol = np.zeros(225, dtype=np.float32)
                 pol[int(np.where(~occ)[0][0])] = 1.0
-                boards.append(bn)
-                stms.append(stm)
-                wlds.append([0.70, 0.10, 0.20])
-                pols.append(pol)
-            _write_npz_shard(mcts_dir / "m0.npz", boards, stms, wlds, pols)
-            _write_evalraw_teacher(tea_dir / "t0.npz", boards, wlds, pols)
+                d_val = round(0.05 + 0.80 * ((i * 7) % 19) / 18.0, 4)
+                w_val = round((1.0 - d_val) * (0.85 if i % 2 == 0 else 0.15), 4)
+                l_val = round(1.0 - d_val - w_val, 4)
+                wld = [w_val, l_val, d_val]
+                m_boards.append(bn)
+                m_stms.append(stm)
+                m_wlds.append(wld)
+                m_pols.append(pol)
+                all_boards.append(bn)
+                all_tea_wlds.append(wld)
+                all_tea_pols.append(pol)
+            _write_npz_shard(mcts_dir / "m0.npz", m_boards, m_stms, m_wlds, m_pols)
+
+            # 2 AB draw_cap games yielding 40 heterogeneous candidate plies (20 each)
+            ab_games = []
+            for g_idx in range(2):
+                mvs = _make_strictly_non_terminal_moves(36, seed=1500 + g_idx)
+                op = 16
+                n_sc = 20
+                for step in range(n_sc):
+                    ply = op + step
+                    bn, _ = _pack_board_from_moves(mvs[:ply])
+                    occ = np.unpackbits(bn[1] | bn[2], count=225, bitorder="big").astype(bool)
+                    pol = np.zeros(225, dtype=np.float32)
+                    pol[int(np.where(~occ)[0][0])] = 1.0
+                    d_val = 0.15 if g_idx == 0 else 0.70
+                    wld = [round(0.6 * (1.0 - d_val), 4), round(0.4 * (1.0 - d_val), 4), d_val]
+                    all_boards.append(bn)
+                    all_tea_wlds.append(wld)
+                    all_tea_pols.append(pol)
+                ab_games.append(
+                    {
+                        "v": 2,
+                        "op": op,
+                        "w": "D",
+                        "end": "draw_cap",
+                        "mv": [f"{x},{y}" for x, y in mvs],
+                        "sc": [200 if g_idx == 0 else 0] * n_sc,
+                        "dp": [10] * n_sc,
+                        "pt": [0] * n_sc,
+                        "bd": [""] * n_sc,
+                    }
+                )
+            with gzip.open(ab_dir / "ab0.jsonl.gz", "wt", encoding="utf-8") as fh:
+                for g in ab_games:
+                    fh.write(json.dumps(g) + "\n")
+
+            _write_evalraw_teacher(tea_dir / "t0.npz", all_boards, all_tea_wlds, all_tea_pols)
 
             pass_contract = tdp / "pass.yaml"
             pass_contract.write_text(
-                yaml.safe_dump({"schema_version": 1, "name": "ok_draw", "rules": [{"metric": "global.mean_d", "max": 0.30}]}),
+                yaml.safe_dump({"schema_version": 1, "name": "ok_draw", "rules": [{"metric": "global.mean_d", "max": 0.90}]}),
                 encoding="utf-8",
             )
             fail_contract = tdp / "fail.yaml"
             fail_contract.write_text(
-                yaml.safe_dump({"schema_version": 1, "name": "tight_draw", "rules": [{"metric": "global.mean_d", "max": 0.10}]}),
+                yaml.safe_dump({"schema_version": 1, "name": "tight_draw", "rules": [{"metric": "global.mean_d", "max": 0.05}]}),
                 encoding="utf-8",
             )
 
@@ -1486,13 +1597,13 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
                         "output_dir": str(out_dir),
                         "teacher_sources": [{"name": "t", "src_dir": str(tea_dir), "mode": "evalraw_npz"}],
                         "raw_mcts_sources": [{"name": "m", "src_dir": str(mcts_dir)}],
-                        "raw_ab_sources": [],
+                        "raw_ab_sources": [{"name": "a", "src_dir": str(ab_dir), "default_version": 2}],
                         "shard_prefix": "mix9_pr27",
-                        "shard_size": 100,
-                        "num_buckets": 2,
-                        "total_rows": 16,
-                        "mcts_rows": 16,
-                        "ab_rows": 0,
+                        "shard_size": 15,
+                        "num_buckets": 4,
+                        "total_rows": 60,
+                        "mcts_rows": 40,
+                        "ab_rows": 20,
                         "ply_lt55_frac": 1.0,
                         "ply_ge55_frac": 0.0,
                         "contract_path": str(pass_contract),
@@ -1502,36 +1613,47 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 1. CLI --dry-run (PASS) must NOT create output_dir
+            # 1. PR27-02: explicit empty/whitespace --contract MUST fail closed (exit 2) instead of disabling YAML contract
+            for empty_arg in ("", "   "):
+                rc_empty = bod.main(["build", "--config", str(cfg_yaml), "--contract", empty_arg, "--dry-run"])
+                self.assertEqual(rc_empty, 2)
+                self.assertFalse(out_dir.exists())
+
+            # 2. CLI --dry-run (PASS) must NOT create output_dir
             rc_dry_pass = bod.main(["build", "--config", str(cfg_yaml), "--dry-run"])
             self.assertEqual(rc_dry_pass, 0)
             self.assertFalse(out_dir.exists())
 
-            # 2. CLI --dry-run (FAIL contract) returns exit code 2 and does NOT create output_dir
+            # 3. CLI --dry-run (FAIL contract) returns exit code 2 and does NOT create output_dir
             rc_dry_fail = bod.main(["build", "--config", str(cfg_yaml), "--contract", str(fail_contract), "--dry-run"])
             self.assertEqual(rc_dry_fail, 2)
             self.assertFalse(out_dir.exists())
 
-            # 3. Compare dry-run profile vs actual real build profile bit-for-bit on core stats
+            # 4. PR27-01: oversubscribed multi-shard dry-run profile MUST match real build profile bit-for-bit!
             cfg_obj = bod.load_build_config(cfg_yaml)
             dry_man = bod.run_build(cfg_obj, dry_run=True)
             real_man = bod.run_build(cfg_obj, dry_run=False)
+            self.assertTrue(dry_man["pass"])
             self.assertTrue(real_man["audit_pass"])
             self.assertTrue(real_man["contract_check"]["pass"])
+            self.assertEqual(real_man["num_shards"], 4)
             self.assertTrue((out_dir / "profile.json").is_file())
             self.assertTrue((out_dir / "dataset_report.html").is_file())
 
             real_prof = json.loads((out_dir / "profile.json").read_text(encoding="utf-8"))
             self.assertEqual(real_prof["dataset_dir"], str(out_dir.resolve()))
             self.assertNotIn("staged_out", real_prof["dataset_dir"])
-            self.assertEqual(dry_man["profile"]["global"]["mean_d"], real_prof["global"]["mean_d"])
-            self.assertEqual(dry_man["profile"]["global"]["mean_abs_v"], real_prof["global"]["mean_abs_v"])
-            self.assertEqual(dry_man["profile"]["ply_bands"]["16-25"]["count"], real_prof["ply_bands"]["16-25"]["count"])
+            self.assertEqual(dry_man["profile"]["global"], real_prof["global"])
+            self.assertEqual(dry_man["profile"]["ply_bands"], real_prof["ply_bands"])
+            self.assertEqual(dry_man["profile"]["geometry"], real_prof["geometry"])
+            self.assertEqual(dry_man["profile"]["integrity"], real_prof["integrity"])
+            self.assertEqual(dry_man["mcts"]["unique_boards"], real_man["mcts"]["unique_boards"])
+            self.assertEqual(dry_man["ab"]["unique_boards"], real_man["ab"]["unique_boards"])
             html_txt = (out_dir / "dataset_report.html").read_text(encoding="utf-8")
             self.assertIn("<svg", html_txt)
             self.assertNotIn("https://", html_txt)
 
-            # 4. Real build with failing contract & overwrite=True must leave existing out_dir completely untouched!
+            # 5. Real build with failing contract & overwrite=True must leave existing out_dir completely untouched!
             orig_audit = (out_dir / "audit.json").read_text(encoding="utf-8")
             orig_prof = (out_dir / "profile.json").read_text(encoding="utf-8")
             cfg_fail = bod.load_build_config(cfg_yaml)
@@ -1542,7 +1664,7 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
             self.assertEqual((out_dir / "audit.json").read_text(encoding="utf-8"), orig_audit)
             self.assertEqual((out_dir / "profile.json").read_text(encoding="utf-8"), orig_prof)
 
-            # 5. Overwrite with auto_profile=False removes stale profile.json & dataset_report.html
+            # 6. Overwrite with auto_profile=False removes stale profile.json & dataset_report.html
             cfg_no_prof = bod.load_build_config(cfg_yaml)
             cfg_no_prof.overwrite = True
             cfg_no_prof.auto_profile = False
@@ -1550,6 +1672,43 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
             bod.run_build(cfg_no_prof)
             self.assertFalse((out_dir / "profile.json").exists())
             self.assertFalse((out_dir / "dataset_report.html").exists())
+
+            # 7. PR27-03: dry-run catches swapped own/opp planes (odd_own_gt_opp_frac > 0.25) matching formal audit!
+            bad_mcts_dir = tdp / "bad_mcts"
+            bad_tea_dir = tdp / "bad_tea"
+            bad_mcts_dir.mkdir()
+            bad_tea_dir.mkdir()
+            sw_boards, sw_stms, sw_wlds, sw_pols = [], [], [], []
+            for i in range(10):
+                mv = _make_strictly_non_terminal_moves(11, seed=1800 + i)
+                bn, stm = _pack_board_from_moves(mv)
+                if i < 4:  # 40% odd-stone rows have own/opp swapped -> own > opp
+                    bn = bn.copy()
+                    bn[1], bn[2] = bn[2].copy(), bn[1].copy()
+                occ = np.unpackbits(bn[1] | bn[2], count=225, bitorder="big").astype(bool)
+                pol = np.zeros(225, dtype=np.float32)
+                pol[int(np.where(~occ)[0][0])] = 1.0
+                sw_boards.append(bn)
+                sw_stms.append(stm)
+                sw_wlds.append([0.6, 0.2, 0.2])
+                sw_pols.append(pol)
+            _write_npz_shard(bad_mcts_dir / "sw0.npz", sw_boards, sw_stms, sw_wlds, sw_pols)
+            _write_evalraw_teacher(bad_tea_dir / "swt0.npz", sw_boards, sw_wlds, sw_pols)
+            cfg_sw = bod.DatasetBuildConfig(
+                output_dir=str(tdp / "out_sw"),
+                teacher_sources=[bod.TeacherSourceSpec(name="t", src_dir=str(bad_tea_dir), mode="evalraw_npz")],
+                raw_mcts_sources=[bod.RawMctsSourceSpec(name="m", src_dir=str(bad_mcts_dir))],
+                raw_ab_sources=[],
+                total_rows=10,
+                mcts_rows=10,
+                ab_rows=0,
+                ply_lt55_frac=1.0,
+                ply_ge55_frac=0.0,
+                num_buckets=2,
+            )
+            dry_sw = bod.run_build(cfg_sw, dry_run=True)
+            self.assertFalse(dry_sw["pass"])
+            self.assertTrue(any("plane swap" in v for v in dry_sw["violations"]))
 
     def test_pr27_katago_sha256_provenance_consistency_and_mismatch_fail_closed(self) -> None:
         """PR #27: build_dataset records katago_sha256 provenance and fails closed on binary mismatch."""

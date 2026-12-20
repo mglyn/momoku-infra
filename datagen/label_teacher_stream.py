@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import shutil
 import struct
 import subprocess
 import sys
@@ -117,6 +118,21 @@ def _boards_sha256(full_packed_3ch: np.ndarray) -> str:
     return hashlib.sha256(arr.tobytes()).hexdigest()
 
 
+def _resolve_executable_path(bin_path: Path) -> Path:
+    """Resolve an executable path identically for SHA-256 hashing and subprocess.Popen."""
+    raw = str(bin_path)
+    has_sep = (os.sep in raw) or (os.altsep is not None and os.altsep in raw)
+    if has_sep or bin_path.is_file():
+        resolved = bin_path.resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Executable not found: {bin_path}")
+        return resolved
+    found = shutil.which(raw)
+    if not found:
+        raise FileNotFoundError(f"Executable not found on PATH: {bin_path}")
+    return Path(found).resolve()
+
+
 def build_teacher_meta(
     *,
     model_path: Path,
@@ -141,7 +157,7 @@ def build_teacher_meta(
         "fastcuda_mode": mode,
     }
     if katago_bin is not None:
-        meta["katago_sha256"] = compute_file_sha256(Path(katago_bin))
+        meta["katago_sha256"] = compute_file_sha256(_resolve_executable_path(Path(katago_bin)))
     return meta
 
 
@@ -536,6 +552,9 @@ def run_streaming_label(
             raise ValueError(f"Duplicate output shard destination in task list: {dst}")
         seen_dsts.add(dst_r)
 
+    resolved_katago = _resolve_executable_path(Path(katago_bin))
+    actual_katago_sha = compute_file_sha256(resolved_katago)
+
     if teacher_meta is None:
         eff_mode = (
             extra_env["KATAGO_FASTCUDA_MODE"]
@@ -548,8 +567,18 @@ def run_streaming_label(
             use_vcf=use_vcf,
             shortcircuit=not no_shortcircuit,
             fastcuda_mode=eff_mode,
-            katago_bin=katago_bin,
+            katago_bin=resolved_katago,
         )
+    else:
+        teacher_meta = dict(teacher_meta)
+        if "katago_sha256" in teacher_meta:
+            if teacher_meta["katago_sha256"] != actual_katago_sha:
+                raise ValueError(
+                    f"teacher_meta katago_sha256 ({teacher_meta['katago_sha256']!r}) does not match "
+                    f"resolved katago_bin {resolved_katago} ({actual_katago_sha!r})."
+                )
+        else:
+            teacher_meta["katago_sha256"] = actual_katago_sha
 
     with tempfile.NamedTemporaryFile("w", suffix=".cfg", delete=False, encoding="utf-8") as cf:
         cf.write(
@@ -565,7 +594,7 @@ def run_streaming_label(
         cfg_path = cf.name
 
     cmd = [
-        str(katago_bin),
+        str(resolved_katago),
         "evalraw",
         "-model", str(model_path),
         "-config", cfg_path,
