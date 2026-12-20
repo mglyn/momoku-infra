@@ -335,6 +335,8 @@ class DatasetBuildConfig:
     ab_mate_thresh: int = 20000
     ab_bd_policy: str = "strict_empty"
     ab_draw_cap_policy: str = "keep"
+    ab_min_ply: int = 3
+    ab_max_ply: int = HW - 1
     min_source_frac: float = 0.001
     max_row_deficit: int = 0
     overwrite: bool = False
@@ -747,6 +749,15 @@ def validate_build_config(cfg: DatasetBuildConfig) -> None:
         raise ValueError(
             f"ab_draw_cap_policy must be one of {VALID_AB_DRAW_CAP_POLICIES}, got {cfg.ab_draw_cap_policy!r}"
         )
+    if type(cfg.ab_min_ply) is not int or type(cfg.ab_max_ply) is not int:
+        raise ValueError(
+            f"ab_min_ply and ab_max_ply must be integers, got ({cfg.ab_min_ply!r}, {cfg.ab_max_ply!r})"
+        )
+    if not (0 <= cfg.ab_min_ply <= cfg.ab_max_ply < HW):
+        raise ValueError(
+            f"ab_min_ply/ab_max_ply must satisfy 0 <= ab_min_ply <= ab_max_ply < {HW}, "
+            f"got ({cfg.ab_min_ply}, {cfg.ab_max_ply})"
+        )
     if not (0.0 <= cfg.min_source_frac <= 1.0):
         raise ValueError(f"min_source_frac must be in [0, 1], got {cfg.min_source_frac}")
     if cfg.max_row_deficit < 0:
@@ -1123,6 +1134,7 @@ def _phase2b_ingest_ab(
     total_kept = 0
     total_excl = 0
     dropped_draw_cap = 0
+    dropped_ply_bounds = 0
     per_source_in: dict[str, int] = {}
 
     chunk = 65_536
@@ -1278,7 +1290,8 @@ def _phase2b_ingest_ab(
                                     b_pts.append(idxs[prev])
                                 else:
                                     w_pts.append(idxs[prev])
-                            if ply < 3 or ply >= HW:
+                            if ply < cfg.ab_min_ply or ply > cfg.ab_max_ply:
+                                dropped_ply_bounds += 1
                                 continue
                             if cfg.ab_draw_cap_policy == "drop_endgame" and end_reason == "draw_cap" and ply >= 55:
                                 dropped_draw_cap += 1
@@ -1329,6 +1342,7 @@ def _phase2b_ingest_ab(
         "kept_rows": total_kept,
         "leak_excluded": total_excl,
         "dropped_draw_cap_rows": dropped_draw_cap,
+        "dropped_ply_bounds_rows": dropped_ply_bounds,
         "per_source_in": per_source_in,
         "elapsed_s": round(time.time() - t0, 2),
     }
@@ -2064,6 +2078,15 @@ def _strict_bool(raw: Mapping[str, Any], key: str, default: bool) -> bool:
     return _strict_bool_value(key, raw[key])
 
 
+def _strict_int(raw: Mapping[str, Any], key: str, default: int) -> int:
+    if key not in raw or raw[key] is None:
+        return default
+    val = raw[key]
+    if type(val) is not int:
+        raise ValueError(f"Config key {key!r} must be an integer, got {val!r} ({type(val).__name__})")
+    return val
+
+
 def load_build_config(path: str | Path) -> DatasetBuildConfig:
     raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
@@ -2113,6 +2136,8 @@ def load_build_config(path: str | Path) -> DatasetBuildConfig:
         ab_mate_thresh=int(raw.get("ab_mate_thresh", 20000)),
         ab_bd_policy=str(raw.get("ab_bd_policy", "strict_empty")),
         ab_draw_cap_policy=str(raw.get("ab_draw_cap_policy", "keep")),
+        ab_min_ply=_strict_int(raw, "ab_min_ply", 3),
+        ab_max_ply=_strict_int(raw, "ab_max_ply", HW - 1),
         min_source_frac=float(raw.get("min_source_frac", 0.001)),
         max_row_deficit=int(raw.get("max_row_deficit", 0)),
         overwrite=_strict_bool(raw, "overwrite", False),
@@ -2131,6 +2156,8 @@ def main(argv: list[str] | None = None) -> int:
     bp.add_argument("--ab-cp-temp", type=float, default=None, help="Single-variable override for AB WinrateModel temperature")
     bp.add_argument("--ab-bd-policy", choices=VALID_AB_BD_POLICIES, default=None)
     bp.add_argument("--ab-draw-cap-policy", choices=VALID_AB_DRAW_CAP_POLICIES, default=None)
+    bp.add_argument("--ab-min-ply", type=int, default=None, help="Minimum AB ply to ingest (inclusive, default 3)")
+    bp.add_argument("--ab-max-ply", type=int, default=None, help="Maximum AB ply to ingest (inclusive, default 224)")
     bp.add_argument("--seed", type=int, default=None)
 
     ap_aud = sub.add_parser("audit", help="Re-run independent reload-from-disk audit on an existing dataset dir")
@@ -2152,6 +2179,10 @@ def main(argv: list[str] | None = None) -> int:
                 cfg.ab_bd_policy = args.ab_bd_policy
             if args.ab_draw_cap_policy is not None:
                 cfg.ab_draw_cap_policy = args.ab_draw_cap_policy
+            if args.ab_min_ply is not None:
+                cfg.ab_min_ply = args.ab_min_ply
+            if args.ab_max_ply is not None:
+                cfg.ab_max_ply = args.ab_max_ply
             if args.seed is not None:
                 cfg.seed = args.seed
             manifest = run_build(cfg)
