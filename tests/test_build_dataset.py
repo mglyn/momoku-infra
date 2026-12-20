@@ -1075,6 +1075,56 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
             self.assertEqual(aud_kata["invariants"]["odd_own_gt_opp_rows"], 1)
             self.assertAlmostEqual(aud_kata["invariants"]["odd_own_gt_opp_frac"], 0.1, places=4)
 
+            # Mixed odd/even boundary cases: denominator must be odd_stone_rows (not total_rows)
+            # and threshold must be strict (> 0.25), plus 0 odd-stone rows with opp-own=+2 must pass.
+            def _make_board(n_own: int, n_opp: int) -> np.ndarray:
+                pl = np.zeros((3, 225), dtype=np.uint8)
+                pl[0, :] = 1
+                if n_own:
+                    pl[1, list(range(n_own))] = 1
+                if n_opp:
+                    pl[2, list(range(n_own, n_own + n_opp))] = 1
+                return np.packbits(pl, axis=1, bitorder="big")
+
+            def _audit_boards(name: str, pairs: list[tuple[int, int]]) -> dict:
+                d = tdp / name
+                bs = [_make_board(o, p) for o, p in pairs]
+                pols = []
+                for _ in pairs:
+                    pk = np.zeros(225, dtype=np.int16)
+                    pk[20] = 30000
+                    pols.append(pk)
+                _write_npz_shard(
+                    d / "mix9_ds_0000.npz",
+                    bs,
+                    [-1 if ((o + p) & 1) == 0 else 1 for o, p in pairs],
+                    [[0.5, 0.3, 0.2]] * len(pairs),
+                    pols,
+                    policy_dtype=np.int16,
+                )
+                return bod.audit_dataset_from_disk(d, expected_total_rows=len(pairs))
+
+            # Exact 25% odd-stone own>opp (1/4) + 2 even rows -> PASS (strict > 0.25)
+            aud_b1 = _audit_boards("boundary_25pct", [(2, 1), (1, 2), (1, 2), (1, 2), (2, 2), (1, 3)])
+            self.assertTrue(aud_b1["pass"], aud_b1["violations"])
+            self.assertEqual(aud_b1["invariants"]["odd_stone_rows"], 4)
+            self.assertEqual(aud_b1["invariants"]["odd_own_gt_opp_rows"], 1)
+            self.assertEqual(aud_b1["invariants"]["non_standard_parity_rows"], 2)  # (2,1) and (1,3)
+            self.assertAlmostEqual(aud_b1["invariants"]["odd_own_gt_opp_frac"], 0.25, places=6)
+
+            # 1/3 odd-stone own>opp (33.3% > 25%) diluted by 2 even rows (1/5 = 20% of total) -> FAIL
+            aud_b2 = _audit_boards("boundary_33pct", [(2, 1), (1, 2), (1, 2), (2, 2), (2, 2)])
+            self.assertFalse(aud_b2["pass"])
+            self.assertTrue(any("own/opp plane swap" in v for v in aud_b2["violations"]))
+            self.assertEqual(aud_b2["invariants"]["odd_stone_rows"], 3)
+
+            # 0 odd-stone rows (all even, including opp-own=+2) -> PASS, frac=0.0
+            aud_b3 = _audit_boards("boundary_zero_odd", [(2, 2), (1, 3)])
+            self.assertTrue(aud_b3["pass"], aud_b3["violations"])
+            self.assertEqual(aud_b3["invariants"]["odd_stone_rows"], 0)
+            self.assertEqual(aud_b3["invariants"]["non_standard_parity_rows"], 1)
+            self.assertEqual(aud_b3["invariants"]["odd_own_gt_opp_frac"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
