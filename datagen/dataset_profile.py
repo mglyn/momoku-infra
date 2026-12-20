@@ -127,13 +127,21 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
 
 
 def _construct_unique_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
-    mapping: dict[Any, Any] = {}
-    for key_node, value_node in node.value:
+    """Construct YAML mapping while rejecting duplicate explicit keys and preserving `<<` merge keys."""
+    seen_explicit: set[Any] = set()
+    merge_count = 0
+    for key_node, _value_node in node.value:
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            merge_count += 1
+            if merge_count > 1:
+                raise ValueError("Duplicate YAML merge key: '<<'")
+            continue
         key = loader.construct_object(key_node, deep=deep)
-        if key in mapping:
+        if key in seen_explicit:
             raise ValueError(f"Duplicate YAML mapping key: {key!r}")
-        mapping[key] = loader.construct_object(value_node, deep=deep)
-    return mapping
+        seen_explicit.add(key)
+    loader.flatten_mapping(node)
+    return loader.construct_mapping(node, deep=deep)
 
 
 _UniqueKeySafeLoader.add_constructor(

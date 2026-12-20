@@ -62,7 +62,7 @@ Stage 2 — Datagen, Teacher Labeling, & Dataset Build (Independent Stages)
       Build an audited training dataset via datagen/build_dataset.py (no global hard D4 dedup,
       dynamic AB value lambda, 8-sym teacher KD, explicit MCTS/AB draw & ply shaping knobs,
       reload-from-disk audit.json, auto profile.json + dataset_report.html, optional --contract
-      fail-closed gate, and zero-write --dry-run distribution preview).
+      fail-closed gate, and --dry-run preview that skips writing/publishing to output_dir).
   audit-dataset --dir <dataset_dir> [extra args...]
       Re-run independent reload-from-disk cryptographic & invariant audit via datagen/build_dataset.py audit
       (pass --exclude-json / --exclude-jsonl to verify zero holdout leakage).

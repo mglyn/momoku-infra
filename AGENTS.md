@@ -53,7 +53,7 @@ bash scripts/pipeline.sh doctor
 
 ### Stage 1 — MCTS Selfplay (GPU: RTX 5090 / 5090 D v2)
 
-Verified defaults (`katagomo/configs/selfplay_f15_5090dv2_gold.cfg`): `400v` full / `100v` cheap (`cheapSearchProb=0.75`), `maxMovesPerGame=225`, `earlyDrawThreshold=0.95` / `8` turns / `0.75` prob, `50%` SGF pool + `50%` policy-init.
+Verified defaults (`katagomo/configs/selfplay_f15_5090dv2_gold.cfg`): `400v` full / `100v` cheap (`cheapSearchProb=0.75`), `maxMovesPerGame=110`, `earlyDrawThreshold=0.85` / `4` turns / `0.92` prob, `50%` SGF pool + `50%` policy-init.
 
 ```bash
 # 1a. Build FlashKataGomo (SM 12.0)

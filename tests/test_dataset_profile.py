@@ -580,6 +580,28 @@ rules:
             prof = dp.profile_npz_dataset(d, workers=1, exact_d4=True)
             self.assertEqual(prof["integrity"]["bad_wld_rows"], 1)
 
+    def test_load_yaml_strict_supports_merge_keys_while_rejecting_duplicates(self) -> None:
+        """Regression for PR27-06: YAML `<<: *anchor` merge keys work while duplicate keys still fail closed."""
+        merged = dp.load_yaml_strict(
+            """
+base: &base
+  mode: evalraw_npz
+  shared: 1
+items:
+  - <<: *base
+    name: s0
+    shared: 2
+"""
+        )
+        self.assertEqual(merged["items"][0]["mode"], "evalraw_npz")
+        self.assertEqual(merged["items"][0]["name"], "s0")
+        self.assertEqual(merged["items"][0]["shared"], 2)
+
+        with self.assertRaisesRegex(ValueError, "Duplicate YAML"):
+            dp.load_yaml_strict("a: 1\na: 2\n")
+        with self.assertRaisesRegex(ValueError, "Duplicate YAML merge"):
+            dp.load_yaml_strict("b1: &b1\n  x: 1\nb2: &b2\n  y: 2\nm:\n  <<: *b1\n  <<: *b2\n")
+
 
 if __name__ == "__main__":
     unittest.main()
