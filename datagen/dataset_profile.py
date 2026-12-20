@@ -126,20 +126,30 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
     """YAML SafeLoader that fails closed on duplicate mapping keys."""
 
 
-def _construct_unique_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
-    """Construct YAML mapping while rejecting duplicate explicit keys and preserving `<<` merge keys."""
+def _assert_unique_mapping_node(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> None:
     seen_explicit: set[Any] = set()
     merge_count = 0
-    for key_node, _value_node in node.value:
+    for key_node, value_node in node.value:
         if key_node.tag == "tag:yaml.org,2002:merge":
             merge_count += 1
             if merge_count > 1:
                 raise ValueError("Duplicate YAML merge key: '<<'")
+            if isinstance(value_node, yaml.MappingNode):
+                _assert_unique_mapping_node(loader, value_node, deep=deep)
+            elif isinstance(value_node, yaml.SequenceNode):
+                for sub in value_node.value:
+                    if isinstance(sub, yaml.MappingNode):
+                        _assert_unique_mapping_node(loader, sub, deep=deep)
             continue
         key = loader.construct_object(key_node, deep=deep)
         if key in seen_explicit:
             raise ValueError(f"Duplicate YAML mapping key: {key!r}")
         seen_explicit.add(key)
+
+
+def _construct_unique_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+    """Construct YAML mapping while rejecting duplicate explicit keys and preserving `<<` merge keys."""
+    _assert_unique_mapping_node(loader, node, deep=deep)
     loader.flatten_mapping(node)
     return loader.construct_mapping(node, deep=deep)
 

@@ -601,6 +601,8 @@ items:
             dp.load_yaml_strict("a: 1\na: 2\n")
         with self.assertRaisesRegex(ValueError, "Duplicate YAML merge"):
             dp.load_yaml_strict("b1: &b1\n  x: 1\nb2: &b2\n  y: 2\nm:\n  <<: *b1\n  <<: *b2\n")
+        with self.assertRaisesRegex(ValueError, "Duplicate YAML mapping key"):
+            dp.load_yaml_strict("rules:\n  - <<: &dl\n      max: 0.34\n      max: 0.44\n    metric: global.mean_d\n")
 
 
 if __name__ == "__main__":
