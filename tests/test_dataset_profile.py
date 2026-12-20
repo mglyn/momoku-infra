@@ -5,10 +5,12 @@ from __future__ import annotations
 import gzip
 import json
 import math
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 import yaml
@@ -112,12 +114,13 @@ class TestDatasetProfile(unittest.TestCase):
             # Row 0 & Row 1: D4-equivalent ply-2 center positions.
             r0_own, r0_opp = [7 * 15 + 7], [7 * 15 + 8]
             r1_own, r1_opp = [7 * 15 + 7], [8 * 15 + 7]
-            # Row 2: verified non-terminal 40-stone position (band 36-45).
+            # Row 2: verified non-terminal 40-stone position (band 36-45, stones on rows 0..4).
+            # Place top-1 policy at far bottom-right corner cell 224 (Chebyshev dist = 10 > 2)
+            # to verify the negative locality case (`top1_dist_le2_frac == 0.0`).
             r2_own, r2_opp = _make_non_terminal_cells(40)
-            empty_r2 = next(c for c in range(dp.HW) if c not in set(r2_own) | set(r2_opp))
-            # Pick a far empty cell (dist > 2 from all stones) if available, else check exact distance.
             r2_occ = set(r2_own) | set(r2_opp)
-            r2_pol_cell = empty_r2
+            r2_pol_cell = 14 * 15 + 14  # cell 224
+            self.assertNotIn(r2_pol_cell, r2_occ)
             # Row 3: verified non-terminal 82-stone position (band 80-94).
             r3_own, r3_opp = _make_non_terminal_cells(82)
             r3_occ = set(r3_own) | set(r3_opp)
@@ -186,6 +189,7 @@ class TestDatasetProfile(unittest.TestCase):
             self.assertAlmostEqual(b36["near_mate_frac"], 1.0, places=5)
             self.assertAlmostEqual(b36["mean_entropy"], 0.0, places=5)
             self.assertAlmostEqual(b36["mean_eff_moves"], 1.0, places=4)
+            self.assertAlmostEqual(b36["top1_dist_le2_frac"], 0.0, places=5)
 
             b80 = prof["ply_bands"]["80-94"]
             self.assertAlmostEqual(b80["mean_entropy"], math.log(3.0), places=4)
@@ -520,6 +524,61 @@ rules:
         raw = dp.load_yaml_strict(gold.read_text(encoding="utf-8"))
         rules = dp.validate_contract_schema(raw)
         self.assertGreaterEqual(len(rules), 15)
+
+    def test_discover_shard_files_fails_closed_on_walk_and_stat_io_errors(self) -> None:
+        """Regression for Astra R2-01: os.walk/os.stat OSError must abort rather than silently drop shards."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "cluster_ds"
+            (root / "w1").mkdir(parents=True)
+            (root / "w2").mkdir(parents=True)
+            _write_synthetic_npz(
+                root / "w1" / "s0.npz",
+                [{"own": [112], "opp": [113], "wld": (0.8, 0.1, 0.1), "pol": {114: 30000}}],
+            )
+            _write_synthetic_npz(
+                root / "w2" / "s1.npz",
+                [{"own": [112], "opp": [113], "wld": (0.1, 0.1, 0.8), "pol": {114: 30000}}],
+            )
+
+            # 1. os.walk subdirectory read failure (scandir OSError) must propagate via onerror.
+            real_scandir = os.scandir
+
+            def flaky_scandir(path="."):
+                if Path(path).name == "w2":
+                    raise PermissionError(13, "simulated worker dir EACCES", str(path))
+                return real_scandir(path)
+
+            with mock.patch("os.scandir", side_effect=flaky_scandir):
+                with self.assertRaises(PermissionError):
+                    dp.discover_shard_files(root, ".npz")
+
+            # 2. os.stat failure on a discovered shard must propagate rather than silently skipping it.
+            real_stat = os.stat
+
+            def flaky_stat(path, *args, **kwargs):
+                if Path(path).name == "s1.npz":
+                    raise OSError(5, "simulated shard EIO", str(path))
+                return real_stat(path, *args, **kwargs)
+
+            with mock.patch("os.stat", side_effect=flaky_stat):
+                with self.assertRaises(OSError):
+                    dp.discover_shard_files(root, ".npz")
+
+    def test_wld_bounds_eps_aligned_with_clean_npz_1e_5(self) -> None:
+        """Regression for Astra R2-02: (-5e-5, 0.50005, 0.5) must be flagged as bad_wld."""
+        self.assertEqual(dp.WLD_BOUNDS_EPS, 1e-5)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "eps_ds"
+            d.mkdir()
+            _write_synthetic_npz(
+                d / "s0.npz",
+                [
+                    {"own": [112], "opp": [113], "wld": (-5e-5, 0.50005, 0.5), "pol": {114: 30000}},
+                    {"own": [112], "opp": [113], "wld": (-5e-6, 0.500005, 0.5), "pol": {114: 30000}},
+                ],
+            )
+            prof = dp.profile_npz_dataset(d, workers=1, exact_d4=True)
+            self.assertEqual(prof["integrity"]["bad_wld_rows"], 1)
 
 
 if __name__ == "__main__":

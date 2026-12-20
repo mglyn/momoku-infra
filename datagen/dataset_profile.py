@@ -33,6 +33,7 @@ import json
 import math
 import os
 from pathlib import Path
+import stat
 import sys
 import time
 from typing import Any
@@ -53,8 +54,8 @@ HW = BOARD_SIZE * BOARD_SIZE
 PROFILE_SCHEMA_VERSION = 1
 CONTRACT_SCHEMA_VERSION = 1
 
-# WLD validation tolerance aligned with katagomo/scripts/clean_npz.py:valid_wld_mask.
-WLD_BOUNDS_EPS = 1e-4
+# WLD validation tolerance aligned with katagomo/scripts/clean_npz.py:valid_wld_mask (eps=1e-5, sum_tol=1e-3).
+WLD_BOUNDS_EPS = 1e-5
 WLD_SUM_TOL = 1e-3
 
 # 12 fine ply bands designed around Freestyle 15x15 tactical/endgame transitions.
@@ -165,23 +166,33 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     _atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=False, allow_nan=False) + "\n")
 
 
+def _raise_walk_error(err: OSError) -> None:
+    raise err
+
+
 def discover_shard_files(root: Path, suffix: str) -> list[str]:
     """Deterministically discover all regular files ending with `suffix` under `root`.
 
-    Uses literal `os.walk(root, followlinks=False)` (never `glob`, so directory names containing
-    `[`, `]`, `*`, `?` are matched literally and never redirected to sibling paths). Recursively
-    scans both root and nested subdirectories (matching trainer discovery), while skipping
-    symlinked directories and KataGomo `vdata*` validation subdirs when `tdata*` siblings exist.
+    Uses literal `os.walk(root, followlinks=False, onerror=_raise_walk_error)` (never `glob`, so
+    directory names containing `[`, `]`, `*`, `?` are matched literally and never redirected to
+    sibling paths, and directory/stat I/O or permission errors fail closed instead of silently
+    producing a truncated full-looking scan). Recursively scans both root and nested subdirectories
+    (matching trainer discovery), while skipping symlinked directories and KataGomo `vdata`
+    validation subdirs when sibling `tdata` exists.
     """
     if not root.is_dir():
         raise FileNotFoundError(f"Dataset directory does not exist: {root}")
     found: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        # Prune symlinked subdirectories and hidden/temp directories deterministically.
-        dirnames[:] = sorted(
-            d for d in dirnames
-            if not d.startswith(".") and not os.path.islink(os.path.join(dirpath, d))
-        )
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_raise_walk_error):
+        # Prune symlinked subdirectories and hidden/temp directories deterministically (fail closed on lstat error).
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d.startswith("."):
+                continue
+            d_st = os.lstat(os.path.join(dirpath, d))
+            if not stat.S_ISLNK(d_st.st_mode):
+                kept_dirs.append(d)
+        dirnames[:] = kept_dirs
         # In raw KataGomo selfplay output dirs that contain both `tdata` and `vdata`, exclude `vdata`.
         if "tdata" in dirnames and "vdata" in dirnames:
             dirnames[:] = [d for d in dirnames if d != "vdata"]
@@ -189,7 +200,8 @@ def discover_shard_files(root: Path, suffix: str) -> list[str]:
             if fn.startswith(".") or not fn.endswith(suffix):
                 continue
             full = os.path.join(dirpath, fn)
-            if os.path.isfile(full):
+            f_st = os.stat(full)
+            if stat.S_ISREG(f_st.st_mode):
                 found.append(full)
     found.sort()
     return found
