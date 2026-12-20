@@ -1026,12 +1026,13 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
             self.assertEqual(bod.sha256_file(pub_b / shard_p.name), exp_shas[shard_p.name])
             self.assertFalse(_os.path.samefile(pub_b / shard_p.name, shard_p))
 
-            # 6. audit_dataset_from_disk detects swapped own/opp stone-count parity (own=2, opp=1 at ply=3)
+            # 6. audit_dataset_from_disk detects global own/opp plane swap (odd-stone own > opp > 25%)
+            #    while permitting minority KataGomo startPoses/pass rows (opp - own in {-1, +2})
             bad_parity_dir = tdp / "bad_parity"
             planes = np.zeros((1, 3, 225), dtype=np.uint8)
             planes[0, 0, :] = 1
-            planes[0, 1, [0, 1]] = 1  # own=2 (illegal for ply=3; must be own=1, opp=2)
-            planes[0, 2, [2]] = 1     # opp=1
+            planes[0, 1, [0, 1]] = 1  # own=2, opp=1 at ply=3 -> 100% own > opp
+            planes[0, 2, [2]] = 1
             bn_bad = np.packbits(planes, axis=2, bitorder="big")
             pol_bad = np.zeros((1, 225), dtype=np.int16)
             pol_bad[0, 10] = 30000
@@ -1041,7 +1042,38 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
             )
             aud_bad = bod.audit_dataset_from_disk(bad_parity_dir, expected_total_rows=1)
             self.assertFalse(aud_bad["pass"])
-            self.assertEqual(aud_bad["invariants"]["bad_board_rows"], 1)
+            self.assertTrue(any("own/opp plane swap" in v for v in aud_bad["violations"]))
+            self.assertEqual(aud_bad["invariants"]["odd_own_gt_opp_rows"], 1)
+
+            # Real KataGomo MCTS has ~6-9% odd-stone rows with own=opp+1 (diff=-1) alongside >90% standard rows
+            kata_parity_dir = tdp / "kata_parity"
+            kp_boards, kp_stms, kp_wlds, kp_pols = [], [], [], []
+            for k in range(10):
+                pl = np.zeros((3, 225), dtype=np.uint8)
+                pl[0, :] = 1
+                if k == 0:
+                    # 10% KataGomo pass/startPoses minority (own=2, opp=1 at ply=3)
+                    pl[1, [0, 1]] = 1
+                    pl[2, [2]] = 1
+                else:
+                    # 90% standard odd-stone boards (own=1, opp=2 at ply=3)
+                    pl[1, [0]] = 1
+                    pl[2, [1, 2]] = 1
+                kp_boards.append(np.packbits(pl, axis=1, bitorder="big"))
+                kp_stms.append(1)
+                kp_wlds.append([0.5, 0.3, 0.2])
+                p_k = np.zeros(225, dtype=np.int16)
+                p_k[10] = 30000
+                kp_pols.append(p_k)
+            _write_npz_shard(
+                kata_parity_dir / "mix9_ds_0000.npz",
+                kp_boards, kp_stms, kp_wlds, kp_pols, policy_dtype=np.int16,
+            )
+            aud_kata = bod.audit_dataset_from_disk(kata_parity_dir, expected_total_rows=10)
+            self.assertTrue(aud_kata["pass"], aud_kata["violations"])
+            self.assertEqual(aud_kata["invariants"]["non_standard_parity_rows"], 1)
+            self.assertEqual(aud_kata["invariants"]["odd_own_gt_opp_rows"], 1)
+            self.assertAlmostEqual(aud_kata["invariants"]["odd_own_gt_opp_frac"], 0.1, places=4)
 
 
 if __name__ == "__main__":

@@ -1702,6 +1702,9 @@ def audit_dataset_from_disk(
     bad_pol_rows = 0
     occ_pol_violations = 0
     leak_hits = 0
+    non_standard_parity_rows = 0
+    odd_stone_rows = 0
+    odd_own_gt_opp_rows = 0
     wld_sum = np.zeros(3, dtype=np.float64)
     ply_hist = np.zeros(226, dtype=np.int64)
     actual_shas: dict[str, str] = {}
@@ -1733,6 +1736,7 @@ def audit_dataset_from_disk(
 
         vb = valid_board_mask(bn) & (~np.any((bn[:, 1, :] & bn[:, 2, :]) != 0, axis=1))
         vw = valid_wld_mask(gt)
+        bad_board_rows += int((~vb).sum())
         bad_wld_rows += int((~vw).sum())
 
         wld_sum += gt.sum(axis=0, dtype=np.float64)
@@ -1746,8 +1750,10 @@ def audit_dataset_from_disk(
         opp_cnt = unp[:, 1, :].sum(axis=1)
         occ = (unp[:, 0, :] | unp[:, 1, :]).astype(bool)
         stones = occ.sum(axis=1)
-        bad_parity = (own_cnt != (stones // 2)) | (opp_cnt != ((stones + 1) // 2))
-        bad_board_rows += int(((~vb) | bad_parity).sum())
+        non_standard_parity_rows += int(((own_cnt != (stones // 2)) | (opp_cnt != ((stones + 1) // 2))).sum())
+        odd_mask = (stones & 1) == 1
+        odd_stone_rows += int(odd_mask.sum())
+        odd_own_gt_opp_rows += int((odd_mask & (own_cnt > opp_cnt)).sum())
         expected_stm = np.where((stones & 1) == 0, -1, 1).astype(np.int8)
         bad_stm_rows += int((gi != expected_stm).sum())
         np.add.at(ply_hist, np.minimum(stones, 225), 1)
@@ -1770,6 +1776,12 @@ def audit_dataset_from_disk(
         )
     if bad_board_rows > 0:
         violations.append(f"Found {bad_board_rows} invalid board rows on disk")
+    odd_own_gt_opp_frac = odd_own_gt_opp_rows / max(odd_stone_rows, 1)
+    if odd_stone_rows > 0 and odd_own_gt_opp_frac > 0.25:
+        violations.append(
+            f"Suspected own/opp plane swap on disk: {odd_own_gt_opp_rows:,d}/{odd_stone_rows:,d} "
+            f"({odd_own_gt_opp_frac:.3%}) odd-stone rows have own > opp (limit 25%)"
+        )
     if bad_stm_rows > 0:
         violations.append(f"Found {bad_stm_rows} globalInputNC stm/stone-parity mismatches on disk")
     if bad_wld_rows > 0:
@@ -1849,6 +1861,10 @@ def audit_dataset_from_disk(
             "bad_pol_rows": bad_pol_rows,
             "occ_pol_violations": occ_pol_violations,
             "leak_hits": leak_hits,
+            "non_standard_parity_rows": non_standard_parity_rows,
+            "odd_stone_rows": odd_stone_rows,
+            "odd_own_gt_opp_rows": odd_own_gt_opp_rows,
+            "odd_own_gt_opp_frac": round(odd_own_gt_opp_frac, 5),
         },
     }
 
