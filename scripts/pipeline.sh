@@ -45,7 +45,8 @@ Stage 2 — Datagen, Teacher Labeling, & Dataset Build (Independent Stages)
       Clone pinned KataGomo, apply SM 12.0 FASTCUDA & streaming evalraw patches, and compile katago binary.
       Env: KATAGOMO_DIR (default: $PWD/KataGomo), CUDA_HOME (default: /usr/local/cuda).
   selfplay
-      Launch FlashKataGomo MCTS selfplay (verified defaults: 400v/100v, cheapSearchProb=0.75, 225-ply).
+      Launch FlashKataGomo MCTS selfplay (verified tight-draw gold defaults: 400v/100v, cheapSearchProb=0.75,
+      maxMovesPerGame=110, earlyDrawThreshold=0.85, earlyDrawConsecTurns=4, earlyDrawProbSelfplay=0.92).
       Required env: KATAGO_BIN, MODELS_DIR, OUTPUT_DIR
       Optional env: SELFPLAY_CFG (default: katagomo/configs/selfplay_f15_5090dv2_gold.cfg),
                     STARTPOSES_DIR, DURATION_SECONDS, MAX_GAMES_TOTAL, USE_CANHAZGPU=1, GPUS=1, TIMEOUT=355m.
@@ -59,8 +60,9 @@ Stage 2 — Datagen, Teacher Labeling, & Dataset Build (Independent Stages)
       Optional/legacy KataGomo MCTS analysis converter for AB .jsonl.gz -> .npz (datagen/relabel_ab_to_npz.py).
   build-dataset --config <cfg.yaml> [extra args...]
       Build an audited training dataset via datagen/build_dataset.py (no global hard D4 dedup,
-      dynamic AB value lambda, 8-sym teacher KD, reload-from-disk audit.json; set
-      exclude_json_books / exclude_jsonl_bench in cfg.yaml to enforce zero holdout leakage).
+      dynamic AB value lambda, 8-sym teacher KD, explicit MCTS/AB draw & ply shaping knobs,
+      reload-from-disk audit.json, auto profile.json + dataset_report.html, optional --contract
+      fail-closed gate, and zero-write --dry-run distribution preview).
   audit-dataset --dir <dataset_dir> [extra args...]
       Re-run independent reload-from-disk cryptographic & invariant audit via datagen/build_dataset.py audit
       (pass --exclude-json / --exclude-jsonl to verify zero holdout leakage).

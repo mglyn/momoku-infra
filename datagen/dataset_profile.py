@@ -550,124 +550,78 @@ def _update_band_accum(
         acc.span_sum += float(bbox_span[mask][has_stones].sum(dtype=np.float64))
 
 
-def _profile_single_npz_shard(
-    path: str,
-    d4_keep_prob: float,
-    seed: int,
+def profile_npz_arrays(
+    own_packed: np.ndarray,
+    opp_packed: np.ndarray,
+    wld: np.ndarray,
+    pol_arr: np.ndarray | None,
+    *,
+    td0_valid: np.ndarray | None = None,
+    td0_draw: np.ndarray | None = None,
+    d4_keep_prob: float = 0.0,
+    rng: np.random.Generator | None = None,
+    kind: str = "katago_npz",
+    teacher_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Process one `.npz` shard and return mergeable accumulators + sampled D4 keys."""
-    rng = np.random.default_rng(seed)
-    with np.load(path) as z:
-        keys = set(z.files)
-        if "binaryInputNCHWPacked" not in keys:
-            raise ValueError(f"Shard {path} missing binaryInputNCHWPacked (keys={sorted(keys)})")
-        bn = z["binaryInputNCHWPacked"]
-        n = int(bn.shape[0])
-        if n == 0:
-            return {
-                "rows": 0,
-                "kind": "empty",
-                "ply_hist": np.zeros(HW + 1, dtype=np.int64),
-                "global": _BandAccum(),
-                "fine": {b[0]: _BandAccum() for b in FINE_PLY_BANDS},
-                "macro": {b[0]: _BandAccum() for b in MACRO_PLY_BANDS},
-                "odd_stone_rows": 0,
-                "odd_own_gt_opp_rows": 0,
-                "bad_wld_rows": 0,
-                "zero_pol_rows": 0,
-                "missing_pol_rows": 0,
-                "pol_sum_min": math.inf,
-                "pol_sum_max": -math.inf,
-                "pol_sum_total": 0.0,
-                "pol_sum_n": 0,
-                "d4_keys": np.empty(0, dtype="S58"),
-                "d4_macro_idx": np.empty(0, dtype=np.int8),
-                "teacher_meta": None,
-            }
+    """Profile one in-memory batch of packed boards, WLD targets, and optional policy targets."""
+    n = int(own_packed.shape[0])
+    if n == 0:
+        return {
+            "rows": 0,
+            "kind": "empty",
+            "ply_hist": np.zeros(HW + 1, dtype=np.int64),
+            "global": _BandAccum(),
+            "fine": {b[0]: _BandAccum() for b in FINE_PLY_BANDS},
+            "macro": {b[0]: _BandAccum() for b in MACRO_PLY_BANDS},
+            "odd_stone_rows": 0,
+            "odd_own_gt_opp_rows": 0,
+            "bad_wld_rows": 0,
+            "zero_pol_rows": 0,
+            "missing_pol_rows": 0,
+            "pol_sum_min": math.inf,
+            "pol_sum_max": -math.inf,
+            "pol_sum_total": 0.0,
+            "pol_sum_n": 0,
+            "d4_keys": np.empty(0, dtype="S58"),
+            "d4_macro_idx": np.empty(0, dtype=np.int8),
+            "teacher_meta": teacher_meta,
+        }
 
-        # Support both (N, 22, 29) training shards and (N, 2, 29) / (N, 3, 29) teacher shards.
-        if bn.shape[1] >= 3:
-            own_packed = bn[:, 1, :]
-            opp_packed = bn[:, 2, :]
-        elif bn.shape[1] == 2:
-            own_packed = bn[:, 0, :]
-            opp_packed = bn[:, 1, :]
-        else:
-            raise ValueError(f"Unexpected binaryInputNCHWPacked shape {bn.shape} in {path}")
+    own = np.unpackbits(own_packed, axis=1, bitorder="big")[:, :HW]
+    opp = np.unpackbits(opp_packed, axis=1, bitorder="big")[:, :HW]
+    occ = (own | opp).astype(bool)
+    own_cnt = own.sum(axis=1, dtype=np.int32)
+    opp_cnt = opp.sum(axis=1, dtype=np.int32)
+    ply = own_cnt + opp_cnt
 
-        own = np.unpackbits(own_packed, axis=1, bitorder="big")[:, :HW]
-        opp = np.unpackbits(opp_packed, axis=1, bitorder="big")[:, :HW]
-        occ = (own | opp).astype(bool)
-        own_cnt = own.sum(axis=1, dtype=np.int32)
-        opp_cnt = opp.sum(axis=1, dtype=np.int32)
-        ply = own_cnt + opp_cnt
+    odd_mask = (ply & 1) == 1
+    odd_stone_rows = int(odd_mask.sum())
+    odd_own_gt_opp_rows = int((odd_mask & (own_cnt > opp_cnt)).sum())
 
-        odd_mask = (ply & 1) == 1
-        odd_stone_rows = int(odd_mask.sum())
-        odd_own_gt_opp_rows = int((odd_mask & (own_cnt > opp_cnt)).sum())
+    w = wld[:, 0].astype(np.float64)
+    l = wld[:, 1].astype(np.float64)
+    d = wld[:, 2].astype(np.float64)
+    wld_sum = w + l + d
+    wld_ok = (
+        np.isfinite(w)
+        & np.isfinite(l)
+        & np.isfinite(d)
+        & (w >= -WLD_BOUNDS_EPS)
+        & (l >= -WLD_BOUNDS_EPS)
+        & (d >= -WLD_BOUNDS_EPS)
+        & (w <= 1.0 + WLD_BOUNDS_EPS)
+        & (l <= 1.0 + WLD_BOUNDS_EPS)
+        & (d <= 1.0 + WLD_BOUNDS_EPS)
+        & (np.abs(wld_sum - 1.0) <= WLD_SUM_TOL)
+    )
+    bad_wld_rows = int((~wld_ok).sum())
+    v = np.where(wld_ok, w - l, 0.0)
+    abs_v = np.abs(v)
 
-        # Extract WLD + optional TD0 draw channel.
+    if td0_valid is None:
         td0_valid = np.zeros(n, dtype=bool)
+    if td0_draw is None:
         td0_draw = np.zeros(n, dtype=bool)
-        if "globalTargetsNC" in keys:
-            gt = z["globalTargetsNC"].astype(np.float32, copy=False)
-            kind = "katago_npz"
-            wld = gt[:, 16:19] if gt.shape[1] >= 19 else gt[:, 0:3]
-            if gt.shape[1] >= 3:
-                td0_sum = gt[:, 0] + gt[:, 1] + gt[:, 2]
-                td0_valid = (
-                    np.isfinite(gt[:, 0:3]).all(axis=1)
-                    & (gt[:, 0:3].min(axis=1) >= -WLD_BOUNDS_EPS)
-                    & (gt[:, 0:3].max(axis=1) <= 1.0 + WLD_BOUNDS_EPS)
-                    & (np.abs(td0_sum - 1.0) <= WLD_SUM_TOL)
-                )
-                td0_draw = gt[:, 2] > 0.5
-        elif "teacher_wld" in keys:
-            kind = "teacher_npz"
-            wld = z["teacher_wld"].astype(np.float32, copy=False)
-        elif "teacher_val" in keys:
-            kind = "teacher_npz"
-            wld = z["teacher_val"].astype(np.float32, copy=False)
-        else:
-            raise ValueError(f"Shard {path} has neither globalTargetsNC nor teacher_wld")
-
-        w = wld[:, 0].astype(np.float64)
-        l = wld[:, 1].astype(np.float64)
-        d = wld[:, 2].astype(np.float64)
-        wld_sum = w + l + d
-        wld_ok = (
-            np.isfinite(w)
-            & np.isfinite(l)
-            & np.isfinite(d)
-            & (w >= -WLD_BOUNDS_EPS)
-            & (l >= -WLD_BOUNDS_EPS)
-            & (d >= -WLD_BOUNDS_EPS)
-            & (w <= 1.0 + WLD_BOUNDS_EPS)
-            & (l <= 1.0 + WLD_BOUNDS_EPS)
-            & (d <= 1.0 + WLD_BOUNDS_EPS)
-            & (np.abs(wld_sum - 1.0) <= WLD_SUM_TOL)
-        )
-        bad_wld_rows = int((~wld_ok).sum())
-        v = np.where(wld_ok, w - l, 0.0)
-        abs_v = np.abs(v)
-
-        # Extract policy; count missing policy arrays explicitly instead of silently skipping.
-        pol_arr: np.ndarray | None = None
-        if "policyTargetsNCMove" in keys:
-            pol_arr = z["policyTargetsNCMove"][:, 0, :HW].astype(np.float32, copy=False)
-        elif "teacher_pol" in keys:
-            pol_arr = z["teacher_pol"][:, :HW].astype(np.float32, copy=False)
-
-        teacher_meta = None
-        if "teacher_meta_json" in keys:
-            try:
-                raw_m = z["teacher_meta_json"]
-                s_m = raw_m.item() if raw_m.ndim == 0 else str(raw_m)
-                if isinstance(s_m, bytes):
-                    s_m = s_m.decode("utf-8", errors="replace")
-                teacher_meta = json.loads(str(s_m))
-            except Exception:
-                teacher_meta = None
 
     pol_valid = np.zeros(n, dtype=bool)
     top1 = np.zeros(n, dtype=np.float64)
@@ -686,8 +640,9 @@ def _profile_single_npz_shard(
     if pol_arr is None:
         missing_pol_rows = n
     else:
-        fin = np.isfinite(pol_arr).all(axis=1) & (pol_arr.min(axis=1) >= 0.0)
-        ps = pol_arr.sum(axis=1, dtype=np.float64)
+        pol_f32 = pol_arr.astype(np.float32, copy=False)
+        fin = np.isfinite(pol_f32).all(axis=1) & (pol_f32.min(axis=1) >= 0.0)
+        ps = pol_f32.sum(axis=1, dtype=np.float64)
         pol_valid = fin & (ps > 0.0)
         zero_pol_rows = int((~pol_valid).sum())
         if np.any(pol_valid):
@@ -697,10 +652,10 @@ def _profile_single_npz_shard(
             pol_sum_total = float(ps_v.sum())
             pol_sum_n = int(len(ps_v))
 
-            p_norm = pol_arr[pol_valid].astype(np.float64) / ps_v[:, None]
-            t1_idx = pol_arr[pol_valid].argmax(axis=1)
+            p_norm = pol_f32[pol_valid].astype(np.float64) / ps_v[:, None]
+            t1_idx = pol_f32[pol_valid].argmax(axis=1)
             top1[pol_valid] = p_norm[np.arange(len(ps_v)), t1_idx]
-            nz_cells[pol_valid] = (pol_arr[pol_valid] > 0).sum(axis=1)
+            nz_cells[pol_valid] = (pol_f32[pol_valid] > 0).sum(axis=1)
 
             log_p = np.where(p_norm > 0.0, np.log(np.maximum(p_norm, 1e-30)), 0.0)
             h_val = -(p_norm * log_p).sum(axis=1)
@@ -715,7 +670,6 @@ def _profile_single_npz_shard(
             near = (_DIST2_MASK[t1_idx] & occ_v).any(axis=1) | (ply_v == 0)
             top1_dist_le2[pol_valid] = near
 
-    # Vectorized board geometry metrics.
     occ_u8 = occ.astype(np.int32)
     stone_center = (occ_u8[:, _IS_CENTER_CELL]).sum(axis=1)
     stone_mid = (occ_u8[:, _IS_MID_CELL]).sum(axis=1)
@@ -765,12 +719,12 @@ def _profile_single_npz_shard(
         )
         macro_accs[label] = acc
 
-    # D4 diversity keys (exact or deterministically sampled).
     if d4_keep_prob >= 1.0:
         d4_keys = _d4_canonical_keys_58(own, opp)
         d4_macro = macro_idx_arr
     elif d4_keep_prob > 0.0:
-        pick = rng.random(n) < d4_keep_prob
+        eff_rng = rng if rng is not None else np.random.default_rng(42)
+        pick = eff_rng.random(n) < d4_keep_prob
         if np.any(pick):
             d4_keys = _d4_canonical_keys_58(own[pick], opp[pick])
             d4_macro = macro_idx_arr[pick]
@@ -801,6 +755,97 @@ def _profile_single_npz_shard(
         "d4_macro_idx": d4_macro,
         "teacher_meta": teacher_meta,
     }
+
+
+def _profile_single_npz_shard(
+    path: str,
+    d4_keep_prob: float,
+    seed: int,
+) -> dict[str, Any]:
+    """Process one `.npz` shard and return mergeable accumulators + sampled D4 keys."""
+    rng = np.random.default_rng(seed)
+    with np.load(path) as z:
+        keys = set(z.files)
+        if "binaryInputNCHWPacked" not in keys:
+            raise ValueError(f"Shard {path} missing binaryInputNCHWPacked (keys={sorted(keys)})")
+        bn = z["binaryInputNCHWPacked"]
+        n = int(bn.shape[0])
+        if n == 0:
+            return profile_npz_arrays(
+                np.empty((0, 29), dtype=np.uint8),
+                np.empty((0, 29), dtype=np.uint8),
+                np.empty((0, 3), dtype=np.float32),
+                None,
+                d4_keep_prob=d4_keep_prob,
+                rng=rng,
+                kind="empty",
+            )
+
+        # Support both (N, 22, 29) training shards and (N, 2, 29) / (N, 3, 29) teacher shards.
+        if bn.shape[1] >= 3:
+            own_packed = bn[:, 1, :]
+            opp_packed = bn[:, 2, :]
+        elif bn.shape[1] == 2:
+            own_packed = bn[:, 0, :]
+            opp_packed = bn[:, 1, :]
+        else:
+            raise ValueError(f"Unexpected binaryInputNCHWPacked shape {bn.shape} in {path}")
+
+        # Extract WLD + optional TD0 draw channel.
+        td0_valid = np.zeros(n, dtype=bool)
+        td0_draw = np.zeros(n, dtype=bool)
+        if "globalTargetsNC" in keys:
+            gt = z["globalTargetsNC"].astype(np.float32, copy=False)
+            kind = "katago_npz"
+            wld = gt[:, 16:19] if gt.shape[1] >= 19 else gt[:, 0:3]
+            if gt.shape[1] >= 3:
+                td0_sum = gt[:, 0] + gt[:, 1] + gt[:, 2]
+                td0_valid = (
+                    np.isfinite(gt[:, 0:3]).all(axis=1)
+                    & (gt[:, 0:3].min(axis=1) >= -WLD_BOUNDS_EPS)
+                    & (gt[:, 0:3].max(axis=1) <= 1.0 + WLD_BOUNDS_EPS)
+                    & (np.abs(td0_sum - 1.0) <= WLD_SUM_TOL)
+                )
+                td0_draw = gt[:, 2] > 0.5
+        elif "teacher_wld" in keys:
+            kind = "teacher_npz"
+            wld = z["teacher_wld"].astype(np.float32, copy=False)
+        elif "teacher_val" in keys:
+            kind = "teacher_npz"
+            wld = z["teacher_val"].astype(np.float32, copy=False)
+        else:
+            raise ValueError(f"Shard {path} has neither globalTargetsNC nor teacher_wld")
+
+        # Extract policy; count missing policy arrays explicitly instead of silently skipping.
+        pol_arr: np.ndarray | None = None
+        if "policyTargetsNCMove" in keys:
+            pol_arr = z["policyTargetsNCMove"][:, 0, :HW].astype(np.float32, copy=False)
+        elif "teacher_pol" in keys:
+            pol_arr = z["teacher_pol"][:, :HW].astype(np.float32, copy=False)
+
+        teacher_meta = None
+        if "teacher_meta_json" in keys:
+            try:
+                raw_m = z["teacher_meta_json"]
+                s_m = raw_m.item() if raw_m.ndim == 0 else str(raw_m)
+                if isinstance(s_m, bytes):
+                    s_m = s_m.decode("utf-8", errors="replace")
+                teacher_meta = json.loads(str(s_m))
+            except Exception:
+                teacher_meta = None
+
+    return profile_npz_arrays(
+        own_packed,
+        opp_packed,
+        wld,
+        pol_arr,
+        td0_valid=td0_valid,
+        td0_draw=td0_draw,
+        d4_keep_prob=d4_keep_prob,
+        rng=rng,
+        kind=kind,
+        teacher_meta=teacher_meta,
+    )
 
 
 def _percentiles_from_hist(hist: np.ndarray, qs: Sequence[int]) -> dict[str, int]:
@@ -1031,57 +1076,44 @@ def profile_ab_jsonl_dir(
     }
 
 
-def profile_npz_dataset(
-    data_dir: str | Path,
-    name: str | None = None,
-    workers: int = 4,
-    d4_max_rows: int = 500_000,
-    exact_d4: bool = False,
-    seed: int = 42,
-    max_shards: int = 0,
+def extract_manifest_provenance(m: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract normalized provenance summary from a `build_dataset.py` manifest dict."""
+    p1_tea = m.get("phase1_teachers") or m.get("phase1_teacher") or {}
+    cfg_m = m.get("config") if isinstance(m.get("config"), Mapping) else {}
+    return {
+        "build_id": m.get("build_id"),
+        "name": m.get("name"),
+        "kd_alpha": m.get("kd_alpha", cfg_m.get("kd_alpha")),
+        "ab_cp_temp": m.get("ab_cp_temp", cfg_m.get("ab_cp_temp")),
+        "ab_bd_policy": cfg_m.get("ab_bd_policy"),
+        "ab_min_ply": cfg_m.get("ab_min_ply"),
+        "ab_max_ply": cfg_m.get("ab_max_ply"),
+        "mcts_min_ply": cfg_m.get("mcts_min_ply"),
+        "mcts_max_ply": cfg_m.get("mcts_max_ply"),
+        "mcts_draw_keep_prob": cfg_m.get("mcts_draw_keep_prob"),
+        "mcts_draw_keep_by_ply_band": cfg_m.get("mcts_draw_keep_by_ply_band"),
+        "ab_draw_keep_prob": cfg_m.get("ab_draw_keep_prob"),
+        "ab_draw_keep_by_ply_band": cfg_m.get("ab_draw_keep_by_ply_band"),
+        "contract_path": cfg_m.get("contract_path"),
+        "mcts": m.get("mcts"),
+        "ab": m.get("ab"),
+        "evalraw_provenance": p1_tea.get("evalraw_provenance") if isinstance(p1_tea, Mapping) else None,
+    }
+
+
+def finalize_npz_results(
+    results: Sequence[Mapping[str, Any]],
+    *,
+    name: str,
+    dataset_dir: str,
+    num_shards: int,
+    shards_discovered: int,
+    is_partial: bool,
+    d4_mode: str,
+    elapsed_s: float,
+    provenance: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Scan all `.npz` shards in `data_dir` and build a comprehensive `profile.json`."""
-    t0 = time.time()
-    root = Path(data_dir).resolve()
-    all_files = discover_shard_files(root, ".npz")
-    if not all_files:
-        # Auto-fallback to AB .jsonl.gz if present.
-        if discover_shard_files(root, ".jsonl.gz"):
-            return profile_ab_jsonl_dir(root, name=name, max_files=max_shards)
-        raise FileNotFoundError(f"No .npz or .jsonl.gz shards found under {root}")
-
-    discovered_count = len(all_files)
-    is_partial = max_shards > 0 and max_shards < discovered_count
-    files = all_files[:max_shards] if max_shards > 0 else all_files
-
-    est_total = _estimate_total_npz_rows(files)
-    if est_total == 0:
-        d4_keep_prob = 0.0
-        d4_mode = "empty"
-    elif exact_d4:
-        d4_keep_prob = 1.0
-        d4_mode = "exact"
-    elif d4_max_rows <= 0:
-        d4_keep_prob = 0.0
-        d4_mode = "disabled"
-    else:
-        d4_keep_prob = min(1.0, float(d4_max_rows) / float(est_total))
-        d4_mode = "exact" if d4_keep_prob >= 1.0 else "sampled"
-
-    eff_workers = max(1, min(int(workers), len(files)))
-    results: list[dict[str, Any]] = []
-    if eff_workers == 1:
-        for i, fp in enumerate(files):
-            results.append(_profile_single_npz_shard(fp, d4_keep_prob, seed + i * 1009))
-    else:
-        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
-            futs = [
-                pool.submit(_profile_single_npz_shard, fp, d4_keep_prob, seed + i * 1009)
-                for i, fp in enumerate(files)
-            ]
-            for fut in futs:
-                results.append(fut.result())
-
+    """Aggregate per-shard/per-batch `profile_npz_arrays` results into a `profile.json` payload."""
     total_rows = 0
     ply_hist = np.zeros(HW + 1, dtype=np.int64)
     g_acc = _BandAccum()
@@ -1137,55 +1169,21 @@ def profile_npz_dataset(
     ply_ge95_frac = round(int(ply_hist[95:].sum()) / max(total_rows, 1), 6) if total_rows else 0.0
     ply_lt55_frac = round(int(ply_hist[:55].sum()) / max(total_rows, 1), 6) if total_rows else 0.0
 
-    # Read optional sibling manifest.json and audit.json for rich provenance.
-    provenance: dict[str, Any] = {}
-    manifest_p = root / "manifest.json"
-    if manifest_p.is_file():
-        try:
-            m = json.loads(manifest_p.read_text(encoding="utf-8"))
-            p1_tea = m.get("phase1_teachers") or m.get("phase1_teacher") or {}
-            provenance["manifest"] = {
-                "build_id": m.get("build_id"),
-                "name": m.get("name"),
-                "kd_alpha": m.get("kd_alpha", m.get("config", {}).get("kd_alpha")),
-                "ab_cp_temp": m.get("ab_cp_temp", m.get("config", {}).get("ab_cp_temp")),
-                "ab_bd_policy": m.get("config", {}).get("ab_bd_policy"),
-                "ab_min_ply": m.get("config", {}).get("ab_min_ply"),
-                "ab_max_ply": m.get("config", {}).get("ab_max_ply"),
-                "mcts": m.get("mcts"),
-                "ab": m.get("ab"),
-                "evalraw_provenance": p1_tea.get("evalraw_provenance") if isinstance(p1_tea, Mapping) else None,
-            }
-        except Exception as exc:
-            provenance["manifest_error"] = str(exc)
-
-    audit_p = root / "audit.json"
-    if audit_p.is_file():
-        try:
-            a = json.loads(audit_p.read_text(encoding="utf-8"))
-            provenance["audit"] = {
-                "pass": a.get("pass"),
-                "violations": a.get("violations"),
-                "audited_at_utc": a.get("audited_at_utc"),
-                "leak_hits": a.get("invariants", {}).get("leak_hits"),
-            }
-        except Exception as exc:
-            provenance["audit_error"] = str(exc)
-
-    if teacher_metas:
-        provenance["shard_teacher_meta"] = teacher_metas[0]
+    prov_out: dict[str, Any] = dict(provenance) if provenance else {}
+    if teacher_metas and "shard_teacher_meta" not in prov_out:
+        prov_out["shard_teacher_meta"] = teacher_metas[0]
 
     diversity = _compute_d4_diversity(d4_keys_chunks, d4_macro_chunks, d4_mode)
 
     return {
         "schema_version": PROFILE_SCHEMA_VERSION,
         "profiled_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "name": name or root.name,
-        "dataset_dir": str(root),
+        "name": name,
+        "dataset_dir": dataset_dir,
         "dataset_kind": dataset_kind,
         "is_partial": is_partial,
-        "shards_discovered": discovered_count,
-        "num_shards": len(files),
+        "shards_discovered": shards_discovered,
+        "num_shards": num_shards,
         "total_rows": int(total_rows),
         "ply_summary": {
             "percentiles": _percentiles_from_hist(ply_hist, (10, 25, 50, 75, 90, 95, 99)),
@@ -1223,9 +1221,96 @@ def profile_npz_dataset(
             "pol_sum_mean": round(pol_sum_total / pol_sum_n, 3) if pol_sum_n else None,
         },
         "diversity": diversity,
-        "provenance": provenance,
-        "elapsed_s": round(time.time() - t0, 2),
+        "provenance": prov_out,
+        "elapsed_s": round(elapsed_s, 2),
     }
+
+
+def profile_npz_dataset(
+    data_dir: str | Path,
+    name: str | None = None,
+    workers: int = 4,
+    d4_max_rows: int = 500_000,
+    exact_d4: bool = False,
+    seed: int = 42,
+    max_shards: int = 0,
+) -> dict[str, Any]:
+    """Scan all `.npz` shards in `data_dir` and build a comprehensive `profile.json`."""
+    t0 = time.time()
+    root = Path(data_dir).resolve()
+    all_files = discover_shard_files(root, ".npz")
+    if not all_files:
+        # Auto-fallback to AB .jsonl.gz if present.
+        if discover_shard_files(root, ".jsonl.gz"):
+            return profile_ab_jsonl_dir(root, name=name, max_files=max_shards)
+        raise FileNotFoundError(f"No .npz or .jsonl.gz shards found under {root}")
+
+    discovered_count = len(all_files)
+    is_partial = max_shards > 0 and max_shards < discovered_count
+    files = all_files[:max_shards] if max_shards > 0 else all_files
+
+    est_total = _estimate_total_npz_rows(files)
+    if est_total == 0:
+        d4_keep_prob = 0.0
+        d4_mode = "empty"
+    elif exact_d4:
+        d4_keep_prob = 1.0
+        d4_mode = "exact"
+    elif d4_max_rows <= 0:
+        d4_keep_prob = 0.0
+        d4_mode = "disabled"
+    else:
+        d4_keep_prob = min(1.0, float(d4_max_rows) / float(est_total))
+        d4_mode = "exact" if d4_keep_prob >= 1.0 else "sampled"
+
+    eff_workers = max(1, min(int(workers), len(files)))
+    results: list[dict[str, Any]] = []
+    if eff_workers == 1:
+        for i, fp in enumerate(files):
+            results.append(_profile_single_npz_shard(fp, d4_keep_prob, seed + i * 1009))
+    else:
+        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            futs = [
+                pool.submit(_profile_single_npz_shard, fp, d4_keep_prob, seed + i * 1009)
+                for i, fp in enumerate(files)
+            ]
+            for fut in futs:
+                results.append(fut.result())
+
+    # Read optional sibling manifest.json and audit.json for rich provenance.
+    provenance: dict[str, Any] = {}
+    manifest_p = root / "manifest.json"
+    if manifest_p.is_file():
+        try:
+            m = json.loads(manifest_p.read_text(encoding="utf-8"))
+            provenance["manifest"] = extract_manifest_provenance(m)
+        except Exception as exc:
+            provenance["manifest_error"] = str(exc)
+
+    audit_p = root / "audit.json"
+    if audit_p.is_file():
+        try:
+            a = json.loads(audit_p.read_text(encoding="utf-8"))
+            provenance["audit"] = {
+                "pass": a.get("pass"),
+                "violations": a.get("violations"),
+                "audited_at_utc": a.get("audited_at_utc"),
+                "leak_hits": a.get("invariants", {}).get("leak_hits"),
+            }
+        except Exception as exc:
+            provenance["audit_error"] = str(exc)
+
+    return finalize_npz_results(
+        results,
+        name=name or root.name,
+        dataset_dir=str(root),
+        num_shards=len(files),
+        shards_discovered=discovered_count,
+        is_partial=is_partial,
+        d4_mode=d4_mode,
+        elapsed_s=time.time() - t0,
+        provenance=provenance,
+    )
 
 
 def _resolve_metric(profile: Mapping[str, Any], path: str) -> tuple[bool, Any]:
@@ -2010,18 +2095,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 2
 
 
-def _print_contract_result(c_res: Mapping[str, Any]) -> None:
+def format_contract_result(c_res: Mapping[str, Any]) -> str:
     verdict = "PASS" if c_res["pass"] else "FAIL"
-    print(
-        f"\n=== Contract Check [{verdict}]: {c_res['contract_name']} on {c_res['profile_name']} "
+    lines = [
+        f"=== Contract Check [{verdict}]: {c_res['contract_name']} on {c_res['profile_name']} "
         f"(errors={c_res['error_count']}, warns={c_res['warn_count']}, rules={c_res['total_rules']}) ==="
-    )
+    ]
     for r in c_res["results"]:
         if r["status"] != "PASS":
             lo = "-inf" if r["min"] is None else f"{r['min']}"
             hi = "+inf" if r["max"] is None else f"{r['max']}"
             act = "None" if r["actual"] is None else f"{r['actual']:.5f}"
-            print(f"  [{r['status']}] {r['metric']} = {act} (allowed [{lo}, {hi}]) — {r['description']}")
+            lines.append(f"  [{r['status']}] {r['metric']} = {act} (allowed [{lo}, {hi}]) — {r['description']}")
+    return "\n".join(lines)
+
+
+def _print_contract_result(c_res: Mapping[str, Any]) -> None:
+    print("\n" + format_contract_result(c_res))
 
 
 if __name__ == "__main__":
