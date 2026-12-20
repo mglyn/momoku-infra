@@ -1138,8 +1138,8 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
             rec = {
                 "v": 2,
                 "op": 3,
-                "w": "B",
-                "end": "five",
+                "w": "D",
+                "end": "draw_cap",
                 "mv": [f"{x},{y}" for x, y in moves],
                 "sc": [50] * 13,
                 "dp": [14] * 13,
@@ -1214,14 +1214,15 @@ class TestOfficialDatasetBuilder(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     bod.validate_build_config(bad_cfg)
 
-            # YAML loader rejects bool/float ab_min_ply/ab_max_ply via _strict_int
-            bad_yaml = tdp / "bad_bounds.yaml"
-            bad_yaml.write_text(
-                yaml.safe_dump({"output_dir": str(tdp / "x"), "ab_min_ply": True}),
-                encoding="utf-8",
-            )
-            with self.assertRaises(ValueError):
-                bod.load_build_config(bad_yaml)
+            # YAML loader rejects bool/float/null ab_min_ply/ab_max_ply via _strict_int
+            for bad_payload in (
+                {"output_dir": str(tdp / "x"), "ab_min_ply": True},
+                {"output_dir": str(tdp / "x"), "ab_max_ply": None},
+            ):
+                bad_yaml = tdp / "bad_bounds.yaml"
+                bad_yaml.write_text(yaml.safe_dump(bad_payload), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    bod.load_build_config(bad_yaml)
 
 
 if __name__ == "__main__":
