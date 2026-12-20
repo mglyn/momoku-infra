@@ -597,6 +597,24 @@ items:
         self.assertEqual(merged["items"][0]["name"], "s0")
         self.assertEqual(merged["items"][0]["shared"], 2)
 
+        # Multi-level anchor inheritance (`base -> regional -> item`) with legal overrides (PR27-14)
+        multi = dp.load_yaml_strict(
+            """
+base: &b
+  mode: evalraw_npz
+  src_dir: default
+regional: &r
+  <<: *b
+  src_dir: regional
+teacher_sources:
+  - <<: *r
+    name: tea_ab
+"""
+        )
+        self.assertEqual(multi["teacher_sources"][0]["mode"], "evalraw_npz")
+        self.assertEqual(multi["teacher_sources"][0]["src_dir"], "regional")
+        self.assertEqual(multi["teacher_sources"][0]["name"], "tea_ab")
+
         with self.assertRaisesRegex(ValueError, "Duplicate YAML"):
             dp.load_yaml_strict("a: 1\na: 2\n")
         with self.assertRaisesRegex(ValueError, "Duplicate YAML merge"):
