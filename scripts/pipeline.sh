@@ -64,6 +64,16 @@ Stage 2 — Datagen, Teacher Labeling, & Dataset Build (Independent Stages)
   audit-dataset --dir <dataset_dir> [extra args...]
       Re-run independent reload-from-disk cryptographic & invariant audit via datagen/build_dataset.py audit
       (pass --exclude-json / --exclude-jsonl to verify zero holdout leakage).
+  profile-dataset --dir <dataset_dir> [extra args...]
+      Compute fine-grained 12-ply-band distribution telemetry (profile.json + optional offline HTML report)
+      covering W/L/D, |W-L| sharpness, dead-draw concentration, policy entropy/locality, opening geometry,
+      and D4 natural duplication via datagen/dataset_profile.py profile.
+  profile-diff <base> <cand> [--html <out.html>] [--json <out.json>]
+      Compare two dataset profiles side-by-side with automatic distribution-drift alerts.
+  profile-check --profile <profile.json|dir> --contract <contract.yaml> [extra args...]
+      Enforce a versioned YAML distribution contract (fail-closed exit code 1 on error violations).
+  profile-report <profile1> [profile2 ...] --out <report.html> [--contract <contract.yaml>]
+      Render a standalone offline HTML comparison report across 1 or more dataset profiles.
   clean <raw_npz_dir> <clean_out_dir> [--source-stage raw_mcts|already_blended|kd_blended]
       Legacy single-directory NPZ cleaner (clean_npz.py + audit_npz.py).
   unify --config <manifest.yaml|json> [extra unify_dataset.py args...]
@@ -183,6 +193,30 @@ PY
     PY="$(resolve_python)"
     exec env PYTHONPATH="$REPO_ROOT:$REPO_ROOT/datagen:$REPO_ROOT/katagomo/scripts${PYTHONPATH:+:${PYTHONPATH}}" \
       "$PY" "$REPO_ROOT/datagen/build_dataset.py" audit "$@"
+    ;;
+
+  profile-dataset)
+    PY="$(resolve_python)"
+    exec env PYTHONPATH="$REPO_ROOT:$REPO_ROOT/datagen:$REPO_ROOT/katagomo/scripts${PYTHONPATH:+:${PYTHONPATH}}" \
+      "$PY" "$REPO_ROOT/datagen/dataset_profile.py" profile "$@"
+    ;;
+
+  profile-diff)
+    PY="$(resolve_python)"
+    exec env PYTHONPATH="$REPO_ROOT:$REPO_ROOT/datagen:$REPO_ROOT/katagomo/scripts${PYTHONPATH:+:${PYTHONPATH}}" \
+      "$PY" "$REPO_ROOT/datagen/dataset_profile.py" diff "$@"
+    ;;
+
+  profile-check)
+    PY="$(resolve_python)"
+    exec env PYTHONPATH="$REPO_ROOT:$REPO_ROOT/datagen:$REPO_ROOT/katagomo/scripts${PYTHONPATH:+:${PYTHONPATH}}" \
+      "$PY" "$REPO_ROOT/datagen/dataset_profile.py" check "$@"
+    ;;
+
+  profile-report)
+    PY="$(resolve_python)"
+    exec env PYTHONPATH="$REPO_ROOT:$REPO_ROOT/datagen:$REPO_ROOT/katagomo/scripts${PYTHONPATH:+:${PYTHONPATH}}" \
+      "$PY" "$REPO_ROOT/datagen/dataset_profile.py" report "$@"
     ;;
 
   clean)
