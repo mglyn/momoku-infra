@@ -187,6 +187,32 @@ bash scripts/pipeline.sh train 5090 /path/to/audited_dataset /path/to/run_full f
 
 To resume an interrupted Stage 2 run, re-run the exact same command with `--resume`.
 
+> **Active Experiment Findings**: See [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) and [`docs/PITFALLS.md`](docs/PITFALLS.md) for the latest verified single-variable results (`cosine` LR vs `step`, `value_policy_ratio` `4 → 2`, policy temperature sharpening `T=0.65`, MCTS Value/Policy KD decoupling, and 30M scaling) before launching new ablations.
+
+---
+
+### Stage 6 — Two-Track Model Checkup & Release Evaluation (`eval/model_checkup.py`)
+
+Never judge data or target-label changes by training/validation loss on modified targets, and never rely solely on Momoku's default `20+0.1` clock mode (which couples search depth to Official Mix9's raw logit bias and `|cp|` scale). Always run the standardized two-track checkup first:
+
+```bash
+# Compare one or more candidate .bin.lz4 weights against Official (or previous best):
+#   Track 1: Weight anatomy (dead VQ codes, policy bias) + frozen 1,600v MCTS Oracle Value/Policy X-Ray
+#   Track 2: Order-preserving 50,000-node white-box AB arena (PolicyLmr/Razor/Futility disabled)
+bash scripts/pipeline.sh compare-models \
+  --ref OFFICIAL=/path/to/official_mix9.bin.lz4 \
+  --candidates cand=/path/to/run_full/model.bin.lz4 \
+  --engine /path/to/momoku_release \
+  --oracle /path/to/oracle_bench_1600.jsonl \
+  --with-arena \
+  --momoku-repo /path/to/momoku \
+  --openings /path/to/momoku/bench/openings/ltc_validate_256.json \
+  --nodes 50000 --pairs 100 --workers 12 \
+  --output /path/to/checkup_out
+```
+
+Once a candidate wins cleanly on Track 1 + Track 2 (500+ games for final confirmation), run Momoku's real-clock STC `10+0.1` and held-out LTC `60+0.6` Pentanomial SPRT release gates.
+
 ---
 
 ## 3. Repository Guardrails
