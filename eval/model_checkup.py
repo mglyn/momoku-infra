@@ -54,6 +54,10 @@ SCHEMA_VERSION = 1
 
 # Exact Rapfi/Momoku Mix9sVQ binary layout constants (see momoku/src/nnue/network.h & weights.cpp).
 MIX9SVQ_MAGIC = 0xACD8CC6A
+MIX9SVQ_ARCH_HASH = 0x84A071FE ^ (4 << 20) ^ (8 << 14) ^ (4 << 8) ^ 8  # 0x84e275f6
+FREESTYLE_RULE_BIT = 1
+BOARDSIZE_15_BIT = 1 << 14
+MAX_DESC_BYTES = 1 << 20
 SHAPE_NUM = 442503
 CODEBOOK_ENTRIES = 65536
 FEATURE_DIM = 64
@@ -98,6 +102,7 @@ OFFICIAL_POLICY_LMR_SCALE_PER_LOGIT = 25.2
 
 _EVAL_RE = re.compile(r"^info eval cp (-?\d+) wdl (\d+) (\d+) (\d+) nnue (\d+)")
 _RAW_PROBE_RE = re.compile(r"([a-zA-Z0-9_]+)=([-+]?\d+(?:\.\d+)?)")
+_UCI_ERR_RE = re.compile(r"(duplicate|illegal|invalid|unknown move|failed|error)", re.IGNORECASE)
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -161,7 +166,7 @@ def _round_or_none(val: float, digits: int = 6) -> float | None:
     return round(float(val), digits)
 
 
-def inspect_weight_file(weight_path: Path) -> dict[str, Any]:
+def inspect_weight_file(weight_path: Path, *, require_freestyle_15: bool = True) -> dict[str, Any]:
     """Track 1A: Decompress and inspect a Mix9sVQ .bin.lz4 weight file."""
     weight_path = Path(weight_path)
     if not weight_path.is_file():
@@ -172,12 +177,26 @@ def inspect_weight_file(weight_path: Path) -> dict[str, Any]:
     if len(raw) < 20:
         raise ValueError(f"Weight file {weight_path} decompressed to only {len(raw)} bytes")
 
-    magic, arch_hash, version, rule_mask, desc_len = struct.unpack_from("<5I", raw, 0)
+    magic, arch_hash, rule_mask, boardsize_mask, desc_len = struct.unpack_from("<5I", raw, 0)
     if magic != MIX9SVQ_MAGIC:
         raise ValueError(
             f"Unexpected weight magic 0x{magic:08x} in {weight_path} (expected 0x{MIX9SVQ_MAGIC:08x})"
         )
-    if 20 + desc_len > len(raw):
+    if arch_hash != MIX9SVQ_ARCH_HASH:
+        raise ValueError(
+            f"Unsupported Mix9sVQ arch_hash 0x{arch_hash:08x} in {weight_path} "
+            f"(expected 0x{MIX9SVQ_ARCH_HASH:08x})"
+        )
+    if require_freestyle_15:
+        if (rule_mask & FREESTYLE_RULE_BIT) == 0:
+            raise ValueError(
+                f"Weight {weight_path} does not support Freestyle rule (rule_mask=0x{rule_mask:x})"
+            )
+        if (boardsize_mask & BOARDSIZE_15_BIT) == 0:
+            raise ValueError(
+                f"Weight {weight_path} does not support 15x15 board (boardsize_mask=0x{boardsize_mask:x})"
+            )
+    if desc_len > MAX_DESC_BYTES or 20 + desc_len > len(raw):
         raise ValueError(f"Corrupt header desc_len={desc_len} in {weight_path}")
 
     desc = raw[20 : 20 + desc_len].decode("utf-8", errors="replace").strip()
@@ -213,8 +232,8 @@ def inspect_weight_file(weight_path: Path) -> dict[str, Any]:
         "compressed_bytes": len(compressed),
         "decompressed_bytes": len(raw),
         "arch_hash": f"0x{arch_hash:08x}",
-        "version": int(version),
         "rule_mask": int(rule_mask),
+        "boardsize_mask": int(boardsize_mask),
         "desc": desc,
         "mapping1_unused": m1_unused,
         "mapping2_unused": m2_unused,
@@ -257,6 +276,7 @@ def load_oracle_benchmark(oracle_path: Path) -> tuple[list[dict[str, Any]], str]
 def _summarize_subset(
     mask: np.ndarray,
     v_pred: np.ndarray,
+    v_pred_pm: np.ndarray,
     v_true: np.ndarray,
     d_pred: np.ndarray,
     cps: np.ndarray,
@@ -276,6 +296,7 @@ def _summarize_subset(
     if n == 0:
         return {"count": 0}
     vp = v_pred[mask]
+    vpm = v_pred_pm[mask]
     vt = v_true[mask]
     dp = d_pred[mask]
     abs_cp = np.abs(cps[mask])
@@ -300,7 +321,7 @@ def _summarize_subset(
         "count": n,
         "value": {
             "pearson_v": _round_or_none(_safe_pearson(vp, vt)),
-            "spearman_v": _round_or_none(_safe_spearman(vp, vt)),
+            "spearman_v": _round_or_none(_safe_spearman(vpm, vt)),
             "mae_v": _round_or_none(float(np.mean(np.abs(vp - vt)))),
             "rmse_v": _round_or_none(float(np.sqrt(np.mean((vp - vt) ** 2)))),
             "mean_d": _round_or_none(float(dp.mean())),
@@ -384,7 +405,7 @@ def run_oracle_xray(
             f"{(proc.stderr or proc.stdout).strip()[:500]}"
         )
 
-    wdls: list[tuple[float, float, float]] = []
+    wdls_pm: list[tuple[int, int, int]] = []
     cps_list: list[int] = []
     eval_nnue_flags: list[int] = []
     pols: list[list[tuple[str, float]]] = []
@@ -392,18 +413,30 @@ def run_oracle_xray(
 
     for ln in proc.stdout.splitlines():
         ln_s = ln.strip()
+        if ln_s.startswith("info string ") and _UCI_ERR_RE.search(ln_s):
+            raise RuntimeError(f"Engine reported UCI protocol error during Oracle X-Ray: {ln_s!r}")
         if ln_s.startswith("info eval "):
             m = _EVAL_RE.match(ln_s)
             if not m:
                 raise ValueError(f"Malformed info eval line: {ln_s!r}")
+            nnue_flag = int(m.group(5))
+            if nnue_flag != 1:
+                raise RuntimeError(
+                    f"NNUE fallback detected in `eval` for {weight_path.name} (row {len(wdls_pm)}): {ln_s!r}"
+                )
             cps_list.append(int(m.group(1)))
-            wdls.append((int(m.group(2)) / 1000.0, int(m.group(3)) / 1000.0, int(m.group(4)) / 1000.0))
-            eval_nnue_flags.append(int(m.group(5)))
+            wdls_pm.append((int(m.group(2)), int(m.group(3)), int(m.group(4))))
+            eval_nnue_flags.append(nnue_flag)
         elif ln_s.startswith("info policy "):
             parts = ln_s.split()
             if len(parts) < 4 or parts[2] != "nnue":
                 raise ValueError(f"Malformed info policy line: {ln_s!r}")
-            pol_nnue_flags.append(int(parts[3]))
+            nnue_flag = int(parts[3])
+            if nnue_flag != 1:
+                raise RuntimeError(
+                    f"NNUE fallback detected in `policy` for {weight_path.name} (row {len(pols)}): {ln_s!r}"
+                )
+            pol_nnue_flags.append(nnue_flag)
             mv_list: list[tuple[str, float]] = []
             for tok in parts[4:]:
                 if ":" not in tok:
@@ -412,10 +445,10 @@ def run_oracle_xray(
                 mv_list.append((mv, int(pm_s) / 1000.0))
             pols.append(mv_list)
 
-    if len(wdls) != n or len(pols) != n:
+    if len(wdls_pm) != n or len(pols) != n:
         raise RuntimeError(
             f"Engine output count mismatch for {weight_path.name}: "
-            f"got eval={len(wdls)}, policy={len(pols)}, expected {n}"
+            f"got eval={len(wdls_pm)}, policy={len(pols)}, expected {n}"
         )
 
     nnue_active_eval = sum(1 for f in eval_nnue_flags if f == 1)
@@ -424,15 +457,23 @@ def run_oracle_xray(
 
     plys = np.array([len(r["moves"]) for r in rows], dtype=np.int32)
     t_val = np.array([float(r["oracle_wdl_stm"][0]) - float(r["oracle_wdl_stm"][2]) for r in rows], dtype=np.float64)
-    is_only = np.array([float(r["oracle_mcts_policy"][0][1]) >= ONLY_MOVE_THRESH for r in rows], dtype=bool)
+    has_only_label = all("is_only_move" in r for r in rows)
+    is_only = np.array(
+        [
+            bool(r["is_only_move"]) if has_only_label else (float(r["oracle_mcts_policy"][0][1]) >= ONLY_MOVE_THRESH)
+            for r in rows
+        ],
+        dtype=bool,
+    )
     ora_top1 = [str(r["oracle_mcts_policy"][0][0]) for r in rows]
     ora_mcts_dicts = [{str(mv): float(pr) for mv, pr in r["oracle_mcts_policy"]} for r in rows]
     has_raw_pol = any("oracle_raw_policy" in r and r["oracle_raw_policy"] for r in rows)
     raw_top1_arr = np.full(n, np.nan, dtype=np.float64) if has_raw_pol else None
 
-    arr_wdl = np.asarray(wdls, dtype=np.float64)
-    v_pred = arr_wdl[:, 0] - arr_wdl[:, 2]
-    d_pred = arr_wdl[:, 1]
+    arr_wdl_pm = np.asarray(wdls_pm, dtype=np.int32)
+    v_pred_pm = arr_wdl_pm[:, 0] - arr_wdl_pm[:, 2]
+    v_pred = v_pred_pm.astype(np.float64) / 1000.0
+    d_pred = arr_wdl_pm[:, 1].astype(np.float64) / 1000.0
     cps = np.asarray(cps_list, dtype=np.float64)
 
     top1 = np.zeros(n, dtype=np.float64)
@@ -480,10 +521,27 @@ def run_oracle_xray(
 
     all_mask = np.ones(n, dtype=bool)
     global_sub = _summarize_subset(
-        all_mask, v_pred, t_val, d_pred, cps, top1, top3, top5, mrr, ce, ora1_mass, maxp, ent, miss5, miss10, raw_top1_arr
+        all_mask,
+        v_pred,
+        v_pred_pm,
+        t_val,
+        d_pred,
+        cps,
+        top1,
+        top3,
+        top5,
+        mrr,
+        ce,
+        ora1_mass,
+        maxp,
+        ent,
+        miss5,
+        miss10,
+        raw_top1_arr,
     )
     only_n = int(is_only.sum())
     non_only_n = int((~is_only).sum())
+    global_sub["policy"]["only_move_source"] = "oracle_is_only_move" if has_only_label else f"top1_ge_{ONLY_MOVE_THRESH:.2f}"
     global_sub["policy"]["only_move_count"] = only_n
     global_sub["policy"]["only_move_top1_acc"] = (
         _round_or_none(float(top1[is_only].mean())) if only_n > 0 else None
@@ -503,7 +561,23 @@ def run_oracle_xray(
     for bname, lo, hi in PLY_BANDS:
         bm = (plys >= lo) & (plys <= hi)
         ply_bands[bname] = _summarize_subset(
-            bm, v_pred, t_val, d_pred, cps, top1, top3, top5, mrr, ce, ora1_mass, maxp, ent, miss5, miss10, raw_top1_arr
+            bm,
+            v_pred,
+            v_pred_pm,
+            t_val,
+            d_pred,
+            cps,
+            top1,
+            top3,
+            top5,
+            mrr,
+            ce,
+            ora1_mass,
+            maxp,
+            ent,
+            miss5,
+            miss10,
+            raw_top1_arr,
         )
 
     raw_logit_stats = (
@@ -634,12 +708,18 @@ def build_whitebox_match_command(
     extra_base_opts: list[str] | None = None,
     extra_cand_opts: list[str] | None = None,
 ) -> list[str]:
-    """Construct the exact order-preserving white-box AB match command."""
+    """Construct the exact order-preserving white-box AB match command with resolved paths."""
     if nodes <= 0:
         raise ValueError(f"--nodes must be > 0, got {nodes}")
     if pairs <= 0:
         raise ValueError(f"--pairs must be > 0, got {pairs}")
-    harness = Path(momoku_repo) / "scripts" / "momoku_tune.py"
+    repo_r = Path(momoku_repo).resolve()
+    eng_r = Path(engine_path).resolve()
+    base_r = Path(base_weight).resolve()
+    cand_r = Path(cand_weight).resolve()
+    open_r = Path(openings_path).resolve()
+    out_r = Path(output_dir).resolve()
+    harness = repo_r / "scripts" / "momoku_tune.py"
     cmd = [
         sys.executable,
         "-u",
@@ -652,13 +732,13 @@ def build_whitebox_match_command(
         "--nodes",
         str(int(nodes)),
         "--base",
-        str(engine_path),
+        str(eng_r),
         "--cand",
-        str(engine_path),
+        str(eng_r),
         "--nnue",
-        str(base_weight),
+        str(base_r),
         "--cand-opt",
-        f"NNUEFile={cand_weight}",
+        f"NNUEFile={cand_r}",
     ]
     for opt_k, opt_v in WHITEBOX_UCI_OPTIONS:
         cmd.extend(["--base-opt", f"{opt_k}={opt_v}", "--cand-opt", f"{opt_k}={opt_v}"])
@@ -669,7 +749,7 @@ def build_whitebox_match_command(
     cmd.extend(
         [
             "--openings",
-            str(openings_path),
+            str(open_r),
             "--seed",
             str(int(seed)),
             "--min-pairs",
@@ -679,68 +759,108 @@ def build_whitebox_match_command(
             "--workers",
             str(int(workers)),
             "--output",
-            str(output_dir),
+            str(out_r),
         ]
     )
     return cmd
 
 
-def parse_arena_directory(match_dir: Path) -> dict[str, Any]:
-    """Verify audit integrity and extract structured summary + search depths from a match dir."""
-    match_dir = Path(match_dir)
+def parse_arena_directory(match_dir: Path, *, require_whitebox_options: bool = True) -> dict[str, Any]:
+    """Verify audit & games.jsonl SHA-256 integrity, options, and extract Track 2 summary."""
+    match_dir = Path(match_dir).resolve()
     report = json.loads((match_dir / "report.json").read_text(encoding="utf-8"))
     audit = json.loads((match_dir / "audit.json").read_text(encoding="utf-8"))
     if audit.get("status") != "PASS":
         raise RuntimeError(f"Arena audit FAILED in {match_dir}: {audit.get('status')}")
-    if audit.get("games_sha256") != report.get("games_sha256"):
-        raise RuntimeError(f"Arena games_sha256 mismatch between audit.json and report.json in {match_dir}")
+    games_jsonl = match_dir / "games.jsonl"
+    if not games_jsonl.is_file():
+        raise RuntimeError(f"Arena games.jsonl missing in {match_dir}")
+    actual_games_sha = sha256_file(games_jsonl)
+    if audit.get("games_sha256") != report.get("games_sha256") or actual_games_sha != report.get("games_sha256"):
+        raise RuntimeError(
+            f"Arena games_sha256 mismatch in {match_dir}: "
+            f"actual={actual_games_sha}, report={report.get('games_sha256')}, audit={audit.get('games_sha256')}"
+        )
     if report.get("run_errors"):
         raise RuntimeError(f"Arena match recorded run_errors in {match_dir}: {report['run_errors']}")
+
+    base_opts = report.get("base_options") or {}
+    cand_opts = report.get("cand_options") or {}
+    observed_wb: dict[str, dict[str, Any]] = {"base": {}, "cand": {}}
+    for k, expected_v in WHITEBOX_UCI_OPTIONS:
+        bv = base_opts.get(k)
+        cv = cand_opts.get(k)
+        observed_wb["base"][k] = bv
+        observed_wb["cand"][k] = cv
+        if require_whitebox_options and (bv != expected_v or cv != expected_v):
+            raise RuntimeError(
+                f"Arena white-box option mismatch for {k} in {match_dir}: "
+                f"expected={expected_v}, base={bv!r}, cand={cv!r}"
+            )
 
     cand_depths: list[int] = []
     base_depths: list[int] = []
     end_reasons: dict[str, int] = {}
-    games_jsonl = match_dir / "games.jsonl"
-    if games_jsonl.is_file():
-        with games_jsonl.open("r", encoding="utf-8") as fh:
-            for ln in fh:
-                ln = ln.strip()
-                if not ln:
+    parsed_pairs = 0
+    with games_jsonl.open("r", encoding="utf-8") as fh:
+        for ln in fh:
+            ln = ln.strip()
+            if not ln:
+                continue
+            pair = json.loads(ln)
+            parsed_pairs += 1
+            for key, cand_is_black in (("game_cand_black", True), ("game_cand_white", False)):
+                g = pair.get(key)
+                if not isinstance(g, dict):
                     continue
-                pair = json.loads(ln)
-                for key, cand_is_black in (("game_cand_black", True), ("game_cand_white", False)):
-                    g = pair.get(key)
-                    if not isinstance(g, dict):
+                end_tag = str(g.get("end", "unknown"))
+                end_reasons[end_tag] = end_reasons.get(end_tag, 0) + 1
+                open_plies = int(g.get("opening_plies", 0))
+                for idx, rec in enumerate(g.get("search", [])):
+                    d = rec.get("depth")
+                    if not d or d <= 0:
                         continue
-                    end_tag = str(g.get("end", "unknown"))
-                    end_reasons[end_tag] = end_reasons.get(end_tag, 0) + 1
-                    open_plies = int(g.get("opening_plies", 0))
-                    for idx, rec in enumerate(g.get("search", [])):
-                        d = rec.get("depth")
-                        if not d or d <= 0:
-                            continue
-                        is_black_move = ((open_plies + idx) % 2 == 0)
-                        if is_black_move == cand_is_black:
-                            cand_depths.append(int(d))
-                        else:
-                            base_depths.append(int(d))
+                    is_black_move = ((open_plies + idx) % 2 == 0)
+                    if is_black_move == cand_is_black:
+                        cand_depths.append(int(d))
+                    else:
+                        base_depths.append(int(d))
 
-    sprt = report.get("sprt", {})
+    sprt = report.get("sprt") or {}
+    if "wins" not in sprt or "draws" not in sprt or "losses" not in sprt or "pairs" not in sprt:
+        raise RuntimeError(f"Arena report.json missing required sprt W/D/L/pairs fields in {match_dir}")
+    pairs = int(sprt["pairs"])
+    wins = int(sprt["wins"])
+    draws = int(sprt["draws"])
+    losses = int(sprt["losses"])
+    total_games = int(sprt.get("games", wins + draws + losses))
+    pentanomial = sprt.get("pentanomial")
+    if wins + draws + losses != total_games or total_games != 2 * pairs:
+        raise RuntimeError(
+            f"Arena W/D/L count inconsistency in {match_dir}: "
+            f"W/D/L={wins}/{draws}/{losses}, games={total_games}, pairs={pairs}"
+        )
+    if parsed_pairs != pairs:
+        raise RuntimeError(
+            f"Arena games.jsonl pair count ({parsed_pairs}) != report.sprt.pairs ({pairs}) in {match_dir}"
+        )
+    if isinstance(pentanomial, list) and sum(int(x) for x in pentanomial) != pairs:
+        raise RuntimeError(
+            f"Arena pentanomial sum ({sum(int(x) for x in pentanomial)}) != pairs ({pairs}) in {match_dir}"
+        )
+
     elo_val = sprt.get("elo")
     elo_err = sprt.get("elo_err95", sprt.get("elo_ci95"))
     if elo_err is None and "elo_ci" in sprt and isinstance(sprt["elo_ci"], list) and len(sprt["elo_ci"]) == 2:
         elo_err = 0.5 * (float(sprt["elo_ci"][1]) - float(sprt["elo_ci"][0]))
-    wdl = report.get("wdl", {})
-    wins = int(wdl.get("wins", report.get("cand_wins", 0)))
-    draws = int(wdl.get("draws", report.get("draws", 0)))
-    losses = int(wdl.get("losses", report.get("cand_losses", 0)))
-    total_games = wins + draws + losses
-    score = (wins + 0.5 * draws) / total_games if total_games > 0 else None
+    score = float(sprt["score"]) if "score" in sprt and sprt["score"] is not None else (
+        (wins + 0.5 * draws) / total_games if total_games > 0 else None
+    )
 
     return {
         "mode": report.get("mode"),
         "nodes": report.get("nodes"),
-        "pairs": int(report.get("completed_pairs", total_games // 2)),
+        "pairs": pairs,
         "games": total_games,
         "wins": wins,
         "draws": draws,
@@ -748,13 +868,13 @@ def parse_arena_directory(match_dir: Path) -> dict[str, Any]:
         "score": _round_or_none(score) if score is not None else None,
         "elo": _round_or_none(float(elo_val), 2) if elo_val is not None else None,
         "elo_ci95": _round_or_none(float(elo_err), 2) if elo_err is not None else None,
-        "pentanomial": report.get("pentanomial"),
+        "pentanomial": pentanomial,
         "avg_cand_depth": _round_or_none(sum(cand_depths) / len(cand_depths), 2) if cand_depths else None,
         "avg_base_depth": _round_or_none(sum(base_depths) / len(base_depths), 2) if base_depths else None,
         "end_reasons": end_reasons,
-        "whitebox_options": dict(WHITEBOX_UCI_OPTIONS),
+        "whitebox_options": observed_wb,
         "audit_pass": True,
-        "games_sha256": report.get("games_sha256"),
+        "games_sha256": actual_games_sha,
         "openings_sha256": report.get("openings_sha256"),
         "report_html": str(match_dir / "report.html"),
     }
@@ -776,7 +896,8 @@ def run_whitebox_arena(
 ) -> dict[str, Any]:
     """Track 2: Run order-preserving white-box AB match (fixed nodes, pruning thresholds off)."""
     safe_workers = _resolve_safe_workers(workers)
-    output_dir = Path(output_dir)
+    repo_r = Path(momoku_repo).resolve()
+    output_dir = Path(output_dir).resolve()
     if output_dir.exists():
         if not overwrite:
             raise FileExistsError(f"Arena output directory already exists: {output_dir} (pass --overwrite)")
@@ -785,18 +906,18 @@ def run_whitebox_arena(
     output_dir.parent.mkdir(parents=True, exist_ok=True)
 
     cmd = build_whitebox_match_command(
-        momoku_repo=momoku_repo,
-        engine_path=engine_path,
-        base_weight=base_weight,
-        cand_weight=cand_weight,
-        openings_path=openings_path,
+        momoku_repo=repo_r,
+        engine_path=Path(engine_path).resolve(),
+        base_weight=Path(base_weight).resolve(),
+        cand_weight=Path(cand_weight).resolve(),
+        openings_path=Path(openings_path).resolve(),
         output_dir=output_dir,
         nodes=nodes,
         pairs=pairs,
         workers=safe_workers,
         seed=seed,
     )
-    proc = subprocess.run(cmd, cwd=str(momoku_repo), check=False)
+    proc = subprocess.run(cmd, cwd=str(repo_r), check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"Track 2 white-box arena failed with exit code {proc.returncode}")
     return parse_arena_directory(output_dir)
@@ -963,8 +1084,15 @@ def render_html_report(profiles: list[dict[str, Any]], title: str = "Mix9sVQ NNU
         op = o["policy"]
         cal = p.get("calibration_vs_ref") or {}
         cc = p.get("contract_check")
-        status_txt = "PASS" if (cc is None or cc.get("pass")) else f"FAIL ({cc.get('errors')}E/{cc.get('warns')}W)"
-        status_cls = "ok" if (cc is None or cc.get("pass")) else "bad"
+        if cc is None:
+            status_txt = "N/A"
+            status_cls = "muted"
+        elif cc.get("pass"):
+            status_txt = f"PASS ({cc.get('warns', 0)}W)" if cc.get("warns", 0) else "PASS"
+            status_cls = "ok"
+        else:
+            status_txt = f"FAIL ({cc.get('errors')}E/{cc.get('warns')}W)"
+            status_cls = "bad"
         cp_med = ov.get("cp_median_abs")
         cp_cls = "warn" if (cp_med is not None and (cp_med < 90 or cp_med > 140)) else ""
         rec_vs = cal.get("recommended_nnue_value_scale")
@@ -1064,6 +1192,7 @@ def render_html_report(profiles: list[dict[str, Any]], title: str = "Mix9sVQ NNU
     th {{ background: #0b1220; color: #cbd5e1; font-weight: 600; }}
     td.lbl, th:first-child {{ text-align: left; font-weight: 600; color: #f8fafc; }}
     td.ok {{ color: #4ade80; font-weight: 700; }}
+    td.muted {{ color: #94a3b8; font-weight: 600; }}
     td.warn {{ color: #facc15; font-weight: 700; }}
     td.bad {{ color: #f87171; font-weight: 700; }}
     tr:hover {{ background: #263449; }}
@@ -1220,11 +1349,35 @@ def _cmd_checkup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _validate_unique_compare_slugs(
+    ref_spec: tuple[str, Path],
+    cand_specs: list[tuple[str, Path]],
+) -> list[tuple[str, Path, str]]:
+    """Validate that reference and all candidate labels map to distinct output slugs."""
+    seen: dict[str, str] = {}
+    resolved: list[tuple[str, Path, str]] = []
+    for role, (lbl, path) in [("ref", ref_spec), *[("candidate", c) for c in cand_specs]]:
+        slug = _safe_slug(lbl)
+        if slug in seen:
+            raise ValueError(
+                f"Duplicate output slug {slug!r} for {role} ({lbl!r} -> {path}) conflicts with {seen[slug]!r}. "
+                f"Pass explicit unique labels using 'label=path' (e.g., E1=/path/to/model.bin.lz4)."
+            )
+        seen[slug] = f"{role} ({lbl!r} -> {path})"
+        resolved.append((lbl, path, slug))
+    return resolved
+
+
 def _cmd_compare(args: argparse.Namespace) -> int:
-    out_dir = Path(args.output)
+    ref_label, ref_path = _parse_labeled_weight(args.ref)
+    cand_parsed = [_parse_labeled_weight(cs) for cs in args.candidates]
+    validated = _validate_unique_compare_slugs((ref_label, ref_path), cand_parsed)
+    ref_label, ref_path, ref_slug = validated[0]
+    cand_items = validated[1:]
+
+    out_dir = Path(args.output).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     rows, oracle_sha = load_oracle_benchmark(Path(args.oracle))
-    ref_label, ref_path = _parse_labeled_weight(args.ref)
 
     print(f"[checkup] Track 1 reference: {ref_label} ({ref_path})", flush=True)
     ref_profile, ref_top1 = run_single_checkup(
@@ -1238,14 +1391,12 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         contract_path=Path(args.contract) if args.contract else None,
         with_arena=False,
     )
-    _atomic_write_text(out_dir / f"{_safe_slug(ref_label)}.profile.json", json.dumps(ref_profile, indent=2) + "\n")
+    _atomic_write_text(out_dir / f"{ref_slug}.profile.json", json.dumps(ref_profile, indent=2) + "\n")
 
     profiles = [ref_profile]
     any_contract_fail = bool(ref_profile.get("contract_check") and not ref_profile["contract_check"]["pass"])
 
-    for cand_spec in args.candidates:
-        c_label, c_path = _parse_labeled_weight(cand_spec)
-        slug = _safe_slug(c_label)
+    for c_label, c_path, slug in cand_items:
         print(f"[checkup] Evaluating candidate: {c_label} ({c_path})", flush=True)
         c_profile, _ = run_single_checkup(
             label=c_label,

@@ -3,11 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import stat
 import struct
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,6 +20,9 @@ def _make_synthetic_weight(
     path: Path,
     *,
     magic: int = mc.MIX9SVQ_MAGIC,
+    arch_hash: int = mc.MIX9SVQ_ARCH_HASH,
+    rule_mask: int = mc.FREESTYLE_RULE_BIT,
+    boardsize_mask: int = mc.BOARDSIZE_15_BIT,
     body_bytes: int = mc.EXPECTED_BODY_BYTES,
     m1_unique: int = 1000,
     m2_unique: int = 500,
@@ -31,7 +31,7 @@ def _make_synthetic_weight(
     val_l3_bias: tuple[int, int, int, int] = (16384, -8192, 4096, 0),
 ) -> Path:
     desc = b"model=mix9svq_basicns_64f32p64v_test\n"
-    header = struct.pack("<5I", magic, 0x84E17EF6, 1, 16384, len(desc))
+    header = struct.pack("<5I", magic, arch_hash, rule_mask, boardsize_mask, len(desc))
     body = bytearray(body_bytes)
     if body_bytes == mc.EXPECTED_BODY_BYTES:
         idx = np.zeros((2, mc.SHAPE_NUM), dtype="<u2")
@@ -50,54 +50,75 @@ def _make_synthetic_weight(
     return path
 
 
-def _make_oracle_file(path: Path) -> Path:
+def _legal_non_winning_moves(count: int) -> list[str]:
+    """Generate distinct, legal 15x15 coordinates that never form 5-in-a-row."""
+    # Stepping across rows in 2x2 spaced stride guarantees no 5 stones align for either color.
+    coords: list[str] = []
+    for y in range(0, 15, 2):
+        for x in range(0, 15, 2):
+            coords.append(f"{x},{y}")
+            if len(coords) >= count:
+                return coords
+    raise AssertionError(f"Requested too many spaced moves: {count}")
+
+
+def _make_oracle_file(path: Path, *, with_is_only_flag: bool = True) -> Path:
     rows = [
         {
             "id": "p0",
-            "moves": ["7,7", "7,8", "8,8"],
+            "moves": _legal_non_winning_moves(3),
             "oracle_wdl_stm": [0.70, 0.20, 0.10],
-            "oracle_mcts_policy": [["8,7", 0.90], ["6,7", 0.10]],
-            "oracle_raw_policy": [["8,7", 0.85], ["6,7", 0.15]],
+            "oracle_mcts_policy": [["1,1", 0.90], ["3,1", 0.10]],
+            "oracle_raw_policy": [["1,1", 0.85], ["3,1", 0.15]],
         },
         {
             "id": "p1",
-            "moves": ["7,7"] * 15,
+            "moves": _legal_non_winning_moves(15),
             "oracle_wdl_stm": [0.40, 0.30, 0.30],
-            "oracle_mcts_policy": [["5,5", 0.50], ["5,6", 0.30], ["6,5", 0.20]],
-            "oracle_raw_policy": [["5,6", 0.60], ["5,5", 0.40]],
+            "oracle_mcts_policy": [["1,3", 0.50], ["3,3", 0.30], ["5,3", 0.20]],
+            "oracle_raw_policy": [["3,3", 0.60], ["1,3", 0.40]],
         },
         {
             "id": "p2",
-            "moves": ["7,7"] * 35,
+            "moves": _legal_non_winning_moves(35),
             "oracle_wdl_stm": [0.10, 0.20, 0.70],
-            "oracle_mcts_policy": [["3,3", 0.85], ["3,4", 0.15]],
-            "oracle_raw_policy": [["3,3", 0.80], ["3,4", 0.20]],
+            "oracle_mcts_policy": [["1,5", 0.78], ["3,5", 0.22]],
+            "oracle_raw_policy": [["1,5", 0.80], ["3,5", 0.20]],
         },
         {
             "id": "p3",
-            "moves": ["7,7"] * 50,
+            "moves": _legal_non_winning_moves(50),
             "oracle_wdl_stm": [0.55, 0.30, 0.15],
-            "oracle_mcts_policy": [["9,9", 0.45], ["9,8", 0.35], ["8,9", 0.20]],
-            "oracle_raw_policy": [["9,9", 0.50], ["9,8", 0.50]],
+            "oracle_mcts_policy": [["1,7", 0.45], ["3,7", 0.35], ["5,7", 0.20]],
+            "oracle_raw_policy": [["1,7", 0.50], ["3,7", 0.50]],
         },
     ]
+    if with_is_only_flag:
+        # p2 has top1=0.78 < 0.80 yet is_only_move=True to verify explicit flag precedence
+        for r, flag in zip(rows, (True, False, True, False)):
+            r["is_only_move"] = flag
     path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     return path
 
 
 class TestModelCheckup(unittest.TestCase):
-    def test_rankdata_and_spearman_tie_handling(self) -> None:
+    def test_rankdata_and_integer_pm_spearman_tie_handling(self) -> None:
         r = mc._rankdata_average(np.array([10.0, 20.0, 20.0, 30.0]))
         np.testing.assert_allclose(r, [0.0, 1.5, 1.5, 3.0])
-        # Constant tie arrays yield 0.0, strictly monotonic arrays yield 1.0
-        self.assertAlmostEqual(mc._safe_spearman(np.array([1.0, 2.0, 2.0, 4.0]), np.array([2.0, 5.0, 5.0, 9.0])), 1.0)
+        # Exact integer per-mille ties: 500-400 == 400-300 == 100 (float subtraction breaks this!)
+        v_pm = np.array([500 - 400, 400 - 300, 700 - 100], dtype=np.int32)
+        t_val = np.array([0.1, 0.2, 0.8], dtype=np.float64)
+        self.assertAlmostEqual(mc._safe_spearman(v_pm, t_val), 0.8660254, places=5)
         self.assertEqual(mc._safe_spearman(np.array([1.0, 1.0, 1.0]), np.array([1.0, 2.0, 3.0])), 0.0)
 
-    def test_inspect_weight_file_valid_and_malformed(self) -> None:
+    def test_inspect_weight_file_valid_and_header_validation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             wp = _make_synthetic_weight(tdp / "ok.bin.lz4", m1_unique=62000, m2_unique=58000, pol_bias=-2.125)
             info = mc.inspect_weight_file(wp)
+            self.assertEqual(info["arch_hash"], f"0x{mc.MIX9SVQ_ARCH_HASH:08x}")
+            self.assertEqual(info["rule_mask"], mc.FREESTYLE_RULE_BIT)
+            self.assertEqual(info["boardsize_mask"], mc.BOARDSIZE_15_BIT)
             self.assertEqual(info["mapping1_unused"], mc.CODEBOOK_ENTRIES - 62000)
             self.assertEqual(info["mapping2_unused"], mc.CODEBOOK_ENTRIES - 58000)
             self.assertEqual(info["unused_vq_total"], (mc.CODEBOOK_ENTRIES - 62000) + (mc.CODEBOOK_ENTRIES - 58000))
@@ -108,14 +129,26 @@ class TestModelCheckup(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mc.inspect_weight_file(bad_magic)
 
+            bad_arch = _make_synthetic_weight(tdp / "bad_arch.bin.lz4", arch_hash=0x11111111)
+            with self.assertRaises(ValueError):
+                mc.inspect_weight_file(bad_arch)
+
+            renju_only = _make_synthetic_weight(tdp / "renju.bin.lz4", rule_mask=4)
+            with self.assertRaises(ValueError):
+                mc.inspect_weight_file(renju_only)
+
+            wrong_board = _make_synthetic_weight(tdp / "b19.bin.lz4", boardsize_mask=(1 << 18))
+            with self.assertRaises(ValueError):
+                mc.inspect_weight_file(wrong_board)
+
             bad_size = _make_synthetic_weight(tdp / "bad_size.bin.lz4", body_bytes=1024)
             with self.assertRaises(ValueError):
                 mc.inspect_weight_file(bad_size)
 
-    def test_oracle_xray_metrics_and_nnue_fallback_detection(self) -> None:
+    def test_oracle_xray_metrics_fail_closed_and_only_move_precedence(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
-            oracle = _make_oracle_file(tdp / "oracle.jsonl")
+            oracle = _make_oracle_file(tdp / "oracle.jsonl", with_is_only_flag=True)
             eng = tdp / "fake_engine"
             eng.write_text("dummy", encoding="utf-8")
             wp = _make_synthetic_weight(tdp / "cand.bin.lz4")
@@ -124,13 +157,13 @@ class TestModelCheckup(unittest.TestCase):
                 [
                     "readyok",
                     "info eval cp 200 wdl 650 250 100 nnue 1",
-                    "info policy nnue 1 8,7:700 6,7:200 1,1:100",
+                    "info policy nnue 1 1,1:700 3,1:200 7,7:100",
                     "info eval cp 30 wdl 400 350 250 nnue 1",
-                    "info policy nnue 1 5,6:500 5,5:350 6,5:150",
+                    "info policy nnue 1 3,3:500 1,3:350 5,3:150",
                     "info eval cp -220 wdl 100 200 700 nnue 1",
-                    "info policy nnue 1 3,3:800 3,4:200",
+                    "info policy nnue 1 1,5:800 3,5:200",
                     "info eval cp 110 wdl 550 300 150 nnue 1",
-                    "info policy nnue 1 1,1:400 2,2:300 3,3:150 4,4:100 9,9:50",
+                    "info policy nnue 1 7,7:400 7,8:300 8,7:150 8,8:100 1,7:50",
                 ]
             )
             fake_proc = subprocess.CompletedProcess(args=[str(eng)], returncode=0, stdout=fake_stdout, stderr="")
@@ -139,33 +172,62 @@ class TestModelCheckup(unittest.TestCase):
 
             self.assertEqual(res["num_positions"], 4)
             self.assertEqual(res["nnue_active_frac"], 1.0)
-            self.assertEqual(top1_mvs, ["8,7", "5,6", "3,3", "1,1"])
-            # Top1 hits: p0 (8,7) and p2 (3,3) -> 2/4 = 0.50
+            self.assertEqual(top1_mvs, ["1,1", "3,3", "1,5", "7,7"])
             self.assertAlmostEqual(res["policy"]["top1_acc"], 0.5)
-            # Top3 hits: p0, p1 (5,5 rank 2), p2 -> 3/4 = 0.75
             self.assertAlmostEqual(res["policy"]["top3_acc"], 0.75)
-            # Top5 hits: all 4 (9,9 is rank 5) -> 1.0
             self.assertAlmostEqual(res["policy"]["top5_acc"], 1.0)
-            # Only moves: p0 (0.90) & p2 (0.85), both hit top1 -> 1.0
+            # Explicit is_only_move flag includes p2 even though p2 top1=0.78 < 0.80
+            self.assertEqual(res["policy"]["only_move_source"], "oracle_is_only_move")
             self.assertEqual(res["policy"]["only_move_count"], 2)
             self.assertAlmostEqual(res["policy"]["only_move_top1_acc"], 1.0)
             self.assertAlmostEqual(res["policy"]["only_move_miss_gt3_frac"], 0.0)
-            # Median |cp| of [200, 30, 220, 110] -> median([30, 110, 200, 220]) = 155.0
             self.assertAlmostEqual(res["value"]["cp_median_abs"], 155.0)
             self.assertEqual(res["ply_bands"]["0-12"]["count"], 1)
             self.assertEqual(res["ply_bands"]["46+"]["count"], 1)
 
-            # Verify nnue=0 fallback is caught by contract
-            fallback_stdout = fake_stdout.replace("nnue 1", "nnue 0", 1)
-            fake_proc2 = subprocess.CompletedProcess(args=[str(eng)], returncode=0, stdout=fallback_stdout, stderr="")
-            with mock.patch("eval.model_checkup.subprocess.run", return_value=fake_proc2):
-                res2 = mc.run_oracle_xray(eng, wp, oracle)
-            self.assertLess(res2["nnue_active_frac"], 1.0)
+            # Fail-closed on eval nnue=0 fallback
+            eval_fb = fake_stdout.replace("info eval cp 200 wdl 650 250 100 nnue 1", "info eval cp 200 wdl 650 250 100 nnue 0", 1)
+            with mock.patch(
+                "eval.model_checkup.subprocess.run",
+                return_value=subprocess.CompletedProcess(args=[str(eng)], returncode=0, stdout=eval_fb, stderr=""),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "NNUE fallback detected in `eval`"):
+                    mc.run_oracle_xray(eng, wp, oracle)
+
+            # Fail-closed on policy nnue=0 fallback
+            pol_fb = fake_stdout.replace("info policy nnue 1 1,1:700", "info policy nnue 0 1,1:700", 1)
+            with mock.patch(
+                "eval.model_checkup.subprocess.run",
+                return_value=subprocess.CompletedProcess(args=[str(eng)], returncode=0, stdout=pol_fb, stderr=""),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "NNUE fallback detected in `policy`"):
+                    mc.run_oracle_xray(eng, wp, oracle)
+
+            # Fail-closed on UCI duplicate/illegal move protocol errors
+            dup_err = "readyok\ninfo string duplicate move 7,7\n" + fake_stdout
+            with mock.patch(
+                "eval.model_checkup.subprocess.run",
+                return_value=subprocess.CompletedProcess(args=[str(eng)], returncode=0, stdout=dup_err, stderr=""),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "UCI protocol error"):
+                    mc.run_oracle_xray(eng, wp, oracle)
+
+    def test_duplicate_compare_slug_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Duplicate output slug"):
+            mc._validate_unique_compare_slugs(
+                ("OFFICIAL", Path("off.bin.lz4")),
+                [("model.bin", Path("run_e1/model.bin.lz4")), ("model.bin", Path("run_e2/model.bin.lz4"))],
+            )
+        ok = mc._validate_unique_compare_slugs(
+            ("OFFICIAL", Path("off.bin.lz4")),
+            [("E1_gold", Path("run_e1/model.bin.lz4")), ("E2_nodraw", Path("run_e2/model.bin.lz4"))],
+        )
+        self.assertEqual([x[2] for x in ok], ["OFFICIAL", "E1_gold", "E2_nodraw"])
 
     def test_calibration_and_contract_check(self) -> None:
         ref = {
             "label": "OFFICIAL",
-            "weight": {"name": "off.bin.lz4", "sha256": "a" * 64, "unused_vq_total": 5000, "policy_output_bias": 3.74},
+            "weight": {"name": "off.bin.lz4", "sha256": "a" * 64, "unused_vq_total": 25620, "policy_output_bias": 3.74},
             "oracle": {
                 "nnue_active_frac": 1.0,
                 "value": {"spearman_v": 0.686, "cp_median_abs": 107.0},
@@ -207,84 +269,122 @@ class TestModelCheckup(unittest.TestCase):
         self.assertEqual(len(cal["warnings"]), 2)
 
         contract_path = Path(__file__).resolve().parents[1] / "eval" / "contracts" / "mix9_model_checkup.yaml"
+        chk_ref = mc.evaluate_contract(ref, contract_path)
+        self.assertTrue(chk_ref["pass"])
+        self.assertEqual(chk_ref["errors"], 0)
+        self.assertEqual(chk_ref["warns"], 0)
+
         chk = mc.evaluate_contract(cand, contract_path)
         self.assertTrue(chk["pass"])
         self.assertEqual(chk["errors"], 0)
         self.assertEqual(chk["warns"], 1)  # cp_median_abs=167.5 > 140 warn
 
-        # Force error violation
         cand["oracle"]["nnue_active_frac"] = 0.5
         chk_fail = mc.evaluate_contract(cand, contract_path)
         self.assertFalse(chk_fail["pass"])
         self.assertGreaterEqual(chk_fail["errors"], 1)
 
-    def test_whitebox_arena_command_and_parse(self) -> None:
+    def test_whitebox_arena_command_resolution_and_v3_parse(self) -> None:
         cmd = mc.build_whitebox_match_command(
-            momoku_repo=Path("/opt/momoku"),
-            engine_path=Path("/opt/momoku/bin/momok"),
-            base_weight=Path("/w/off.bin.lz4"),
-            cand_weight=Path("/w/cand.bin.lz4"),
-            openings_path=Path("/opt/momoku/bench/openings/stc_tune_256.json"),
-            output_dir=Path("/tmp/arena"),
+            momoku_repo=Path("rel_momoku"),
+            engine_path=Path("rel_eng"),
+            base_weight=Path("rel_off.bin.lz4"),
+            cand_weight=Path("rel_cand.bin.lz4"),
+            openings_path=Path("rel_open.json"),
+            output_dir=Path("rel_out"),
             nodes=50000,
-            pairs=100,
+            pairs=2,
             workers=12,
         )
         self.assertIn("--mode", cmd)
         self.assertIn("nodes", cmd)
         self.assertIn("50000", cmd)
+        # All paths resolved to absolute so cwd=momoku_repo cannot misdirect relative paths
+        out_idx = cmd.index("--output") + 1
+        self.assertTrue(Path(cmd[out_idx]).is_absolute())
+        base_idx = cmd.index("--base") + 1
+        self.assertTrue(Path(cmd[base_idx]).is_absolute())
         for k, v in mc.WHITEBOX_UCI_OPTIONS:
             self.assertIn(f"{k}={v}", cmd)
 
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
-            gline = json.dumps(
-                {
-                    "game_cand_black": {
-                        "end": "win_adjudicated_mate",
-                        "opening_plies": 4,
-                        "search": [{"depth": 12}, {"depth": 14}, {"depth": 13}, {"depth": 15}],
-                    },
-                    "game_cand_white": {
-                        "end": "draw_adjudicated_score",
-                        "opening_plies": 5,
-                        "search": [{"depth": 16}, {"depth": 14}],
-                    },
-                }
-            )
-            (tdp / "games.jsonl").write_text(gline + "\n", encoding="utf-8")
-            (tdp / "report.json").write_text(
-                json.dumps(
-                    {
-                        "mode": "nodes",
-                        "nodes": 50000,
-                        "completed_pairs": 100,
-                        "games_sha256": "deadbeef",
-                        "openings_sha256": "cafebabe",
-                        "run_errors": [],
-                        "wdl": {"wins": 90, "draws": 20, "losses": 90},
-                        "pentanomial": [15, 5, 60, 5, 15],
-                        "sprt": {"elo": 0.0, "elo_err95": 32.5},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            (tdp / "audit.json").write_text(json.dumps({"status": "PASS", "games_sha256": "deadbeef"}), encoding="utf-8")
+            p1 = {
+                "pair_idx": 0,
+                "game_cand_black": {
+                    "end": "win_adjudicated_mate",
+                    "opening_plies": 4,
+                    "search": [{"depth": 12}, {"depth": 14}, {"depth": 13}, {"depth": 15}],
+                },
+                "game_cand_white": {
+                    "end": "draw_adjudicated_score",
+                    "opening_plies": 5,
+                    "search": [{"depth": 16}, {"depth": 14}],
+                },
+            }
+            p2 = {
+                "pair_idx": 1,
+                "game_cand_black": {"end": "win_adjudicated_mate", "opening_plies": 4, "search": [{"depth": 11}, {"depth": 13}]},
+                "game_cand_white": {"end": "win_adjudicated_mate", "opening_plies": 4, "search": [{"depth": 12}, {"depth": 14}]},
+            }
+            games_path = tdp / "games.jsonl"
+            games_path.write_text(json.dumps(p1) + "\n" + json.dumps(p2) + "\n", encoding="utf-8")
+            real_sha = hashlib.sha256(games_path.read_bytes()).hexdigest()
+
+            opts = {"Threads": 1, "Hash": 32, "NNUEFile": "/w/off.bin.lz4"}
+            opts.update(dict(mc.WHITEBOX_UCI_OPTIONS))
+            c_opts = dict(opts, NNUEFile="/w/cand.bin.lz4")
+
+            # Real momoku-sprt-match-v3 schema (stats nested inside report["sprt"])
+            rep = {
+                "schema": "momoku-sprt-match-v3",
+                "mode": "nodes",
+                "nodes": 50000,
+                "games_sha256": real_sha,
+                "openings_sha256": "cafebabe",
+                "base_options": opts,
+                "cand_options": c_opts,
+                "run_errors": [],
+                "sprt": {
+                    "pairs": 2,
+                    "games": 4,
+                    "wins": 2,
+                    "draws": 1,
+                    "losses": 1,
+                    "pentanomial": [0, 0, 1, 1, 0],
+                    "score": 0.625,
+                    "elo": 88.74,
+                    "elo_err95": 120.5,
+                },
+            }
+            (tdp / "report.json").write_text(json.dumps(rep), encoding="utf-8")
+            (tdp / "audit.json").write_text(json.dumps({"status": "PASS", "games_sha256": real_sha}), encoding="utf-8")
+
             parsed = mc.parse_arena_directory(tdp)
             self.assertTrue(parsed["audit_pass"])
             self.assertEqual(parsed["nodes"], 50000)
-            self.assertEqual(parsed["games"], 200)
-            self.assertAlmostEqual(parsed["score"], 0.5)
-            # cand depths: game_cand_black idx 0 (12), idx 2 (13); game_cand_white opening_plies=5 (odd -> idx 0 is W=cand -> 16)
-            self.assertAlmostEqual(parsed["avg_cand_depth"], (12 + 13 + 16) / 3.0, places=2)
-            self.assertAlmostEqual(parsed["avg_base_depth"], (14 + 15 + 14) / 3.0, places=2)
+            self.assertEqual(parsed["pairs"], 2)
+            self.assertEqual(parsed["games"], 4)
+            self.assertEqual((parsed["wins"], parsed["draws"], parsed["losses"]), (2, 1, 1))
+            self.assertAlmostEqual(parsed["score"], 0.625)
+            self.assertAlmostEqual(parsed["elo"], 88.74)
+            self.assertEqual(parsed["pentanomial"], [0, 0, 1, 1, 0])
+            self.assertEqual(parsed["games_sha256"], real_sha)
 
-            # Corrupt audit hash must fail closed
-            (tdp / "audit.json").write_text(json.dumps({"status": "PASS", "games_sha256": "mismatch"}), encoding="utf-8")
-            with self.assertRaises(RuntimeError):
+            # White-box option mismatch must fail closed
+            bad_opts_rep = json.loads(json.dumps(rep))
+            bad_opts_rep["cand_options"]["PolicyLmrMax"] = 500
+            (tdp / "report.json").write_text(json.dumps(bad_opts_rep), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "white-box option mismatch"):
                 mc.parse_arena_directory(tdp)
 
-    def test_html_report_escaping(self) -> None:
+            # Missing games.jsonl must fail closed even when JSON hashes match
+            (tdp / "report.json").write_text(json.dumps(rep), encoding="utf-8")
+            games_path.unlink()
+            with self.assertRaisesRegex(RuntimeError, "games.jsonl missing"):
+                mc.parse_arena_directory(tdp)
+
+    def test_html_report_escaping_and_na_contract_status(self) -> None:
         prof = {
             "label": "<script>alert(1)</script>",
             "weight": {"name": "x.bin.lz4", "sha256": "1" * 64, "unused_vq_total": 100, "policy_output_bias": 0.0},
@@ -301,6 +401,7 @@ class TestModelCheckup(unittest.TestCase):
                 },
                 "ply_bands": {},
             },
+            "contract_check": None,
             "whitebox_arena": {
                 "nodes": 50000,
                 "games": 200,
@@ -320,6 +421,8 @@ class TestModelCheckup(unittest.TestCase):
         self.assertNotIn("<script>alert(1)</script>", html_out)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_out)
         self.assertNotIn("Test </script> Title", html_out)
+        # Missing contract_check must render muted N/A, never green PASS
+        self.assertIn('<td class="muted">N/A</td>', html_out)
 
 
 if __name__ == "__main__":
