@@ -15,9 +15,8 @@ Covers all P0/P1 findings from Astra Rounds 1–3:
      fallback, rejects SHA256-mismatched swapped input shard, rejects per-shard length mismatch,
      `TeacherContentIndex` detects exact Policy conflict, D4 WLD conflict, missing row (`unverified > 0`),
      and accurately re-orients 90-deg rotated teacher policy.
-  5. build_oracle_bench.py & nnue_bench.py: duplicate Oracle ID rejection, mandatory `currentPlayer`,
-     occupied-move rejection, non-negative normalized KL (wr_kl, wld_kl_3class, pol_kl_with_other),
-     and per-row `nnue 1` enforcement.
+  5. build_oracle_bench.py & oracle_audit.py: duplicate Oracle ID rejection, mandatory `currentPlayer`,
+     occupied-move rejection, verified W/D/L simplex and drawrate source validation.
 """
 
 import importlib.util
@@ -48,7 +47,7 @@ ab_datagen = _load_module("momoku_ab_datagen", "datagen/momoku_ab_datagen.py")
 relabel_ab = _load_module("relabel_ab_to_npz", "datagen/relabel_ab_to_npz.py")
 blend_teacher = _load_module("blend_teacher_npz", "datagen/blend_teacher_npz.py")
 oracle_bench = _load_module("build_oracle_bench", "eval/build_oracle_bench.py")
-nnue_bench = _load_module("nnue_bench", "eval/nnue_bench.py")
+oracle_audit = _load_module("oracle_audit", "eval/oracle_audit.py")
 
 
 def _pack_board(own_grid: np.ndarray, opp_grid: np.ndarray) -> np.ndarray:
@@ -871,7 +870,7 @@ class TestTeacherCacheHardened(unittest.TestCase):
             )
 
 
-class TestOracleAndNnueBenchHardened(unittest.TestCase):
+class TestOracleBenchHardened(unittest.TestCase):
     def test_oracle_rejects_duplicate_ids_missing_stm_occupied_duplicate_and_empty_policy(self):
         # Restored coverage: load_unique_positions rejects duplicate IDs
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
@@ -920,77 +919,28 @@ class TestOracleAndNnueBenchHardened(unittest.TestCase):
                       ]}
             )
 
-    def test_nnue_bench_nonnegative_kl_and_strict_uci_validation(self):
-        # Astra Round 3 negative-KL counterexamples must now be strictly >= 0.0!
-        o_rows = [{
-            "oracle_wdl_stm": [0.99998, 0.00002, 0.0],
-            "oracle_mcts_policy": [["7,6", 0.5]],
-            "is_only_move": False,
-        }]
-        preds = [{
-            "cp": 500,
-            "wdl": (1.0, 0.0, 0.0),
-            "policy": [("7,6", 1.0)],
-        }]
-        res = nnue_bench.score_subset(o_rows, preds)
-        self.assertGreaterEqual(res["wr_kl"], 0.0)
-        self.assertGreaterEqual(res["wld_kl_3class"], 0.0)
-        self.assertGreaterEqual(res["pol_kl_with_other"], 0.0)
+    def test_oracle_audit_validates_wdl_and_drawrate_sources(self):
+        row = {
+            "id": "p1",
+            "bucket": "mid",
+            "oracle_wdl_stm": [0.4, 0.2, 0.4],
+            "draw_diag": {"source": "moveInfos_weighted_drawrate"},
+        }
+        other = dict(row, id="p2", oracle_wdl_stm=[1, 0, 0])
+        result = oracle_audit.require_valid([row, other])
+        self.assertEqual(result["buckets"]["mid"]["nonzero_draw"], 1)
 
-        with tempfile.NamedTemporaryFile(suffix=".bin.lz4", delete=False) as tf:
-            wpath = tf.name
-        try:
-            bad_cases = [
-                # 1. Second row falling back to nnue 0 MUST fail
-                (RuntimeError, (
-                    "info eval cp 10 wdl 500 200 300 nnue 1\n"
-                    "info policy nnue 1 7,6:500\n"
-                    "info eval cp 10 wdl 500 200 300 nnue 0\n"
-                    "info policy nnue 0 7,6:500\n"
-                ), [{"moves": ["7,7"]}, {"moves": ["7,8"]}]),
-                # 2. nnue 10 MUST NOT pass as nnue 1
-                (RuntimeError, (
-                    "info eval cp 10 wdl 500 200 300 nnue 10\n"
-                    "info policy nnue 10 7,6:500\n"
-                ), [{"moves": ["7,7"]}]),
-                # 3. Out-of-bounds policy coord, negative weight, empty policy, occupied move MUST fail
-                (ValueError, (
-                    "info eval cp 10 wdl 500 200 300 nnue 1\n"
-                    "info policy nnue 1 15,0:500\n"
-                ), [{"moves": ["7,7"]}]),
-                (ValueError, (
-                    "info eval cp 10 wdl 500 200 300 nnue 1\n"
-                    "info policy nnue 1 7,6:-5\n"
-                ), [{"moves": ["7,7"]}]),
-                (ValueError, (
-                    "info eval cp 10 wdl 500 200 300 nnue 1\n"
-                    "info policy nnue 1\n"
-                ), [{"moves": ["7,7"]}]),
-                (ValueError, (
-                    "info eval cp 10 wdl 500 200 300 nnue 1\n"
-                    "info policy nnue 1 7,7:500\n"
-                ), [{"moves": ["7,7"]}]),
-                # 4. Leading-zero occupied move ("07,7" vs "7,7"), pm > 1000, and garbage token MUST fail (closes Round 5 R5-06!)
-                (ValueError, (
-                    "info eval cp 10 wdl 500 200 300 nnue 1\n"
-                    "info policy nnue 1 7,7:1000\n"
-                ), [{"moves": ["07,7"]}]),
-                (ValueError, (
-                    "info eval cp 10 wdl 500 200 300 nnue 1\n"
-                    "info policy nnue 1 7,6:1001\n"
-                ), [{"moves": ["7,7"]}]),
-                (ValueError, (
-                    "info eval cp 10 wdl 500 200 300 nnue 1\n"
-                    "info policy nnue 1 7,6:500 garbage\n"
-                ), [{"moves": ["7,7"]}]),
-            ]
-            for exc_t, fake_stdout, pos_list in bad_cases:
-                with mock.patch.object(nnue_bench.subprocess, "run") as m_run:
-                    m_run.return_value = mock.Mock(stdout=fake_stdout)
-                    with self.assertRaises(exc_t):
-                        nnue_bench.probe_momoku_weight("momoku", wpath, pos_list)
-        finally:
-            os.unlink(wpath)
+        bad_row = dict(row, oracle_wdl_stm=[1, 0, 0])
+        bad_row.pop("draw_diag")
+        self.assertEqual(len(oracle_audit.audit([bad_row])["errors"]), 2)
+        with self.assertRaises(ValueError):
+            oracle_audit.require_valid([bad_row])
+
+        for wdl in ([0.4, 0.2], [1.1, 0, -0.1], [0.4, 0.3, 0.4], [float("nan"), 0, 0]):
+            with self.assertRaises(ValueError):
+                oracle_audit.audit([dict(row, oracle_wdl_stm=wdl)])
+        with self.assertRaises(ValueError):
+            oracle_audit.audit([row, row])
 
 
 if __name__ == "__main__":

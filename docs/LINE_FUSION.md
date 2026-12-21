@@ -109,9 +109,7 @@ the host scheduler when applicable.
 export PYTHONPATH="$PWD:$TRAINER"
 PY="$TRAINER/.venv/bin/python"
 CUDA_VISIBLE_DEVICES=-1 "$PY" tests/verify_line_table.py
-"$PY" -m training.models.mix9.bench_fused --data "$DATA" --ema "$EMA" --graph --out graph-fused.json
-"$PY" -m training.models.mix9.bench_fused --data "$DATA" --ema "$EMA" --graph --no-fused --out graph-only.json
-"$PY" -m training.models.mix9.bench_fused --data "$DATA" --ema "$EMA" --out fused-only.json
+"$PY" -m training.models.mix9 verify-parity --profile 5090
 for mode in 00 01 10 11; do
   MOMOKU_GRAPH_LINES=${mode:0:1} MOMOKU_FUSE_LINES=${mode:1:1} \
     "$PY" training/scripts/profile_mix9.py --trainer "$TRAINER" --config "$S1" \

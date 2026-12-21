@@ -63,10 +63,10 @@ Two-Stage Mix9s -> Mix9sVQ Training (python -m training.models.mix9 train, RTX 5
         │  ──► S2 Mix9sVQ (BS=8192, 40k, lr=1e-3 step, ema=0.9999, vq_ema=0.995, rot=false)
         │  ──► export.py model.bin.lz4 (+ model.sha256)
         ▼
-3-Tier Evaluation Funnel (eval/nnue_bench.py + Momoku verify-games)
-        │  L1: Search-independent Oracle benchmark (1,600 pos @ 1,600v, zero noise, 8-sym)
-        │  L2: Clock match 20+0.1 on stc_tune_256.json
-        │  L3: Held-out clock LTC 60+0.6 on ltc_validate_256.json
+3-Tier Evaluation Funnel (eval/model_checkup.py + Momoku verify-games)
+        │  Track 1: Weight anatomy + search-independent Oracle Value/Policy X-Ray
+        │  Track 2: Order-preserving 50k-node white-box AB arena (no scale-sensitive pruning)
+        │  Release gates: Clock STC 10+0.1 (stc_tune_256.json) -> Held-out LTC 60+0.6 (ltc_validate_256.json)
 ```
 
 ## Measurements
@@ -81,7 +81,7 @@ runs are historical references; current release decisions use real game clocks.
 - `AGENTS.md`: End-to-end stage-by-stage guide (Env / reusable cloud image → MCTS & AB datagen → Teacher labeling → Audited dataset build → Mix9 training & export).
 - `scripts/`:
   - `setup_env.sh`: Isolated `Python 3.12 + torch==2.14.0+cu132 + triton 3.8.0` installer (aligned with `vLLM main`, zero `pykeops` required) + C++ extension builder.
-  - `pipeline.sh`: Thin single-entry dispatcher for `env`, `doctor`, `katagomo-build`, `selfplay`, `ab-datagen`, `label-stream`, `relabel-ab`, `build-dataset`, `audit-dataset`, `parity`, and `train` (plus legacy `clean` / `unify`).
+  - `pipeline.sh`: Thin single-entry dispatcher for `env`, `doctor`, `katagomo-build`, `selfplay`, `ab-datagen`, `label-stream`, `relabel-ab`, `build-dataset`, `audit-dataset`, `profile-dataset`, `profile-diff`, `profile-check`, `profile-report`, `parity`, `train`, `checkup-model`, `compare-models`, and `model-report` (plus legacy `clean` / `unify`).
 - `docs/`:
   - [`GPU_OPT_PLAYBOOK.md`](docs/GPU_OPT_PLAYBOOK.md): Reusable RTX 5090 / 5090 D v2 `nsys` profiling, CUDA Graph, Triton fusion, and numerical parity playbook.
   - [`PITFALLS.md`](docs/PITFALLS.md): Verified hardware, CUDA, PyKeOps, VQ trainer, cross-paradigm data-label, and ops pitfalls.
@@ -92,6 +92,7 @@ runs are historical references; current release decisions use real game clocks.
   - `label_teacher_stream.py`: Persistent streaming `katago evalraw -stdio` 8-symmetry `b24` teacher labeler natively reading both MCTS `.npz` and AB `.jsonl.gz` shards (`~32k evals/s` on 1× RTX 5090).
   - `relabel_ab_to_npz.py`: Optional/legacy multi-GPU KataGomo `analysis` converter for AB `.jsonl.gz` → `.npz`.
   - `build_dataset.py`: Standalone audited dataset builder & reload-from-disk auditor (50/50 MCTS+AB, no global hard D4 dedup, uniform soft KD, dynamic AB value lambda, 8-sym holdout exclusion, SHA-256 `audit.json`).
+  - `dataset_profile.py`: 12-ply-band dataset telemetry profiler, diff/drift checker, YAML contract gate (`datagen/contracts/mix9_freestyle_gold.yaml`), and offline HTML report generator.
   - `unify_dataset.py`: Legacy D4-dedup harmonizer kept for reference/reproducibility.
 - `patches/`:
   - `katagomo-sm120-fastcuda.patch`: FlashKataGomo SM 12.0 `int8` + 170-SM `microB=85` wave-alignment + streaming `evalraw` optimizations (base: `hzyhhzy/KataGomo@4f4b7dad`). All Mix9/Mix9sVQ trainer changes live directly in `training/trainer/` with zero trainer patches.
@@ -105,8 +106,8 @@ runs are historical references; current release decisions use real game clocks.
   - `configs/`: Base templates `mix9s_f15_stage1.yaml` and `mix9svq_f15_stage2.yaml` (`value_td_level: 4`).
   - `scripts/`: `train_mix9svq.sh` (preflight → Stage 1 → verified S1 EMA handoff → Stage 2 → `.bin.lz4` export).
 - `eval/`:
-  - `build_oracle_bench.py`: Construct a frozen stratified Freestyle 15×15 benchmark set labeled with high-visit zero-noise KataGomo Oracle.
-  - `nnue_bench.py`: Search-independent L1 evaluator scoring any `.bin.lz4` weight directly through Momoku's `eval` + `policy` UCI commands.
+  - `build_oracle_bench.py`: Construct a frozen stratified Freestyle 15×15 benchmark set labeled with high-visit zero-noise KataGomo Oracle (validated via `eval/oracle_audit.py`).
+  - `model_checkup.py`: Standardized two-track Mix9sVQ checkup suite — Track 1 static `.bin.lz4` weight anatomy & Oracle Value/Policy X-Ray, Track 2 order-preserving 50k-node white-box AB arena, contract gate (`eval/contracts/mix9_model_checkup.yaml`), and offline HTML comparison reports.
 
 ## Upstream Credits & Licenses
 

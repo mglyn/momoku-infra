@@ -7,9 +7,6 @@ for **single-GPU NVIDIA RTX 5090 (32 GiB)** and **RTX 5090 D v2 (24 GiB)**
 hosts on Linux/WSL2. Legacy multi-GPU DDP and non-5090 GPU training recipes are
 no longer maintained.
 
-For quick experiments on the exported v7 incumbent, see the
-[fixed-feature training and head isolation checks](../../../docs/MIX9_FIXED.md).
-
 ## Why `BS=4096 + graph-fused + GPU line_encoding + Flash-VQ + reduce-overhead` Is Enforced
 
 Nsight Systems (`nsys`) and `cProfile` profiling on RTX 5090 / 5090 D v2 (`torch==2.14.0+cu132`) revealed six compounding bottlenecks that are now eliminated end-to-end:
