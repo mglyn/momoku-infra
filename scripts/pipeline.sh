@@ -92,6 +92,15 @@ Stage 3 — Mix9s -> Mix9sVQ Training & Export (RTX 5090 / RTX 5090 D v2)
       On shared canhazgpu hosts (e.g. 5090dv2), wrap with:
         gpu run -g 1 -n mix9-run -- bash scripts/pipeline.sh train 5090dv2 <data> <out> full
 
+Stage 4 — Model Checkup (Track 1 Offline Oracle X-Ray + Track 2 White-Box AB Arena)
+  checkup-model --weight <model.bin.lz4> --engine <momoku> --oracle <oracle.jsonl> --output <dir> [extra args...]
+      Run Track 1 (weight anatomy + Oracle Value/Policy X-Ray) and optional Track 2
+      (--with-arena --nodes 50000 order-preserving white-box AB arena) via eval/model_checkup.py.
+  compare-models --ref <label=ref.bin.lz4> --candidates <c1> [c2 ...] --engine <momoku> --oracle <oracle.jsonl> --output <dir> [extra args...]
+      Batch-compare a reference model against 1+ candidates and emit model_checkup_report.html.
+  model-report <profile1.json> [profile2.json ...] --out <report.html> [--contract <contract.yaml>]
+      Render an offline HTML comparison report from existing model_profile.json files.
+
 Full guide: AGENTS.md
 EOF
 }
@@ -282,6 +291,24 @@ PY
       --mode "$MODE" \
       --require-parity \
       "$@"
+    ;;
+
+  checkup-model)
+    PY="$(resolve_python)"
+    exec env PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:${PYTHONPATH}}" \
+      "$PY" "$REPO_ROOT/eval/model_checkup.py" checkup "$@"
+    ;;
+
+  compare-models)
+    PY="$(resolve_python)"
+    exec env PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:${PYTHONPATH}}" \
+      "$PY" "$REPO_ROOT/eval/model_checkup.py" compare "$@"
+    ;;
+
+  model-report)
+    PY="$(resolve_python)"
+    exec env PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:${PYTHONPATH}}" \
+      "$PY" "$REPO_ROOT/eval/model_checkup.py" report "$@"
     ;;
 
   *)

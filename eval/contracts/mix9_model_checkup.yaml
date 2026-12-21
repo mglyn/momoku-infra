@@ -1,0 +1,62 @@
+schema_version: 1
+name: mix9_model_checkup
+description: >
+  Standardized Mix9sVQ 15x15 Freestyle NNUE model checkup contract (Track 1 offline
+  anatomy + Oracle Value/Policy X-Ray; Track 2 order-preserving white-box AB arena).
+  Designed to catch silent VQ collapse, classical-eval fallback, policy blind spots,
+  and search-parameter gauge/scale drift before spending real-clock cloud compute.
+
+rules:
+  # --- Hard Integrity & Functional Invariants ---
+  - metric: oracle.nnue_active_frac
+    min: 1.0
+    max: 1.0
+    severity: error
+    description: Every Oracle evaluation line must report nnue=1 (zero silent classical fallback).
+  - metric: weight.unused_vq_total
+    max: 40000
+    severity: error
+    description: Fail if more than 40k/131k (>30%) VQ codebook entries collapsed to unused.
+  - metric: oracle.value.spearman_v
+    min: 0.600
+    severity: error
+    description: Scale-invariant Value rank correlation floor on frozen Oracle benchmark.
+  - metric: oracle.policy.top1_acc
+    min: 0.450
+    severity: error
+    description: Minimum Policy top-1 accuracy against high-visit MCTS Oracle.
+  - metric: oracle.policy.top3_acc
+    min: 0.700
+    severity: error
+    description: Minimum Policy top-3 recall (drives alpha-beta move ordering & cutoffs).
+  - metric: oracle.policy.only_move_top1_acc
+    min: 0.580
+    severity: error
+    description: Forced / only-move top-1 accuracy floor (prevents immediate tactical blunders).
+  - metric: oracle.policy.only_move_miss_gt3_frac
+    max: 0.180
+    severity: error
+    description: Cap forced-move blind-spot rate (oracle top-1 ranked outside model top-3).
+
+  # --- Calibration, Sharpness & Search-Coupling Drift Guardrails (Warn) ---
+  - metric: weight.unused_vq_total
+    max: 28000
+    severity: warn
+    description: Warn if VQ codebook dead entries exceed 28k/131k (official baseline is ~25.6k).
+  - metric: oracle.value.cp_median_abs
+    min: 90.0
+    max: 140.0
+    severity: warn
+    description: >
+      Warn when median |cp| drifts far from official Mix9sVQ scale (~107 cp).
+      Outside [90, 140], Momoku's default NNUEValueScale/Aspiration/Futility/Razor
+      will distort search depth unless NNUEValueScale is calibrated.
+  - metric: oracle.policy.mean_entropy
+    min: 1.55
+    max: 1.98
+    severity: warn
+    description: Warn if Policy entropy becomes overly flat or overly collapsed.
+  - metric: oracle.policy.miss_gt5_frac
+    max: 0.170
+    severity: warn
+    description: Warn if >17% of Oracle best moves fall outside NNUE top-5.
