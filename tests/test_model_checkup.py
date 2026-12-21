@@ -163,7 +163,7 @@ class TestModelCheckup(unittest.TestCase):
                     "info eval cp -220 wdl 100 200 700 nnue 1",
                     "info policy nnue 1 1,5:800 3,5:200",
                     "info eval cp 110 wdl 550 300 150 nnue 1",
-                    "info policy nnue 1 7,7:400 7,8:300 8,7:150 8,8:100 1,7:50",
+                    "info policy nnue 1 7,7:400 7,9:300 9,7:150 9,9:100 1,7:50",
                 ]
             )
             fake_proc = subprocess.CompletedProcess(args=[str(eng)], returncode=0, stdout=fake_stdout, stderr="")
@@ -217,6 +217,11 @@ class TestModelCheckup(unittest.TestCase):
             mc._validate_unique_compare_slugs(
                 ("OFFICIAL", Path("off.bin.lz4")),
                 [("model.bin", Path("run_e1/model.bin.lz4")), ("model.bin", Path("run_e2/model.bin.lz4"))],
+            )
+        with self.assertRaisesRegex(ValueError, "Duplicate output slug"):
+            mc._validate_unique_compare_slugs(
+                ("OFFICIAL", Path("off.bin.lz4")),
+                [("E1_gold", Path("run_e1/model.bin.lz4")), ("e1_gold", Path("run_e2/model.bin.lz4"))],
             )
         ok = mc._validate_unique_compare_slugs(
             ("OFFICIAL", Path("off.bin.lz4")),
@@ -331,8 +336,9 @@ class TestModelCheckup(unittest.TestCase):
             games_path.write_text(json.dumps(p1) + "\n" + json.dumps(p2) + "\n", encoding="utf-8")
             real_sha = hashlib.sha256(games_path.read_bytes()).hexdigest()
 
+            # Match real momoku_tune.py parse_kv_options() string serialization for CLI --base-opt/--cand-opt
             opts = {"Threads": 1, "Hash": 32, "NNUEFile": "/w/off.bin.lz4"}
-            opts.update(dict(mc.WHITEBOX_UCI_OPTIONS))
+            opts.update({k: str(v) for k, v in mc.WHITEBOX_UCI_OPTIONS})
             c_opts = dict(opts, NNUEFile="/w/cand.bin.lz4")
 
             # Real momoku-sprt-match-v3 schema (stats nested inside report["sprt"])
@@ -371,12 +377,31 @@ class TestModelCheckup(unittest.TestCase):
             self.assertEqual(parsed["pentanomial"], [0, 0, 1, 1, 0])
             self.assertEqual(parsed["games_sha256"], real_sha)
 
-            # White-box option mismatch must fail closed
+            # White-box option mismatch (both wrong string and invalid non-int) must fail closed
             bad_opts_rep = json.loads(json.dumps(rep))
-            bad_opts_rep["cand_options"]["PolicyLmrMax"] = 500
+            bad_opts_rep["cand_options"]["PolicyLmrMax"] = "500"
             (tdp / "report.json").write_text(json.dumps(bad_opts_rep), encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "white-box option mismatch"):
                 mc.parse_arena_directory(tdp)
+
+            bad_opts_rep["cand_options"]["PolicyLmrMax"] = "invalid"
+            (tdp / "report.json").write_text(json.dumps(bad_opts_rep), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "white-box option mismatch"):
+                mc.parse_arena_directory(tdp)
+
+            # Symlink arena directory must be rejected before rmtree
+            with mock.patch("pathlib.Path.is_symlink", return_value=True):
+                with self.assertRaisesRegex(ValueError, "Refusing to overwrite symlink"):
+                    mc.run_whitebox_arena(
+                        momoku_repo=tdp,
+                        engine_path=tdp / "eng",
+                        base_weight=tdp / "b.bin.lz4",
+                        cand_weight=tdp / "c.bin.lz4",
+                        openings_path=tdp / "o.json",
+                        output_dir=tdp / "link_arena",
+                        workers=1,
+                        overwrite=True,
+                    )
 
             # Missing games.jsonl must fail closed even when JSON hashes match
             (tdp / "report.json").write_text(json.dumps(rep), encoding="utf-8")

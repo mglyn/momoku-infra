@@ -765,6 +765,19 @@ def build_whitebox_match_command(
     return cmd
 
 
+def _parse_int_option(val: Any) -> int | None:
+    """Normalize harness UCI int option (int or base-10 int string, rejecting bool/invalid)."""
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if s and (s.isdigit() or (s[0] in "+-" and s[1:].isdigit())):
+            return int(s)
+    return None
+
+
 def parse_arena_directory(match_dir: Path, *, require_whitebox_options: bool = True) -> dict[str, Any]:
     """Verify audit & games.jsonl SHA-256 integrity, options, and extract Track 2 summary."""
     match_dir = Path(match_dir).resolve()
@@ -788,14 +801,16 @@ def parse_arena_directory(match_dir: Path, *, require_whitebox_options: bool = T
     cand_opts = report.get("cand_options") or {}
     observed_wb: dict[str, dict[str, Any]] = {"base": {}, "cand": {}}
     for k, expected_v in WHITEBOX_UCI_OPTIONS:
-        bv = base_opts.get(k)
-        cv = cand_opts.get(k)
-        observed_wb["base"][k] = bv
-        observed_wb["cand"][k] = cv
+        bv_raw = base_opts.get(k)
+        cv_raw = cand_opts.get(k)
+        bv = _parse_int_option(bv_raw)
+        cv = _parse_int_option(cv_raw)
+        observed_wb["base"][k] = bv if bv is not None else bv_raw
+        observed_wb["cand"][k] = cv if cv is not None else cv_raw
         if require_whitebox_options and (bv != expected_v or cv != expected_v):
             raise RuntimeError(
                 f"Arena white-box option mismatch for {k} in {match_dir}: "
-                f"expected={expected_v}, base={bv!r}, cand={cv!r}"
+                f"expected={expected_v}, base={bv_raw!r}, cand={cv_raw!r}"
             )
 
     cand_depths: list[int] = []
@@ -897,7 +912,12 @@ def run_whitebox_arena(
     """Track 2: Run order-preserving white-box AB match (fixed nodes, pruning thresholds off)."""
     safe_workers = _resolve_safe_workers(workers)
     repo_r = Path(momoku_repo).resolve()
-    output_dir = Path(output_dir).resolve()
+    out_raw = Path(output_dir)
+    if out_raw.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(out_raw)):
+        raise ValueError(f"Refusing to overwrite symlink/junction arena directory: {out_raw}")
+    output_dir = out_raw.parent.resolve() / out_raw.name
+    if output_dir.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(output_dir)):
+        raise ValueError(f"Refusing to overwrite symlink/junction arena directory: {output_dir}")
     if output_dir.exists():
         if not overwrite:
             raise FileExistsError(f"Arena output directory already exists: {output_dir} (pass --overwrite)")
@@ -1353,17 +1373,18 @@ def _validate_unique_compare_slugs(
     ref_spec: tuple[str, Path],
     cand_specs: list[tuple[str, Path]],
 ) -> list[tuple[str, Path, str]]:
-    """Validate that reference and all candidate labels map to distinct output slugs."""
+    """Validate that reference and all candidate labels map to case-insensitively distinct slugs."""
     seen: dict[str, str] = {}
     resolved: list[tuple[str, Path, str]] = []
     for role, (lbl, path) in [("ref", ref_spec), *[("candidate", c) for c in cand_specs]]:
         slug = _safe_slug(lbl)
-        if slug in seen:
+        key = slug.casefold()
+        if key in seen:
             raise ValueError(
-                f"Duplicate output slug {slug!r} for {role} ({lbl!r} -> {path}) conflicts with {seen[slug]!r}. "
+                f"Duplicate output slug {slug!r} for {role} ({lbl!r} -> {path}) conflicts with {seen[key]!r}. "
                 f"Pass explicit unique labels using 'label=path' (e.g., E1=/path/to/model.bin.lz4)."
             )
-        seen[slug] = f"{role} ({lbl!r} -> {path})"
+        seen[key] = f"{role} ({lbl!r} -> {path})"
         resolved.append((lbl, path, slug))
     return resolved
 
