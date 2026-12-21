@@ -198,7 +198,9 @@ Never judge data or target-label changes by training/validation loss on modified
 ```bash
 # Compare one or more candidate .bin.lz4 weights against Official (or previous best):
 #   Track 1: Weight anatomy (dead VQ codes, policy bias) + frozen 1,600v MCTS Oracle Value/Policy X-Ray
+#            (pass optional --raw-logit-probe <bin> for raw-logit Policy-LMR calibration advice)
 #   Track 2: Order-preserving 50,000-node white-box AB arena (PolicyLmr/Razor/Futility disabled)
+#            Use stc_tune_256.json during iterative screening so ltc_validate_256.json stays strictly held-out!
 bash scripts/pipeline.sh compare-models \
   --ref OFFICIAL=/path/to/official_mix9.bin.lz4 \
   --candidates cand=/path/to/run_full/model.bin.lz4 \
@@ -206,7 +208,7 @@ bash scripts/pipeline.sh compare-models \
   --oracle /path/to/oracle_bench_1600.jsonl \
   --with-arena \
   --momoku-repo /path/to/momoku \
-  --openings /path/to/momoku/bench/openings/ltc_validate_256.json \
+  --openings /path/to/momoku/bench/openings/stc_tune_256.json \
   --nodes 50000 --pairs 100 --workers 12 \
   --output /path/to/checkup_out
 ```

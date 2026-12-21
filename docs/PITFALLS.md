@@ -39,7 +39,7 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
 
 ### 2.2 `step(2k, ×0.9)` Leaves Stage 2 Un-Annealed (`1.22e-4` Final LR, 2× Dead VQ Codes)
 - **Symptom**: Running Stage 2 `40k` steps with `step(2000, ×0.9)` terminates at `LR = 0.001 × 0.9^20 = 1.22e-4` (`12.2%` of initial LR), leaving `~12,000` dead VQ codebook entries and costing **`-32 Elo`** @ 50k white-box vs `cosine`.
-- **Solution**: Use `lr_scheduler_type: cosine` (cools smoothly to `0`, cutting dead VQ codes from `11,987 → 6,070` and lifting both midgame Value and Policy).
+- **Solution**: Pass `--lr-scheduler cosine` (`lr_scheduler_type: cosine`), which cools smoothly to the trainer default `eta_min = 1e-5`, cutting dead VQ codes from `11,987 → 6,070` and lifting both midgame Value and Policy.
 
 ### 2.3 Stage 2 `rotation_trick: true` at `BS=8192` Loses Elo & Triggers Graph Recompilation
 - **Symptom**: Enabling `rotation_trick: true` at `BS=8192` degrades strength (`-11.1` H2H / `-16.7` vs Official) and triggers Inductor `rotate_to` recompilation limits under `FullStepGraph`.
@@ -60,7 +60,7 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
 
 ### 2.7 Zero-PyKeOps Requirement & Dataset Loader Constraints
 - **PyKeOps removed**: The in-repo trainer uses SM80+ CUDA PTX `Flash-VQ` with chunked Triton VQ fallback (zero `pykeops` / `g++` dependency).
-- **`gpu_katago_tensor` / `batched_katago_numpy`**: Both require **`num_worker: 0`** and reject duplicate `file_sha256` across `train_datas`. For `batched_katago_numpy` on `<64 GiB` RAM hosts, keep `decoded_cache_bytes` + worker overhead `< 0.50 × MemAvailable` (prefer GPU-resident `gpu_katago_tensor` on 24–32 GiB GPUs).
+- **`gpu_katago_tensor` / `batched_katago_numpy`**: Both require **`num_worker: 0`**. Avoid listing duplicate shard directories/copies in `train_datas` (the default `gpu_katago_tensor` loader iterates listed shards without content-hash deduplication, so duplicates silently alter source mix ratios). For `batched_katago_numpy` on `<64 GiB` RAM hosts, keep `decoded_cache_bytes` + worker overhead `< 0.50 × MemAvailable` (prefer GPU-resident `gpu_katago_tensor` on 24–32 GiB GPUs).
 - **VQ `kmeans_init` metric schema transition**: Handled natively in `training/trainer/trainer/base.py` (no external patches).
 
 ---
@@ -72,7 +72,7 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
 - **Root causes**:
   1. `momoku/src/move.cpp` feeds **un-centered raw `nnueLogits`** directly into `PolicyLmr` (`rPly = clamp(3.42 + r2d - 0.252 * raw_logit)`). Because softmax is shift-invariant, trained weights drift freely in `policy_output_bias` (`-2.4` to `+0.2` vs Official `+3.74`), shifting LMR depth by `0.5+` ply unrelated to policy accuracy.
   2. Momoku's `NNUEValueScale`, `Aspiration`, `Razor`, and `Futility` assume Official's `|cp|` median (`107 cp`); models with sharper `|cp|` (e.g., `167.5 cp`) trigger excessive pruning/re-searches.
-- **Solution**: Always run **`eval/model_checkup.py`** (PR #28): Track 1 frozen `1,600v` Oracle Value/Policy/Raw-Logit X-Ray + Track 2 **50,000-node white-box AB arena** (`PolicyLmrMax=0, RazorMaxDepth=0, FutilityMaxDepth=0, AspirationMinDepth=16, AspirationDeltaBase=200`). Calibrate Momoku search options only after matching Official in Track 2.
+- **Solution**: Always run **`eval/model_checkup.py`** (PR #28): Track 1 frozen `1,600v` Oracle Value/Policy X-Ray (plus optional Raw-Logit Policy-LMR calibration when passing `--raw-logit-probe <bin>`) + Track 2 **50,000-node white-box AB arena** (`PolicyLmrMax=0, RazorMaxDepth=0, FutilityMaxDepth=0, AspirationMinDepth=16, AspirationDeltaBase=200`). Calibrate Momoku search options only after matching Official in Track 2.
 
 ### 3.2 The "Target-Smoothing Loss Mirage" Trap
 - **Symptom**: Mixing smooth 0-visit `b24` targets into sharp search labels slashes training/validation KL loss, making a change look strictly better on internal loss curves while hurting real gameplay.
@@ -82,12 +82,12 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
 - **Symptom**: Blending `0.75 * b24_0v (EntH=1.62) + 0.25 * mcts_400v (EntH=1.16)` creates a convex mixture with **`mean_EntH = 1.704`** (`+0.54` NATs flatter than MCTS), locking every trained Mix9sVQ at `EntH = 1.88–1.96` (vs Official `1.761`).
 - **Two distinct levers**:
   - **Temperature sharpening (`T = 0.65`)** fixes entropy (`1.88 → 1.74`), `MCTS CE` (`1.706 → 1.690`), `Top-5` (`84.3% → 85.5%`), `Only-Move` (`62.9% → 63.8%`), and gains `+22.6 Elo` H2H — **but cannot fix move rank order** because $p^{1/T}$ is strictly monotonic (`Top-3` stays flat at `75.12%`).
-  - **Pure MCTS Policy (`mcts_pol_kd_alpha = 0.0`)** breaks midgame/endgame `Top-3` (`76.75%`), `Top-5` (`86.62%`), and `CE` (`1.6819`) past Official, **but exposes `ply 0–12` opening Dirichlet/temperature noise** (`0–12 Top-1: 52.4% → 49.4%`). Decouple `0–12` opening handling from midgame (`13+`) policy targets rather than applying a single blind alpha across all plies.
+  - **Pure MCTS Policy (`mcts_pol_kd = 0.0`, experimental decoupled builder)** breaks midgame/endgame `Top-3` (`76.75%`), `Top-5` (`86.62%`), and `CE` (`1.6819`) past Official, **but exposes `ply 0–12` opening Dirichlet/temperature noise** (`0–12 Top-1: 52.4% → 49.4%`). Decouple `0–12` opening handling from midgame (`13+`) policy targets rather than applying a single blind alpha across all plies. *(Note: production `datagen/build_dataset.py` currently exposes only unified `kd_alpha`; decoupled Value/Policy KD and policy temperature knobs are experimental recipes pending promotion.)*
 
 ### 3.4 Removing 8-Sym `b24` Value Denoising from MCTS Hurts Both Oracle Value & White-Box Elo
-- **Symptom**: Dropping `mcts_val_kd_alpha` from `0.75 → 0.0` (`exp_p3b_purevp` vs `exp_p3a_purepol`) regressed every Oracle Value band (`Sp_all -0.0146`, `Sp 13-30 -0.0178`, `Sp 31-45 -0.0250`) and lost **`-36.9 Elo`** vs Official (`-15.7` H2H).
+- **Symptom**: Dropping MCTS Value KD alpha from `0.75 → 0.0` (`exp_p3b_purevp` vs `exp_p3a_purepol`, experimental decoupled builder) regressed every Oracle Value band (`Sp_all -0.0146`, `Sp 13-30 -0.0178`, `Sp 31-45 -0.0250`) and lost **`-36.9 Elo`** vs Official (`-15.7` H2H).
 - **Root cause**: Selfplay MCTS `td=4` runs 1 symmetry under Dirichlet exploration noise and `cheapSearchProb=0.75`; 8-symmetry `b24` removes rotation/exploration variance.
-- **Solution**: Keep `mcts_val_kd_alpha = 0.75` (do not set MCTS Value KD to `0.0`).
+- **Solution**: Keep MCTS Value KD at `0.75` (do not set MCTS Value KD to `0.0`).
 
 ### 3.5 `value_td_level: 0` Throws Away Soft Search Value
 - **Symptom**: `raw_npz.py` defaults to `value_td_level = 0` (`90.2%` hard `{0, 1}` game outcomes), yielding `-360.9 Elo` vs Official.
