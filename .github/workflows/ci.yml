@@ -35,7 +35,10 @@ jobs:
           CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD" python -m unittest tests/test_datagen_defaults.py -v
       - name: Run Standalone Dataset Builder & Reload-From-Disk Audit tests
         run: |
-          CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD:$PWD/datagen:$PWD/katagomo/scripts" python -m unittest tests/test_build_dataset.py -v
+          CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD:$PWD/datagen:$PWD/katagomo/scripts" python -m unittest tests/test_build_dataset.py tests/test_dataset_profile.py -v
+      - name: Run NNUE Model Checkup (Track 1 & Track 2) tests
+        run: |
+          CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD" python -m unittest tests/test_model_checkup.py -v
       - name: Run Unified Dataset Cleaning & Harmonization tests
         run: |
           CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD:$PWD/training/trainer" python -m unittest tests/test_unify_dataset.py -v
