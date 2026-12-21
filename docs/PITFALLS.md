@@ -109,7 +109,7 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
   2. Momoku's `PolicyLmrBias=486 / PolicyLmrScale=252 / PolicyLmrMax=500` and `NNUEValueScale` are SPSA-fitted specifically to official `Mix9sVQ`'s logit distribution.
 - **Solution**:
   1. Prune low-visit policy noise tails and test mild sharpening (`T ∈ {0.85, 1.0}`) in `clean_npz.py`.
-  2. Always evaluate new weights on **L1 search-independent Oracle benchmark (`eval/nnue_bench.py`)** before judging by Momoku's frozen `Mix9` search parameters.
+  2. Always evaluate new weights on **Track 1 search-independent Oracle X-Ray (`eval/model_checkup.py`, superseding legacy `nnue_bench.py`)** before judging by Momoku's frozen `Mix9` search parameters.
 
 ### 3.4 KataGomo `selfplay` Rejects `allowResignation = true` When Recording Full Data
 - **Symptom**: `ERROR: game loop thread failed: Recording full data currently incompatible with resignation`.

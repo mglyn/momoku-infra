@@ -42,6 +42,9 @@ jobs:
       - name: Run Unified Dataset Cleaning & Harmonization tests
         run: |
           CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD:$PWD/training/trainer" python -m unittest tests/test_unify_dataset.py -v
+      - name: Run Data Pipeline, Oracle Audit, & Profiler tests
+        run: |
+          CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD:$PWD/datagen:$PWD/katagomo/scripts" python -m unittest tests/test_data_pipeline_fixes.py tests/test_profile_mix9.py -v
       - name: Run KataGomo streaming evalraw, MCTS NNEvaluator, U8 spatial H2D, & fused RMSNorm tests
         run: |
           CUDA_VISIBLE_DEVICES=-1 PYTHONPATH="$PWD" python -m unittest tests/test_evalraw_streaming.py tests/test_mcts_nneval_opt.py tests/test_u8_spatial_h2d.py tests/test_fused_rmsnorm_opt.py -v
