@@ -2725,7 +2725,12 @@ def main(argv: list[str] | None = None) -> int:
     bp.add_argument("--mcts-val-kd-alpha", type=float, default=None, help="Decoupled MCTS value KD alpha (default: inherit kd_alpha)")
     bp.add_argument("--mcts-pol-kd-alpha", type=float, default=None, help="Decoupled MCTS policy KD alpha (default: inherit kd_alpha)")
     bp.add_argument("--mcts-pol-early-max-ply", type=int, default=None, help="Inclusive ply cutoff for phase-split MCTS policy (default: disabled)")
-    bp.add_argument("--mcts-pol-kd-alpha-early", type=float, default=None, help="MCTS policy KD alpha for ply <= mcts_pol_early_max_ply")
+    bp.add_argument(
+        "--mcts-pol-kd-alpha-early",
+        type=float,
+        default=None,
+        help="MCTS policy KD alpha for ply <= mcts_pol_early_max_ply (default: inherit global kd_alpha, not mcts_pol_kd_alpha)",
+    )
     bp.add_argument("--mcts-pol-early-temp", type=float, default=None, help="MCTS policy temperature for ply <= mcts_pol_early_max_ply (default: 1.0)")
     bp.add_argument("--mcts-pol-late-temp", type=float, default=None, help="MCTS policy temperature for ply > mcts_pol_early_max_ply (or all MCTS rows)")
     bp.add_argument("--ab-val-kd-alpha", type=float, default=None, help="Decoupled AB value KD alpha (default: inherit kd_alpha)")
