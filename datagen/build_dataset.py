@@ -348,6 +348,44 @@ def _build_ply_keep_table(base_prob: float, by_band: Mapping[str, float]) -> np.
     return tbl
 
 
+def _strict_optional_real(
+    key: str,
+    val: Any,
+    *,
+    lo: float = 0.0,
+    hi: float = 1.0,
+    strict_lo: bool = False,
+    strict_hi: bool = False,
+) -> float | None:
+    if val is None:
+        return None
+    return _strict_real_value(key, val, lo=lo, hi=hi, strict_lo=strict_lo, strict_hi=strict_hi)
+
+
+def _strict_optional_int(key: str, val: Any, *, lo: int, hi: int) -> int | None:
+    if val is None:
+        return None
+    if type(val) is not int:
+        raise ValueError(f"Config key {key!r} must be an integer, got {type(val).__name__} ({val!r}).")
+    if not (lo <= val <= hi):
+        raise ValueError(f"Config key {key!r} must be in [{lo}, {hi}], got {val}.")
+    return val
+
+
+def _apply_policy_temperature(pol: np.ndarray, temp: float) -> np.ndarray:
+    """Apply monotonic power scaling q_i = p_i^(1/T) / sum_j p_j^(1/T) without underflow."""
+    if temp == 1.0:
+        return pol
+    p64 = np.maximum(pol.astype(np.float64, copy=False), 0.0)
+    row_max = p64.max(axis=1, keepdims=True)
+    has_mass = row_max > 0.0
+    scaled = np.where(has_mass, p64 / np.where(has_mass, row_max, 1.0), 0.0)
+    powered = np.where(scaled > 0.0, np.power(scaled, 1.0 / float(temp)), 0.0)
+    ps = powered.sum(axis=1, keepdims=True)
+    out = np.where(ps > 0.0, powered / np.where(ps > 0.0, ps, 1.0), p64)
+    return out.astype(np.float32)
+
+
 @dataclass
 class TeacherSourceSpec:
     name: str
@@ -400,6 +438,15 @@ class DatasetBuildConfig:
     max_ply_ge95_frac: float | None = None
     max_draw_cap_ge80_frac: float | None = None
     kd_alpha: float = 0.75
+    mcts_val_kd_alpha: float | None = None
+    mcts_pol_kd_alpha: float | None = None
+    mcts_pol_early_max_ply: int | None = None
+    mcts_pol_kd_alpha_early: float | None = None
+    mcts_pol_early_temp: float = 1.0
+    mcts_pol_late_temp: float = 1.0
+    ab_val_kd_alpha: float | None = None
+    ab_wm_kd_alpha: float | None = None
+    ab_policy_temp: float = 1.0
     ab_cp_temp: float = 200.0
     ab_mate_thresh: int = 20000
     ab_bd_policy: str = "strict_empty"
@@ -816,8 +863,35 @@ def validate_build_config(cfg: DatasetBuildConfig) -> None:
         )
     if not math.isclose(cfg.ply_lt55_frac + cfg.ply_ge55_frac, 1.0, rel_tol=0.0, abs_tol=1e-6):
         raise ValueError("ply_lt55_frac + ply_ge55_frac must sum to 1.0")
-    if not (0.0 <= cfg.kd_alpha <= 1.0):
-        raise ValueError(f"kd_alpha must be in [0, 1], got {cfg.kd_alpha}")
+    cfg.kd_alpha = _strict_real_value("kd_alpha", cfg.kd_alpha, lo=0.0, hi=1.0)
+    cfg.mcts_val_kd_alpha = _strict_optional_real("mcts_val_kd_alpha", cfg.mcts_val_kd_alpha, lo=0.0, hi=1.0)
+    cfg.mcts_pol_kd_alpha = _strict_optional_real("mcts_pol_kd_alpha", cfg.mcts_pol_kd_alpha, lo=0.0, hi=1.0)
+    cfg.mcts_pol_early_max_ply = _strict_optional_int(
+        "mcts_pol_early_max_ply", cfg.mcts_pol_early_max_ply, lo=0, hi=HW - 1
+    )
+    cfg.mcts_pol_kd_alpha_early = _strict_optional_real(
+        "mcts_pol_kd_alpha_early", cfg.mcts_pol_kd_alpha_early, lo=0.0, hi=1.0
+    )
+    cfg.mcts_pol_early_temp = _strict_real_value(
+        "mcts_pol_early_temp", cfg.mcts_pol_early_temp, lo=0.0, hi=float("inf"), strict_lo=True, strict_hi=True
+    )
+    cfg.mcts_pol_late_temp = _strict_real_value(
+        "mcts_pol_late_temp", cfg.mcts_pol_late_temp, lo=0.0, hi=float("inf"), strict_lo=True, strict_hi=True
+    )
+    if cfg.mcts_pol_early_max_ply is None:
+        if cfg.mcts_pol_kd_alpha_early is not None:
+            raise ValueError(
+                "mcts_pol_kd_alpha_early requires mcts_pol_early_max_ply to be set (refusing silent no-op)."
+            )
+        if cfg.mcts_pol_early_temp != 1.0:
+            raise ValueError(
+                "mcts_pol_early_temp != 1.0 requires mcts_pol_early_max_ply to be set (refusing silent no-op)."
+            )
+    cfg.ab_val_kd_alpha = _strict_optional_real("ab_val_kd_alpha", cfg.ab_val_kd_alpha, lo=0.0, hi=1.0)
+    cfg.ab_wm_kd_alpha = _strict_optional_real("ab_wm_kd_alpha", cfg.ab_wm_kd_alpha, lo=0.0, hi=1.0)
+    cfg.ab_policy_temp = _strict_real_value(
+        "ab_policy_temp", cfg.ab_policy_temp, lo=0.0, hi=float("inf"), strict_lo=True, strict_hi=True
+    )
     if cfg.ab_cp_temp <= 0.0:
         raise ValueError(f"ab_cp_temp must be > 0, got {cfg.ab_cp_temp}")
     if cfg.ab_mate_thresh <= 0:
@@ -1701,11 +1775,28 @@ def _phase3_and_4_blend_and_write(
                         ti = t_idx[sl]
                         bw = tea_wld[ti]
                         mw = m_arr["wld"][sl]
-                        wld = cfg.kd_alpha * bw + (1.0 - cfg.kd_alpha) * mw
+                        mcts_val_alpha = cfg.kd_alpha if cfg.mcts_val_kd_alpha is None else cfg.mcts_val_kd_alpha
+                        mcts_pol_alpha = cfg.kd_alpha if cfg.mcts_pol_kd_alpha is None else cfg.mcts_pol_kd_alpha
+                        wld = mcts_val_alpha * bw + (1.0 - mcts_val_alpha) * mw
                         wld /= np.maximum(wld.sum(axis=1, keepdims=True), 1e-12)
                         bp = tea_pol[ti].astype(np.float32) * (1.0 / POL_SCALE)
                         mp = m_arr["pol_u16"][sl].astype(np.float32) * (1.0 / POL_SCALE)
-                        pol = cfg.kd_alpha * bp + (1.0 - cfg.kd_alpha) * mp
+                        if cfg.mcts_pol_early_max_ply is not None:
+                            early_mask = (m_arr["ply"][sl] <= cfg.mcts_pol_early_max_ply)[:, None]
+                            early_alpha = (
+                                cfg.kd_alpha if cfg.mcts_pol_kd_alpha_early is None else cfg.mcts_pol_kd_alpha_early
+                            )
+                            pol_early = _apply_policy_temperature(
+                                early_alpha * bp + (1.0 - early_alpha) * mp, cfg.mcts_pol_early_temp
+                            )
+                            pol_late = _apply_policy_temperature(
+                                mcts_pol_alpha * bp + (1.0 - mcts_pol_alpha) * mp, cfg.mcts_pol_late_temp
+                            )
+                            pol = np.where(early_mask, pol_early, pol_late)
+                        else:
+                            pol = _apply_policy_temperature(
+                                mcts_pol_alpha * bp + (1.0 - mcts_pol_alpha) * mp, cfg.mcts_pol_late_temp
+                            )
                         keep = emit_rows(m_arr["board"][sl], m_arr["stm"][sl], m_arr["ply"][sl], 0, m_arr["src_id"][sl], wld, pol)
                         kept_sl = sl[keep]
                         if len(kept_sl) > 0:
@@ -1744,15 +1835,18 @@ def _phase3_and_4_blend_and_write(
                         ti = t_idx[sl]
                         bw = tea_wld[ti]
                         aw = a_arr["wld"][sl]
-                        wld = cfg.kd_alpha * bw + (1.0 - cfg.kd_alpha) * aw
+                        ab_val_alpha = cfg.kd_alpha if cfg.ab_val_kd_alpha is None else cfg.ab_val_kd_alpha
+                        wld = ab_val_alpha * bw + (1.0 - ab_val_alpha) * aw
                         wld /= np.maximum(wld.sum(axis=1, keepdims=True), 1e-12)
                         pol = tea_pol[ti].astype(np.float32) * (1.0 / POL_SCALE)
                         wmc = a_arr["win_mate_cell"][sl]
                         has_wm = wmc < HW
                         if np.any(has_wm):
+                            ab_wm_alpha = cfg.kd_alpha if cfg.ab_wm_kd_alpha is None else cfg.ab_wm_kd_alpha
                             idx_wm = np.nonzero(has_wm)[0]
-                            pol[idx_wm] *= cfg.kd_alpha
-                            pol[idx_wm, wmc[idx_wm]] += 1.0 - cfg.kd_alpha
+                            pol[idx_wm] *= ab_wm_alpha
+                            pol[idx_wm, wmc[idx_wm]] += 1.0 - ab_wm_alpha
+                        pol = _apply_policy_temperature(pol, cfg.ab_policy_temp)
                         keep = emit_rows(a_arr["board"][sl], a_arr["stm"][sl], a_arr["ply"][sl], 1, a_arr["src_id"][sl], wld, pol)
                         kept_sl = sl[keep]
                         if len(kept_sl) > 0:
@@ -2557,7 +2651,41 @@ def load_build_config(path: str | Path) -> DatasetBuildConfig:
         max_ply_ge80_frac=raw.get("max_ply_ge80_frac"),
         max_ply_ge95_frac=raw.get("max_ply_ge95_frac"),
         max_draw_cap_ge80_frac=raw.get("max_draw_cap_ge80_frac"),
-        kd_alpha=float(raw.get("kd_alpha", 0.75)),
+        kd_alpha=_strict_real_value("kd_alpha", raw.get("kd_alpha", 0.75), lo=0.0, hi=1.0),
+        mcts_val_kd_alpha=_strict_optional_real("mcts_val_kd_alpha", raw.get("mcts_val_kd_alpha"), lo=0.0, hi=1.0),
+        mcts_pol_kd_alpha=_strict_optional_real("mcts_pol_kd_alpha", raw.get("mcts_pol_kd_alpha"), lo=0.0, hi=1.0),
+        mcts_pol_early_max_ply=_strict_optional_int(
+            "mcts_pol_early_max_ply", raw.get("mcts_pol_early_max_ply"), lo=0, hi=HW - 1
+        ),
+        mcts_pol_kd_alpha_early=_strict_optional_real(
+            "mcts_pol_kd_alpha_early", raw.get("mcts_pol_kd_alpha_early"), lo=0.0, hi=1.0
+        ),
+        mcts_pol_early_temp=_strict_real_value(
+            "mcts_pol_early_temp",
+            raw.get("mcts_pol_early_temp", 1.0),
+            lo=0.0,
+            hi=float("inf"),
+            strict_lo=True,
+            strict_hi=True,
+        ),
+        mcts_pol_late_temp=_strict_real_value(
+            "mcts_pol_late_temp",
+            raw.get("mcts_pol_late_temp", 1.0),
+            lo=0.0,
+            hi=float("inf"),
+            strict_lo=True,
+            strict_hi=True,
+        ),
+        ab_val_kd_alpha=_strict_optional_real("ab_val_kd_alpha", raw.get("ab_val_kd_alpha"), lo=0.0, hi=1.0),
+        ab_wm_kd_alpha=_strict_optional_real("ab_wm_kd_alpha", raw.get("ab_wm_kd_alpha"), lo=0.0, hi=1.0),
+        ab_policy_temp=_strict_real_value(
+            "ab_policy_temp",
+            raw.get("ab_policy_temp", 1.0),
+            lo=0.0,
+            hi=float("inf"),
+            strict_lo=True,
+            strict_hi=True,
+        ),
         ab_cp_temp=float(raw.get("ab_cp_temp", 200.0)),
         ab_mate_thresh=int(raw.get("ab_mate_thresh", 20000)),
         ab_bd_policy=str(raw.get("ab_bd_policy", "strict_empty")),
@@ -2594,6 +2722,15 @@ def main(argv: list[str] | None = None) -> int:
     bp.add_argument("--config", required=True, help="Path to build config YAML/JSON")
     bp.add_argument("--overwrite", action="store_true", default=False)
     bp.add_argument("--kd-alpha", type=float, default=None, help="Single-variable override for teacher KD alpha")
+    bp.add_argument("--mcts-val-kd-alpha", type=float, default=None, help="Decoupled MCTS value KD alpha (default: inherit kd_alpha)")
+    bp.add_argument("--mcts-pol-kd-alpha", type=float, default=None, help="Decoupled MCTS policy KD alpha (default: inherit kd_alpha)")
+    bp.add_argument("--mcts-pol-early-max-ply", type=int, default=None, help="Inclusive ply cutoff for phase-split MCTS policy (default: disabled)")
+    bp.add_argument("--mcts-pol-kd-alpha-early", type=float, default=None, help="MCTS policy KD alpha for ply <= mcts_pol_early_max_ply")
+    bp.add_argument("--mcts-pol-early-temp", type=float, default=None, help="MCTS policy temperature for ply <= mcts_pol_early_max_ply (default: 1.0)")
+    bp.add_argument("--mcts-pol-late-temp", type=float, default=None, help="MCTS policy temperature for ply > mcts_pol_early_max_ply (or all MCTS rows)")
+    bp.add_argument("--ab-val-kd-alpha", type=float, default=None, help="Decoupled AB value KD alpha (default: inherit kd_alpha)")
+    bp.add_argument("--ab-wm-kd-alpha", type=float, default=None, help="Decoupled AB winning-mate policy KD alpha (default: inherit kd_alpha)")
+    bp.add_argument("--ab-policy-temp", type=float, default=None, help="AB policy target temperature scaling (default: 1.0)")
     bp.add_argument("--ab-cp-temp", type=float, default=None, help="Single-variable override for AB WinrateModel temperature")
     bp.add_argument("--ab-bd-policy", choices=VALID_AB_BD_POLICIES, default=None)
     bp.add_argument("--ab-draw-cap-policy", choices=VALID_AB_DRAW_CAP_POLICIES, default=None)
@@ -2621,6 +2758,24 @@ def main(argv: list[str] | None = None) -> int:
                 cfg.overwrite = True
             if args.kd_alpha is not None:
                 cfg.kd_alpha = args.kd_alpha
+            if args.mcts_val_kd_alpha is not None:
+                cfg.mcts_val_kd_alpha = args.mcts_val_kd_alpha
+            if args.mcts_pol_kd_alpha is not None:
+                cfg.mcts_pol_kd_alpha = args.mcts_pol_kd_alpha
+            if args.mcts_pol_early_max_ply is not None:
+                cfg.mcts_pol_early_max_ply = args.mcts_pol_early_max_ply
+            if args.mcts_pol_kd_alpha_early is not None:
+                cfg.mcts_pol_kd_alpha_early = args.mcts_pol_kd_alpha_early
+            if args.mcts_pol_early_temp is not None:
+                cfg.mcts_pol_early_temp = args.mcts_pol_early_temp
+            if args.mcts_pol_late_temp is not None:
+                cfg.mcts_pol_late_temp = args.mcts_pol_late_temp
+            if args.ab_val_kd_alpha is not None:
+                cfg.ab_val_kd_alpha = args.ab_val_kd_alpha
+            if args.ab_wm_kd_alpha is not None:
+                cfg.ab_wm_kd_alpha = args.ab_wm_kd_alpha
+            if args.ab_policy_temp is not None:
+                cfg.ab_policy_temp = args.ab_policy_temp
             if args.ab_cp_temp is not None:
                 cfg.ab_cp_temp = args.ab_cp_temp
             if args.ab_bd_policy is not None:

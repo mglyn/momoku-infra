@@ -1799,6 +1799,278 @@ ply_ge55_frac: 0.0
             with self.assertRaisesRegex(bod.DatasetAuditError, "katago_sha256 mismatch"):
                 bod._phase1_index_teachers(cfg_bad, w3, inv_perms)
 
+    def test_decoupled_kd_phase_policy_and_temperature_validation(self) -> None:
+        """Validate strict fail-closed parsing and numerically safe temperature scaling."""
+        # 1. Numerically safe temperature scaling (including extreme T=0.05 without underflow)
+        p_tiny = np.zeros((2, bod.HW), dtype=np.float32)
+        p_tiny[0, 10] = 2e-10
+        p_tiny[0, 11] = 1e-10
+        p_tiny[1, 20] = 0.6
+        p_tiny[1, 21] = 0.4
+        # T=1.0 fast-path identity
+        out_id = bod._apply_policy_temperature(p_tiny, 1.0)
+        np.testing.assert_array_equal(out_id, p_tiny)
+        # Extreme T=0.05: max-scaled power prevents underflow and preserves exact zeros
+        out_sharp = bod._apply_policy_temperature(p_tiny, 0.05)
+        self.assertTrue(np.all(np.isfinite(out_sharp)))
+        self.assertAlmostEqual(float(out_sharp[0].sum()), 1.0, places=5)
+        self.assertGreater(float(out_sharp[0, 10]), 0.99999)
+        self.assertEqual(float(out_sharp[0, 0]), 0.0)
+        # T=0.65 exact closed-form check on row 1
+        out_065 = bod._apply_policy_temperature(p_tiny, 0.65)
+        w0 = 0.6 ** (1.0 / 0.65)
+        w1 = 0.4 ** (1.0 / 0.65)
+        self.assertAlmostEqual(float(out_065[1, 20]), w0 / (w0 + w1), places=5)
+        self.assertAlmostEqual(float(out_065[1, 21]), w1 / (w0 + w1), places=5)
+
+        # 2. Strict validation rejects silent no-ops, bools, NaN/Inf, out-of-range values
+        base_kwargs = dict(
+            output_dir="out_val",
+            teacher_sources=[],
+            raw_mcts_sources=[],
+            raw_ab_sources=[],
+            total_rows=10,
+            mcts_rows=10,
+            ab_rows=0,
+            ply_lt55_frac=1.0,
+            ply_ge55_frac=0.0,
+        )
+        # Fail closed when early alpha or early temp is set without mcts_pol_early_max_ply
+        with self.assertRaisesRegex(ValueError, "mcts_pol_early_max_ply"):
+            bod.validate_build_config(bod.DatasetBuildConfig(**base_kwargs, mcts_pol_kd_alpha_early=0.75))
+        with self.assertRaisesRegex(ValueError, "mcts_pol_early_max_ply"):
+            bod.validate_build_config(bod.DatasetBuildConfig(**base_kwargs, mcts_pol_early_temp=0.65))
+        # Reject non-positive / non-finite temps and bools
+        for bad_kwargs in (
+            {"ab_policy_temp": 0.0},
+            {"ab_policy_temp": -0.5},
+            {"ab_policy_temp": float("nan")},
+            {"ab_policy_temp": float("inf")},
+            {"ab_policy_temp": True},
+            {"mcts_pol_late_temp": 0.0},
+            {"mcts_val_kd_alpha": 1.2},
+            {"mcts_pol_kd_alpha": -0.1},
+            {"ab_val_kd_alpha": True},
+            {"ab_wm_kd_alpha": float("nan")},
+            {"mcts_pol_early_max_ply": -1},
+            {"mcts_pol_early_max_ply": bod.HW},
+            {"mcts_pol_early_max_ply": True},
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad_kwargs}"):
+                bod.validate_build_config(bod.DatasetBuildConfig(**base_kwargs, **bad_kwargs))
+
+        # Valid phase-split YAML round-trips via load_build_config and rejects YAML bools
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            tea_d = tdp / "dummy_tea"
+            mcts_d = tdp / "dummy_mcts"
+            tea_d.mkdir()
+            mcts_d.mkdir()
+            ok_yaml = tdp / "ok.yaml"
+            ok_yaml.write_text(
+                "\n".join(
+                    [
+                        "output_dir: out_ok",
+                        "total_rows: 10",
+                        "mcts_rows: 10",
+                        "ab_rows: 0",
+                        "ply_lt55_frac: 1.0",
+                        "ply_ge55_frac: 0.0",
+                        "kd_alpha: 0.75",
+                        "mcts_val_kd_alpha: 0.75",
+                        "mcts_pol_kd_alpha: 0.20",
+                        "mcts_pol_early_max_ply: 12",
+                        "mcts_pol_kd_alpha_early: 0.75",
+                        "mcts_pol_early_temp: 0.65",
+                        "mcts_pol_late_temp: 1.0",
+                        "ab_val_kd_alpha: 0.75",
+                        "ab_wm_kd_alpha: 0.75",
+                        "ab_policy_temp: 0.65",
+                        "teacher_sources:",
+                        "  - name: t0",
+                        f"    src_dir: {tea_d.as_posix()}",
+                        "    mode: evalraw_npz",
+                        "raw_mcts_sources:",
+                        "  - name: m0",
+                        f"    src_dir: {mcts_d.as_posix()}",
+                        "raw_ab_sources: []",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            cfg = bod.load_build_config(ok_yaml)
+            bod.validate_build_config(cfg)
+            self.assertEqual(cfg.mcts_pol_early_max_ply, 12)
+            self.assertAlmostEqual(cfg.mcts_pol_kd_alpha, 0.20)
+            self.assertAlmostEqual(cfg.mcts_pol_early_temp, 0.65)
+            self.assertAlmostEqual(cfg.ab_policy_temp, 0.65)
+
+            bad_yaml = tdp / "bad_bool.yaml"
+            bad_yaml.write_text(
+                ok_yaml.read_text(encoding="utf-8").replace("mcts_pol_early_max_ply: 12", "mcts_pol_early_max_ply: true"),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                bod.load_build_config(bad_yaml)
+
+    def test_decoupled_kd_phase_policy_and_ab_temperature_end_to_end(self) -> None:
+        """Verify exact MCTS phase-split policy, decoupled AB value/wm alphas, temperature scaling, and provenance."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            tea_dir = tdp / "tea"
+            mcts_dir = tdp / "mcts"
+            ab_dir = tdp / "ab"
+            tea_dir.mkdir()
+            mcts_dir.mkdir()
+            ab_dir.mkdir()
+
+            all_boards: list[np.ndarray] = []
+            all_tea_wlds: list[list[float]] = []
+            all_tea_pols: list[np.ndarray] = []
+
+            # 2 MCTS rows: ply=8 (<=12 early) and ply=20 (>12 late), distinct teacher vs raw policies & values
+            m_boards, m_stms, m_wlds, m_pols = [], [], [], []
+            mcts_expected: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+            for idx, ply in enumerate((8, 20)):
+                mvs = _make_strictly_non_terminal_moves(ply, seed=2100 + idx)
+                bn, stm = _pack_board_from_moves(mvs)
+                occ = np.unpackbits(bn[1] | bn[2], count=bod.HW, bitorder="big").astype(bool)
+                empties = np.where(~occ)[0]
+                c0, c1, c2 = int(empties[0]), int(empties[1]), int(empties[2])
+                tea_pol = np.zeros(bod.HW, dtype=np.float32)
+                tea_pol[c0], tea_pol[c1], tea_pol[c2] = 0.50, 0.30, 0.20
+                raw_pol = np.zeros(bod.HW, dtype=np.float32)
+                raw_pol[c0], raw_pol[c1], raw_pol[c2] = 0.10, 0.80, 0.10
+                tea_wld = [0.60, 0.20, 0.20]
+                raw_wld = [0.20, 0.70, 0.10]
+                m_boards.append(bn)
+                m_stms.append(stm)
+                m_wlds.append(raw_wld)
+                m_pols.append(raw_pol)
+                all_boards.append(bn)
+                all_tea_wlds.append(tea_wld)
+                all_tea_pols.append(tea_pol)
+                mcts_expected[ply] = (np.array(tea_wld), np.array(raw_wld), tea_pol, raw_pol)
+            _write_npz_shard(mcts_dir / "m0.npz", m_boards, m_stms, m_wlds, m_pols)
+
+            # 1 AB game yielding 2 rows: ply=14 (non-mate, sc=100) and ply=15 (winning mate, sc=25000, win_mate_cell)
+            ab_mvs = _make_strictly_non_terminal_moves(16, seed=2200)
+            ab_expected: dict[int, tuple[np.ndarray, np.ndarray, int | None]] = {}
+            for step, (ply, sc) in enumerate(((14, 100), (15, 25000))):
+                bn, _ = _pack_board_from_moves(ab_mvs[:ply])
+                occ = np.unpackbits(bn[1] | bn[2], count=bod.HW, bitorder="big").astype(bool)
+                empties = np.where(~occ)[0]
+                next_x, next_y = ab_mvs[ply]
+                wm_cell = next_y * bod.BOARD_SIZE + next_x if sc >= 20000 else None
+                others = [int(c) for c in empties if int(c) != wm_cell][:2]
+                tea_pol = np.zeros(bod.HW, dtype=np.float32)
+                if wm_cell is not None:
+                    tea_pol[wm_cell] = 0.20
+                    tea_pol[others[0]] = 0.50
+                    tea_pol[others[1]] = 0.30
+                else:
+                    tea_pol[others[0]] = 0.70
+                    tea_pol[others[1]] = 0.30
+                tea_wld = [0.50, 0.30, 0.20]
+                all_boards.append(bn)
+                all_tea_wlds.append(tea_wld)
+                all_tea_pols.append(tea_pol)
+                ab_expected[ply] = (np.array(tea_wld), tea_pol, wm_cell)
+
+            ab_game = {
+                "v": 2,
+                "op": 14,
+                "w": "W",  # ply=15 is white to move -> winning side
+                "end": "five",
+                "mv": [f"{x},{y}" for x, y in ab_mvs],
+                "sc": [100, 25000],
+                "dp": [10, 10],
+                "pt": [0, 0],
+                "bd": ["", ""],
+            }
+            with gzip.open(ab_dir / "ab0.jsonl.gz", "wt", encoding="utf-8") as fh:
+                fh.write(json.dumps(ab_game) + "\n")
+
+            _write_evalraw_teacher(tea_dir / "t0.npz", all_boards, all_tea_wlds, all_tea_pols)
+
+            # Run decoupled phase-split build
+            out_dir = tdp / "out_decoupled"
+            cfg = bod.DatasetBuildConfig(
+                output_dir=str(out_dir),
+                teacher_sources=[bod.TeacherSourceSpec(name="tea", src_dir=str(tea_dir), mode="evalraw_npz")],
+                raw_mcts_sources=[bod.RawMctsSourceSpec(name="m0", src_dir=str(mcts_dir))],
+                raw_ab_sources=[bod.RawAbSourceSpec(name="a0", src_dir=str(ab_dir), default_version=2)],
+                total_rows=4,
+                mcts_rows=2,
+                ab_rows=2,
+                ply_lt55_frac=1.0,
+                ply_ge55_frac=0.0,
+                num_buckets=2,
+                shard_size=10,
+                kd_alpha=0.75,
+                mcts_val_kd_alpha=0.80,
+                mcts_pol_early_max_ply=12,
+                mcts_pol_kd_alpha_early=0.75,
+                mcts_pol_early_temp=0.65,
+                mcts_pol_kd_alpha=0.20,
+                mcts_pol_late_temp=1.0,
+                ab_val_kd_alpha=0.35,
+                ab_wm_kd_alpha=0.75,
+                ab_policy_temp=0.65,
+                seed=42,
+            )
+            man = bod.run_build(cfg)
+            self.assertTrue(man["audit_pass"])
+            self.assertEqual(man["total_written"], 4)
+
+            # Check provenance surfaced in profile.json
+            prof = json.loads((out_dir / "profile.json").read_text(encoding="utf-8"))
+            prov_m = prof["provenance"]["manifest"]
+            self.assertEqual(prov_m["mcts_pol_early_max_ply"], 12)
+            self.assertAlmostEqual(prov_m["mcts_pol_kd_alpha"], 0.20)
+            self.assertAlmostEqual(prov_m["mcts_val_kd_alpha"], 0.80)
+            self.assertAlmostEqual(prov_m["ab_val_kd_alpha"], 0.35)
+            self.assertAlmostEqual(prov_m["ab_wm_kd_alpha"], 0.75)
+            self.assertAlmostEqual(prov_m["ab_policy_temp"], 0.65)
+
+            # Reload shards and verify every row's exact WLD & Policy math!
+            with np.load(out_dir / "mix9_ds_0000.npz") as z:
+                bn = z["binaryInputNCHWPacked"].copy()
+                gt = z["globalTargetsNC"][:, 16:19].copy()
+                pt = z["policyTargetsNCMove"][:, 0, :bod.HW].astype(np.float64) / float(bod.DEFAULT_POLICY_SUM)
+            plys = np.unpackbits(bn[:, 1:3, :], axis=2, bitorder="big")[:, :, :bod.HW].sum(axis=(1, 2))
+
+            by_ply = {int(plys[i]): (gt[i], pt[i]) for i in range(len(plys))}
+            self.assertEqual(set(by_ply.keys()), {8, 14, 15, 20})
+
+            # MCTS ply=8 (early): val=0.80*tea+0.20*raw, pol=(0.75*tea+0.25*raw)^(1/0.65)
+            tw, rw, tp, rp = mcts_expected[8]
+            np.testing.assert_allclose(by_ply[8][0], 0.80 * tw + 0.20 * rw, atol=2e-3)
+            exp_p8 = bod._apply_policy_temperature((0.75 * tp + 0.25 * rp)[None, :], 0.65)[0]
+            np.testing.assert_allclose(np.sort(by_ply[8][1])[-3:], np.sort(exp_p8)[-3:], atol=2e-3)
+
+            # MCTS ply=20 (late): val=0.80*tea+0.20*raw, pol=0.20*tea+0.80*raw (temp=1.0)
+            tw, rw, tp, rp = mcts_expected[20]
+            np.testing.assert_allclose(by_ply[20][0], 0.80 * tw + 0.20 * rw, atol=2e-3)
+            exp_p20 = 0.20 * tp + 0.80 * rp
+            np.testing.assert_allclose(np.sort(by_ply[20][1])[-3:], np.sort(exp_p20)[-3:], atol=2e-3)
+
+            # AB ply=14 (non-mate): pol = tea_pol^(1/0.65)
+            _, tp14, _ = ab_expected[14]
+            exp_p14 = bod._apply_policy_temperature(tp14[None, :], 0.65)[0]
+            np.testing.assert_allclose(np.sort(by_ply[14][1])[-2:], np.sort(exp_p14)[-2:], atol=2e-3)
+
+            # AB ply=15 (winning mate): value uses ab_val_kd_alpha=0.35 (near [0.35*0.5+0.65*1.0, 0.35*0.3, 0.35*0.2]),
+            # while win_mate_cell policy MUST use ab_wm_kd_alpha=0.75 (NOT 0.35!), then temp=0.65!
+            tw15, tp15, wm15 = ab_expected[15]
+            assert wm15 is not None
+            exp_v15 = 0.35 * tw15 + 0.65 * np.array([1.0, 0.0, 0.0])
+            np.testing.assert_allclose(by_ply[15][0], exp_v15, atol=2e-3)
+            p15_mix = tp15.copy() * 0.75
+            p15_mix[wm15] += 0.25
+            exp_p15 = bod._apply_policy_temperature(p15_mix[None, :], 0.65)[0]
+            np.testing.assert_allclose(np.sort(by_ply[15][1])[-3:], np.sort(exp_p15)[-3:], atol=2e-3)
+
 
 if __name__ == "__main__":
     unittest.main()
