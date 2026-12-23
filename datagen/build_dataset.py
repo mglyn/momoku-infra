@@ -399,6 +399,7 @@ class TeacherSourceSpec:
     teacher_dir: str = ""
     teacher_manifest: str = ""
     allow_unverified_legacy_teacher: bool = False
+    pool_id: str = ""
 
     def __post_init__(self) -> None:
         self.allow_unverified_legacy_teacher = _strict_bool_value(
@@ -984,6 +985,7 @@ def validate_build_config(cfg: DatasetBuildConfig) -> None:
         validate_sources_against_registry(
             mcts_sources=[asdict(s) for s in cfg.raw_mcts_sources] if cfg.mcts_rows > 0 else [],
             ab_sources=[asdict(s) for s in cfg.raw_ab_sources] if cfg.ab_rows > 0 else [],
+            teacher_sources=[asdict(s) for s in cfg.teacher_sources],
             registry=reg,
             allow_deprecated=cfg.allow_deprecated_pools,
             allow_quarantined=cfg.allow_quarantined_pools,
@@ -2033,14 +2035,34 @@ def _process_one_ab_file_worker(
             if ab_draw_cap_policy == "drop_all" and end_reason == "draw_cap":
                 dropped_draw_cap += len(scs)
                 continue
-            ver = int(g["v"]) if "v" in g and g["v"] is not None else int(default_version)
+            if min_ab_record_version >= 2:
+                raw_v = g.get("v")
+                if type(raw_v) is not int:
+                    raise ValueError(
+                        f"AB shard {sf} contains a record without explicit integer `v` while "
+                        f"min_ab_record_version={min_ab_record_version} (default_version fallback is disallowed "
+                        f"under strict v2+ mode to block legacy v1 records)."
+                    )
+                ver = raw_v
+            else:
+                ver = int(g["v"]) if "v" in g and g["v"] is not None else int(default_version)
             if ver < min_ab_record_version:
                 raise ValueError(
                     f"AB shard {sf} contains record_version={ver} < min_ab_record_version={min_ab_record_version} "
                     f"(legacy v1 AB records without exact `bd` bounds are blocked)."
                 )
             pts = g.get("pt") or [0] * len(scs)
-            bds = g.get("bd") or ["?"] * len(scs)
+            raw_bds = g.get("bd")
+            if min_ab_record_version >= 2:
+                if not isinstance(raw_bds, list) or len(raw_bds) != len(scs):
+                    got_desc = f"len={len(raw_bds)}" if isinstance(raw_bds, list) else type(raw_bds).__name__
+                    raise ValueError(
+                        f"AB shard {sf} contains a v{ver} record with missing/truncated `bd` ({got_desc}, "
+                        f"expected list of len {len(scs)}) while min_ab_record_version={min_ab_record_version}."
+                    )
+                bds = raw_bds
+            else:
+                bds = raw_bds or ["?"] * len(scs)
             idxs: list[int] = []
             ok = True
             seen: set[int] = set()
@@ -3212,6 +3234,7 @@ def run_build(cfg: DatasetBuildConfig, *, dry_run: bool = False) -> dict[str, An
         pool_lineage = validate_sources_against_registry(
             mcts_sources=[asdict(s) for s in cfg.raw_mcts_sources] if cfg.mcts_rows > 0 else [],
             ab_sources=[asdict(s) for s in cfg.raw_ab_sources] if cfg.ab_rows > 0 else [],
+            teacher_sources=[asdict(s) for s in cfg.teacher_sources],
             registry=load_registry(cfg.registry_path),
             allow_deprecated=cfg.allow_deprecated_pools,
             allow_quarantined=cfg.allow_quarantined_pools,

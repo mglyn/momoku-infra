@@ -31,10 +31,14 @@ Every raw MCTS / Alpha-Beta selfplay batch and teacher cache MUST be registered 
 | `AB-v2b-w4` | **`deprecated`** | No | `2026-12-18` | `3,008,107` | Dec 18 Momoku · weak `v7.1_96k_lr18` · `20k` · `v2` | **BLOCKED**: Same weak `v7.1` `20k` shallow selfplay defect. |
 | `AB-v2c-cf10` | **`deprecated`** | No | `2026-12-18` | `1,000,000` | Dec 18 Momoku · weak `v7.1_96k_lr18` · `20k` · `v2` | **BLOCKED**: Weak `v7.1` `20k` counterfactual branches (falsified `+2.1 ± 21.5`). |
 
-### 1.3 Orphan / Deprecated Teacher Caches
+### 1.3 Teacher Caches (`KataGomo b24 8-sym vcf=1`)
 
-| `pool_id` | Status | Date | Rows | Defect |
+| `pool_id` | Status | Date | Rows | Notes / Defect |
 |---|---|---|---:|---|
+| **`TEACHER-mcts-gold-b24`** | **`active`** | `2026-12-16` | `7,822,582` | Paired `b24` 8-sym `vcf=1` teacher cache for `MCTS-v3-gold`. |
+| **`TEACHER-mcts-tight-b24`** | **`active`** | `2026-12-21` | `1,965,338` | Paired `b24` 8-sym `vcf=1` teacher cache for `MCTS-v5-tight`. |
+| **`TEACHER-ab-v4-wide-b24`** | **`planned`** | `2026-12-24` | `pending` | Upcoming paired `b24` 8-sym `vcf=1` teacher cache for `AB-v4-wide-50k`. |
+| `TEACHER-ab-bal5-b24` | `quarantined` | `2026-12-23` | `8,655,724` | Paired with quarantined narrow-opening `AB-v3-bal5` pool. |
 | `TEACHER-dsv9-orphan` | **`deprecated`** | `2026-12-19` | `18,247,827` | Orphaned pure-`b24` teacher-only shards (`evalraw_out_dsv9`) without matching raw AB/MCTS source files. |
 
 ---

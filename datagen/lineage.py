@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Immutable Data Pool Registry validation and end-to-end Model Lineage tracing.
+"""Data pool registry validation and model-to-pool lineage tracing.
 
-Provides:
-  1. Strict loading & schema validation of `datagen/data_registry.yaml`.
-  2. Fail-closed validation of dataset build configs against the registry (blocking
-     `deprecated`, `deleted`, and `planned` pools by default, and optionally `quarantined`).
-  3. End-to-end `model_lineage.json` generation linking:
-       model.bin.lz4 (sha256) -> training configs & git rev -> dataset audit/manifest &
-       transforms -> exact raw pool_ids, row shares, generator/opening/draw specs.
-  4. Human-readable `trace` CLI to inspect any `model_lineage.json` or `manifest.json`.
+Enforces two invariants across Momoku NNUE data pipelines:
+  1. Every raw MCTS/AB/teacher source used by a dataset build is registered in
+     `datagen/data_registry.yaml` with an immutable `pool_id` and lifecycle status
+     (`active`, `quarantined`, `deprecated`, `deleted`, or `planned`).
+     Deprecated/deleted/planned pools are rejected fail-closed by default.
+  2. Every trained `.bin.lz4` weight can emit a self-contained `model_lineage.json`
+     card linking the model SHA-256 -> S1/S2 training configs & recipe code SHA ->
+     dataset manifest/audit -> exact pool_id breakdown & shaping transforms.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import hashlib
 import json
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -27,37 +27,68 @@ except ImportError:  # pragma: no cover
     from dataset_profile import load_yaml_strict  # type: ignore[no-redef]
 
 
-VALID_POOL_KINDS: tuple[str, ...] = ("mcts", "ab", "teacher")
-VALID_POOL_STATUSES: tuple[str, ...] = ("active", "quarantined", "deprecated", "deleted", "planned")
-BLOCKED_DEFAULT_STATUSES: tuple[str, ...] = ("deprecated", "deleted", "planned")
-REQUIRED_POOL_FIELDS: tuple[str, ...] = (
+DEFAULT_REGISTRY_PATH = Path(__file__).resolve().parent / "data_registry.yaml"
+VALID_POOL_KINDS = ("mcts", "ab", "teacher")
+VALID_POOL_STATUSES = ("active", "quarantined", "deprecated", "deleted", "planned")
+BLOCKED_DEFAULT_STATUSES = ("deprecated", "deleted", "planned")
+REQUIRED_POOL_FIELDS = (
     "kind",
     "status",
     "created_date",
-    "logical_dir",
     "generator",
     "nodes_or_visits",
     "opening_book",
     "draw_policy",
     "format_version",
 )
-
-DEFAULT_REGISTRY_PATH = Path(__file__).resolve().parent / "data_registry.yaml"
+REQUIRED_TEXT_FIELDS = (
+    "generator",
+    "nodes_or_visits",
+    "opening_book",
+    "draw_policy",
+)
 
 
 def sha256_file(path: str | Path) -> str:
-    p = Path(path)
-    if not p.is_file():
-        raise FileNotFoundError(f"File not found for sha256: {p}")
     h = hashlib.sha256()
-    with p.open("rb") as fh:
+    with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
 
 
+def _normalize_iso_date(pool_id: str, val: Any) -> str:
+    if isinstance(val, datetime):
+        return val.date().isoformat()
+    if isinstance(val, date):
+        return val.isoformat()
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    raise ValueError(f"Registry entry {pool_id!r} field 'created_date' must be a non-empty string or ISO date, got {val!r}")
+
+
+def _strict_bool_field(pool_id: str, field: str, val: Any, *, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if type(val) is bool:
+        return val
+    raise ValueError(f"Registry entry {pool_id!r} field {field!r} must be a YAML boolean (true/false), got {val!r}")
+
+
+def _strict_nonempty_str(pool_id: str, field: str, val: Any) -> str:
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"Registry entry {pool_id!r} field {field!r} must be a non-empty string, got {val!r}")
+    return val.strip()
+
+
+def _strict_optional_str(pool_id: str, field: str, val: Any) -> str:
+    if not isinstance(val, str):
+        raise ValueError(f"Registry entry {pool_id!r} field {field!r} must be a string (not null/non-string), got {val!r}")
+    return val
+
+
 def load_registry(path: str | Path = DEFAULT_REGISTRY_PATH) -> dict[str, Any]:
-    """Load and strictly validate `data_registry.yaml`."""
+    """Load and strictly validate `data_registry.yaml` (JSON-serializable, strict types)."""
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"Data registry not found: {p}")
@@ -90,11 +121,32 @@ def load_registry(path: str | Path = DEFAULT_REGISTRY_PATH) -> dict[str, Any]:
         fmt_ver = entry["format_version"]
         if type(fmt_ver) is not int or fmt_ver < 1:
             raise ValueError(f"Registry entry {pool_id!r} format_version must be integer >= 1, got {fmt_ver!r}")
-        if status in ("deprecated", "quarantined") and not str(entry.get("defect_reason", "")).strip():
+
+        norm = dict(entry)
+        norm["created_date"] = _normalize_iso_date(pool_id, entry["created_date"])
+        for tf in REQUIRED_TEXT_FIELDS:
+            norm[tf] = _strict_nonempty_str(pool_id, tf, entry[tf])
+        if "mainline" in entry:
+            norm["mainline"] = _strict_bool_field(pool_id, "mainline", entry["mainline"])
+        else:
+            norm["mainline"] = False
+        if "defect_reason" in entry:
+            norm["defect_reason"] = _strict_optional_str(pool_id, "defect_reason", entry["defect_reason"])
+        else:
+            norm["defect_reason"] = ""
+        if status in ("deprecated", "quarantined") and not norm["defect_reason"].strip():
             raise ValueError(
-                f"Registry entry {pool_id!r} with status={status!r} must provide a non-empty 'defect_reason'"
+                f"Registry entry {pool_id!r} with status={status!r} must provide a non-empty string 'defect_reason'"
             )
-        validated_pools[pool_id] = dict(entry)
+        if "rows_raw" in entry and entry["rows_raw"] is not None:
+            if type(entry["rows_raw"]) is not int or entry["rows_raw"] < 0:
+                raise ValueError(f"Registry entry {pool_id!r} rows_raw must be a non-negative integer, got {entry['rows_raw']!r}")
+        # Fail fast if any extra field contains a non-JSON-serializable YAML object (e.g., raw date/datetime/bytes)
+        try:
+            json.dumps(norm)
+        except TypeError as exc:
+            raise ValueError(f"Registry entry {pool_id!r} contains non-JSON-serializable value: {exc}") from exc
+        validated_pools[pool_id] = norm
 
     return {
         "schema_version": 1,
@@ -109,17 +161,19 @@ def validate_sources_against_registry(
     mcts_sources: Sequence[Mapping[str, Any]],
     ab_sources: Sequence[Mapping[str, Any]],
     registry: Mapping[str, Any],
+    teacher_sources: Sequence[Mapping[str, Any]] = (),
     allow_deprecated: bool = False,
     allow_quarantined: bool = True,
     min_ab_record_version: int = 1,
 ) -> dict[str, Any]:
-    """Validate raw MCTS/AB sources against the loaded registry (fail-closed).
+    """Validate raw MCTS/AB/teacher sources against the loaded registry (fail-closed).
 
     Returns a resolved `pool_lineage` payload suitable for embedding in `manifest.json`.
     """
     pools: Mapping[str, Mapping[str, Any]] = registry["pools"]
     resolved_mcts: dict[str, dict[str, Any]] = {}
     resolved_ab: dict[str, dict[str, Any]] = {}
+    resolved_teacher: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
 
     def _check_group(
@@ -129,7 +183,8 @@ def validate_sources_against_registry(
     ) -> None:
         for src in sources:
             name = str(src.get("name", ""))
-            pool_id = str(src.get("pool_id", "")).strip()
+            raw_pid = src.get("pool_id", "")
+            pool_id = raw_pid.strip() if isinstance(raw_pid, str) else ""
             if not pool_id:
                 errors.append(
                     f"{expected_kind.upper()} source {name!r} is missing required 'pool_id' "
@@ -189,6 +244,7 @@ def validate_sources_against_registry(
 
     _check_group(mcts_sources, "mcts", resolved_mcts)
     _check_group(ab_sources, "ab", resolved_ab)
+    _check_group(teacher_sources, "teacher", resolved_teacher)
     if errors:
         raise ValueError("Data registry validation FAILED:\n  - " + "\n  - ".join(errors))
 
@@ -200,6 +256,7 @@ def validate_sources_against_registry(
         "min_ab_record_version": int(min_ab_record_version),
         "mcts_pools": resolved_mcts,
         "ab_pools": resolved_ab,
+        "teacher_pools": resolved_teacher,
     }
 
 
@@ -214,6 +271,40 @@ def _git_rev(repo_dir: Path) -> str:
         return "unknown"
 
 
+def _load_recipe_provenance(
+    model_path: Path,
+    s1_config_path: str | Path | None,
+    recipe_path: str | Path | None,
+) -> dict[str, Any]:
+    candidates: list[Path] = []
+    if recipe_path:
+        rp = Path(recipe_path)
+        if not rp.is_file():
+            raise FileNotFoundError(f"Training recipe.json not found: {rp}")
+        candidates.append(rp)
+    else:
+        for base in (model_path.parent, Path(s1_config_path).parent if s1_config_path else None):
+            if base is not None:
+                p = base / "recipe.json"
+                if p.is_file():
+                    candidates.append(p)
+    for cand in candidates:
+        rec = json.loads(cand.read_text(encoding="utf-8"))
+        if isinstance(rec, dict):
+            return {
+                "recipe_path": str(cand.name),
+                "recipe_sha256": sha256_file(cand),
+                "training_git_rev": str(rec.get("git_rev") or "unknown"),
+                "training_code_sha256": rec.get("code_sha256"),
+            }
+    return {
+        "recipe_path": None,
+        "recipe_sha256": None,
+        "training_git_rev": "unknown",
+        "training_code_sha256": None,
+    }
+
+
 def build_model_lineage(
     *,
     model_path: str | Path,
@@ -221,6 +312,8 @@ def build_model_lineage(
     model_label: str = "",
     s1_config_path: str | Path | None = None,
     s2_config_path: str | Path | None = None,
+    recipe_path: str | Path | None = None,
+    training_git_rev: str | None = None,
     extra_transforms: Mapping[str, Any] | None = None,
     repo_dir: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -237,13 +330,39 @@ def build_model_lineage(
     manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
     audit = json.loads(audit_p.read_text(encoding="utf-8")) if audit_p.is_file() else None
 
+    m_bid = str(manifest.get("build_id") or "")
+    m_rows = int(manifest.get("total_written") or 0)
+    audit_verified = False
+    audit_pass: bool | None = None
+    if audit is not None:
+        a_bid = str(audit.get("build_id") or "")
+        a_rows = int(audit.get("total_rows") or 0)
+        if m_bid and a_bid and m_bid != a_bid:
+            raise ValueError(
+                f"Dataset manifest.json build_id ({m_bid!r}) does not match audit.json build_id ({a_bid!r}) in {ds}"
+            )
+        if m_rows > 0 and a_rows > 0 and m_rows != a_rows:
+            raise ValueError(
+                f"Dataset manifest.json total_written ({m_rows}) does not match audit.json total_rows ({a_rows}) in {ds}"
+            )
+        if m_bid and a_bid and m_bid == a_bid and (m_rows == 0 or a_rows == 0 or m_rows == a_rows):
+            audit_verified = True
+            audit_pass = bool(audit.get("pass", False))
+        else:
+            # Legacy manifest/audit lacking shared build_id cannot be cryptographically paired.
+            audit_verified = False
+            audit_pass = None
+    else:
+        audit_verified = False
+        audit_pass = None
+
     s1_cfg = load_yaml_strict(Path(s1_config_path).read_text(encoding="utf-8")) if s1_config_path else None
     s2_cfg = load_yaml_strict(Path(s2_config_path).read_text(encoding="utf-8")) if s2_config_path else None
 
     cfg = manifest.get("config", {})
     mcts_kept = manifest.get("mcts", {}).get("per_source_kept", {})
     ab_kept = manifest.get("ab", {}).get("per_source_kept", {})
-    total_written = int(manifest.get("total_written") or (audit or {}).get("total_rows") or 0)
+    total_written = m_rows or int((audit or {}).get("total_rows") or 0)
 
     def _summarize_stage(sc: Any) -> dict[str, Any] | None:
         if not isinstance(sc, dict):
@@ -289,10 +408,32 @@ def build_model_lineage(
         return rows_out
 
     pool_lineage = manifest.get("pool_lineage") or {}
+    recipe_prov = _load_recipe_provenance(mp, s1_config_path, recipe_path)
+    resolved_train_rev = (
+        training_git_rev.strip()
+        if isinstance(training_git_rev, str) and training_git_rev.strip()
+        else recipe_prov["training_git_rev"]
+    )
+    tool_git_rev = _git_rev(Path(repo_dir) if repo_dir else Path(__file__).resolve().parents[1])
+
+    teacher_pools_out = [
+        {
+            "source_name": src_name,
+            "pool_id": pm.get("pool_id", "UNREGISTERED"),
+            "status": pm.get("status", "unregistered"),
+            "generator": pm.get("generator", ""),
+            "nodes_or_visits": pm.get("nodes_or_visits", ""),
+        }
+        for src_name, pm in sorted((pool_lineage.get("teacher_pools") or {}).items())
+    ]
+
     return {
         "schema_version": 1,
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "infra_git_rev": _git_rev(Path(repo_dir) if repo_dir else Path(__file__).resolve().parents[1]),
+        "lineage_tool_git_rev": tool_git_rev,
+        "training_git_rev": resolved_train_rev,
+        "training_code_sha256": recipe_prov["training_code_sha256"],
+        "training_recipe_sha256": recipe_prov["recipe_sha256"],
         "model": {
             "label": model_label or mp.parent.name,
             "filename": mp.name,
@@ -305,10 +446,11 @@ def build_model_lineage(
         },
         "dataset": {
             "name": ds.name,
-            "build_id": manifest.get("build_id", ""),
+            "build_id": m_bid,
             "manifest_sha256": sha256_file(manifest_p),
             "audit_sha256": sha256_file(audit_p) if audit_p.is_file() else None,
-            "audit_pass": bool((audit or {}).get("pass", manifest.get("audit_pass", False))),
+            "audit_verified": audit_verified,
+            "audit_pass": audit_pass,
             "total_rows": total_written,
             "mcts_unique": manifest.get("mcts", {}).get("unique_boards"),
             "ab_unique": manifest.get("ab", {}).get("unique_boards"),
@@ -329,8 +471,73 @@ def build_model_lineage(
             "registry_sha256": pool_lineage.get("registry_sha256"),
             "mcts_sources": _source_shares(mcts_kept, pool_lineage.get("mcts_pools") or {}),
             "ab_sources": _source_shares(ab_kept, pool_lineage.get("ab_pools") or {}),
+            "teacher_sources": teacher_pools_out,
         },
     }
+
+
+def check_build_yaml_config(
+    config_path: str | Path,
+    *,
+    registry_override: str | None = None,
+    allow_deprecated_override: bool | None = None,
+    allow_quarantined_override: bool | None = None,
+    min_ab_version_override: int | None = None,
+) -> dict[str, Any]:
+    """Validate a `build_dataset.py` YAML config using the exact same policy rules as `build_dataset.py`."""
+    raw = load_yaml_strict(Path(config_path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Build config {config_path} must be a YAML mapping")
+
+    reg_path_str = registry_override if registry_override is not None else str(raw.get("registry_path") or "").strip()
+    if not reg_path_str:
+        reg_path_str = str(DEFAULT_REGISTRY_PATH)
+    reg = load_registry(reg_path_str)
+
+    if allow_deprecated_override is not None:
+        allow_deprecated = allow_deprecated_override
+    else:
+        val = raw.get("allow_deprecated_pools", False)
+        if type(val) is not bool:
+            raise ValueError(f"allow_deprecated_pools must be a boolean, got {val!r}")
+        allow_deprecated = val
+
+    if allow_quarantined_override is not None:
+        allow_quarantined = allow_quarantined_override
+    else:
+        val = raw.get("allow_quarantined_pools", False)
+        if type(val) is not bool:
+            raise ValueError(f"allow_quarantined_pools must be a boolean, got {val!r}")
+        allow_quarantined = val
+
+    if min_ab_version_override is not None:
+        min_ab_ver = min_ab_version_override
+    else:
+        val = raw.get("min_ab_record_version", 1)
+        if type(val) is not int or val < 1:
+            raise ValueError(f"min_ab_record_version must be integer >= 1, got {val!r}")
+        min_ab_ver = val
+
+    mcts_rows = raw.get("mcts_rows", 1)
+    ab_rows = raw.get("ab_rows", 1)
+    if type(mcts_rows) is not int or mcts_rows < 0:
+        raise ValueError(f"mcts_rows must be non-negative int, got {mcts_rows!r}")
+    if type(ab_rows) is not int or ab_rows < 0:
+        raise ValueError(f"ab_rows must be non-negative int, got {ab_rows!r}")
+
+    mcts_sources = (raw.get("raw_mcts_sources") or []) if mcts_rows > 0 else []
+    ab_sources = (raw.get("raw_ab_sources") or []) if ab_rows > 0 else []
+    teacher_sources = raw.get("teacher_sources") or []
+
+    return validate_sources_against_registry(
+        mcts_sources=mcts_sources,
+        ab_sources=ab_sources,
+        teacher_sources=teacher_sources,
+        registry=reg,
+        allow_deprecated=allow_deprecated,
+        allow_quarantined=allow_quarantined,
+        min_ab_record_version=min_ab_ver,
+    )
 
 
 def format_lineage_trace(payload: Mapping[str, Any]) -> str:
@@ -341,7 +548,12 @@ def format_lineage_trace(payload: Mapping[str, Any]) -> str:
         ds = payload["dataset"]
         tr = payload.get("training", {})
         lines.append(f"Model:   {m.get('label')} ({m.get('filename')}, sha256={str(m.get('sha256',''))[:16]})")
-        lines.append(f"Infra:   git_rev={payload.get('infra_git_rev')} | generated={payload.get('generated_at_utc')}")
+        lines.append(
+            f"Code:    training_git_rev={payload.get('training_git_rev', 'unknown')} "
+            f"| code_sha256={payload.get('training_code_sha256') or 'none'} "
+            f"| tool_git_rev={payload.get('lineage_tool_git_rev', payload.get('infra_git_rev', 'unknown'))} "
+            f"| generated={payload.get('generated_at_utc')}"
+        )
         for st_name in ("stage1", "stage2"):
             st = tr.get(st_name)
             if isinstance(st, dict):
@@ -352,7 +564,8 @@ def format_lineage_trace(payload: Mapping[str, Any]) -> str:
                 )
         lines.append(
             f"Dataset: {ds.get('name')} (build_id={ds.get('build_id')}, rows={ds.get('total_rows'):,}, "
-            f"audit_pass={ds.get('audit_pass')}, mcts_uniq={ds.get('mcts_unique')}, ab_uniq={ds.get('ab_unique')})"
+            f"audit_verified={ds.get('audit_verified')}, audit_pass={ds.get('audit_pass')}, "
+            f"mcts_uniq={ds.get('mcts_unique')}, ab_uniq={ds.get('ab_unique')})"
         )
         tf = ds.get("transforms", {})
         lines.append(
@@ -368,8 +581,14 @@ def format_lineage_trace(payload: Mapping[str, Any]) -> str:
                     f"{s['rows']:,} ({s['half_pct']:.1f}% half / {s['total_pct']:.1f}% total) "
                     f"| {s.get('nodes_or_visits','')} | {s.get('opening_book','')}"
                 )
+        if ds.get("teacher_sources"):
+            lines.append("  Teacher Sources:")
+            for t in ds["teacher_sources"]:
+                lines.append(
+                    f"    - {t['source_name']} [{t['pool_id']} | {t['status']}]: "
+                    f"{t.get('nodes_or_visits','')} | {t.get('generator','')}"
+                )
     else:
-        # Dataset manifest.json
         lines.append(
             f"Dataset Manifest: build_id={payload.get('build_id')} | total_written={payload.get('total_written')} "
             f"| audit_pass={payload.get('audit_pass')}"
@@ -397,10 +616,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     p_chk = sub.add_parser("check-config", help="Validate a build_dataset YAML config against the registry")
     p_chk.add_argument("--config", required=True)
-    p_chk.add_argument("--registry", default=str(DEFAULT_REGISTRY_PATH))
-    p_chk.add_argument("--allow-deprecated", action="store_true")
-    p_chk.add_argument("--no-quarantined", action="store_true")
-    p_chk.add_argument("--min-ab-version", type=int, default=2)
+    p_chk.add_argument("--registry", default=None, help="Override registry_path from YAML")
+    p_chk.add_argument("--allow-deprecated", action="store_true", default=None)
+    grp_q = p_chk.add_mutually_exclusive_group()
+    grp_q.add_argument("--allow-quarantined", dest="allow_quarantined", action="store_true", default=None)
+    grp_q.add_argument("--no-quarantined", dest="allow_quarantined", action="store_false")
+    p_chk.add_argument("--min-ab-version", type=int, default=None)
 
     p_rec = sub.add_parser("record-model", help="Generate model_lineage.json linking model -> training -> dataset -> pools")
     p_rec.add_argument("--model", required=True)
@@ -408,6 +629,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rec.add_argument("--label", default="")
     p_rec.add_argument("--s1-config", default="")
     p_rec.add_argument("--s2-config", default="")
+    p_rec.add_argument("--recipe", default="", help="Optional path to training recipe.json for code_sha256 / git_rev")
+    p_rec.add_argument("--training-git-rev", default="", help="Explicit training git revision (overrides recipe.json)")
     p_rec.add_argument("--extra-json", default="{}")
     p_rec.add_argument("--output", required=True)
 
@@ -420,21 +643,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         for pid, e in reg["pools"].items():
             ml = " [MAINLINE]" if e.get("mainline") else ""
             print(
-                f"{pid:22s} | {e['kind']:7s} | {e['status']:11s}{ml:11s} | v{e['format_version']} | "
+                f"{pid:24s} | {e['kind']:7s} | {e['status']:11s}{ml:11s} | v{e['format_version']} | "
                 f"{e['created_date']} | {e.get('rows_raw', 0):>10,} | {e['opening_book']}"
             )
         return 0
 
     if args.cmd == "check-config":
-        reg = load_registry(args.registry)
-        raw = load_yaml_strict(Path(args.config).read_text(encoding="utf-8"))
-        res = validate_sources_against_registry(
-            mcts_sources=raw.get("raw_mcts_sources") or [],
-            ab_sources=raw.get("raw_ab_sources") or [],
-            registry=reg,
-            allow_deprecated=args.allow_deprecated,
-            allow_quarantined=not args.no_quarantined,
-            min_ab_record_version=args.min_ab_version,
+        res = check_build_yaml_config(
+            args.config,
+            registry_override=args.registry,
+            allow_deprecated_override=args.allow_deprecated,
+            allow_quarantined_override=args.allow_quarantined,
+            min_ab_version_override=args.min_ab_version,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
@@ -447,6 +667,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             model_label=args.label,
             s1_config_path=args.s1_config or None,
             s2_config_path=args.s2_config or None,
+            recipe_path=args.recipe or None,
+            training_git_rev=args.training_git_rev or None,
             extra_transforms=extra,
         )
         out_p = Path(args.output)
