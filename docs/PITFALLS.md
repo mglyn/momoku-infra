@@ -67,12 +67,14 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
 
 ## 3. Data, Target-Label & Evaluation Pitfalls (Highest Elo Impact)
 
-### 3.1 Momoku Search-Parameter Coupling Masks & Distorts NNUE Quality
-- **Symptom**: Evaluating a newly trained NNUE only under Momoku's default `20+0.1` clock mode produces misleading depth drops (`-3.4` ply) and hides real Value/Policy differences.
-- **Root causes**:
-  1. `momoku/src/move.cpp` feeds **un-centered raw `nnueLogits`** directly into `PolicyLmr` (`rPly = clamp(3.42 + r2d - 0.252 * raw_logit)`). Because softmax is shift-invariant, trained weights drift freely in `policy_output_bias` (`-2.4` to `+0.2` vs Official `+3.74`), shifting LMR depth by `0.5+` ply unrelated to policy accuracy.
-  2. Momoku's `NNUEValueScale`, `Aspiration`, `Razor`, and `Futility` assume Official's `|cp|` median (`107 cp`); models with sharper `|cp|` (e.g., `167.5 cp`) trigger excessive pruning/re-searches.
-- **Solution**: Always run **`eval/model_checkup.py`** (PR #28): Track 1 frozen `1,600v` Oracle Value/Policy X-Ray (plus optional Raw-Logit Policy-LMR calibration when passing `--raw-logit-probe <bin>`) + Track 2 **50,000-node white-box AB arena** (`PolicyLmrMax=0, RazorMaxDepth=0, FutilityMaxDepth=0, AspirationMinDepth=16, AspirationDeltaBase=200`). Calibrate Momoku search options only after matching Official in Track 2.
+### 3.1 Momoku Search-Parameter Coupling Masks & Distorts NNUE Quality (4-Layer Coupling)
+- **Symptom**: Evaluating a newly trained NNUE only under Momoku's default `20+0.2` clock mode can understate true strength by **`-64 Elo`** (e.g., `P9_28M_hybrid_ab`: **`-39.78`** in White-Box `20+0.2` Clock vs **`-103.73`** in Default `20+0.2` Clock) and cause misleading depth drops (`-3.4` ply).
+- **Root causes (4 verified couplings in `momoku/src/move.cpp` & `src/search.cpp`)**:
+  1. **Policy additive gauge shift (`near_mean`)**: `momoku/src/move.cpp` feeds un-centered raw `nnueLogits` directly into `PolicyLmr` (`rPly = clamp(3.42 + r2d - 0.252 * raw_logit)`). Because softmax is shift-invariant, trained weights drift freely (`near_mean = +4.12` vs Official `+2.68`, `+1.44` shift → `-0.36` ply LMR under-reduction).
+  2. **Policy multiplicative scale (`gap1_5`)**: Temperature sharpening (`T=0.65`) stretches raw logit spread (`gap1_5 = 4.48` vs Official `3.65`, `1.23×`), which simultaneously alters `PolicyLmrScale` slope **and** suppresses `history/counterMove` relative move-ordering weight by `~23%`.
+  3. **Per-position arbitrary offset `c(x)`**: Softmax cross-entropy leaves an arbitrary per-board constant `c(x)` unconstrained across positions; global scalar/affine calibration fixes global mean/spread (`eval/model_checkup.py calibrate`) but cannot remove position-dependent `c(x)` variance.
+  4. **Value tail inflation (`cp_p90_abs` / `cp_std`)**: Even when median `|cp|` is near Official (`107–127 cp`), heavy tails (`cp_p90_abs = 1003` vs Official `692`, `+45%`) trigger excessive `Futility`, `Razor`, and `Aspiration` re-searches.
+- **Solution**: Always run **`eval/model_checkup.py`**: Track 1 frozen `1,600v` Oracle X-Ray (including Track 1C 3-Gap Diagnostic Slices + `--raw-logit-probe` checking `near_mean`, `gap1_5`, and `cp_p90_ratio`) + Track 2 **White-Box AB Arena** (`--arena-mode nodes --nodes 50000` for fast screening; `--arena-mode clock --arena-tc 20+0.2` for authoritative deep verification). Use `eval/model_checkup.py calibrate` to isolate policy affine drift, and retune Momoku search heuristics only after locking NNUE strength in white-box clock search.
 
 ### 3.2 The "Target-Smoothing Loss Mirage" Trap
 - **Symptom**: Mixing smooth 0-visit `b24` targets into sharp search labels slashes training/validation KL loss, making a change look strictly better on internal loss curves while hurting real gameplay.
@@ -105,7 +107,18 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
 
 ### 3.8 Pure MCTS Plateaus on Alpha-Beta Midgames & Static AB `T=260` Regresses `-55 Elo`
 - **Symptom**: Pure MCTS selfplay plateaus on Alpha-Beta midgame tactics regardless of scale; conversely, blending AB Value with a fixed static `0.65/0.25(T=260)/0.10` loses `-25.8` H2H / `-55.4` vs Official.
-- **Solution**: Use `50%` MCTS + `50%` Momoku 50k-node AB selfplay with Rapfi-style **`dynamic_value_lambda` + `WinrateModel(T=200, mate=20000)`**.
+- **Solution**: Maintain a strict **`50%` MCTS + `50%` Momoku 50k-node AB** floor (`67/33` MCTS-heavy `P6_24M` regressed `-22 Elo`), using Rapfi-style **`dynamic_value_lambda` + `WinrateModel(T=200, mate=20000)`**.
+
+### 3.9 Narrow-Opening AB Pools & Draw Flood Collapse Strength Even When Policy Top-3 Rises (`-50 Elo`)
+- **Symptom**: `P8_bal5_20M` (100% `ab_bal5` AB half) lifted `5-12` opening & `13-30` VCT Policy Top-3 above Official and cut unused VQ codes, yet **dropped `-49` to `-52 Elo` across all 3 tracks** (`-102.22` WB Clock vs `-53.22` for `P7_20M`).
+- **Root causes**:
+  1. **Unique-board starvation**: Narrow balanced 5-ply openings reduced unique AB boards by `-37.5%` (`9.45M → 5.90M`, `natural_dup_factor = 1.694×` vs contract cap `<= 1.50`).
+  2. **Draw flood**: Unfiltered balanced selfplay pushed `mean_D` from `0.343 → 0.395` (`five% 74.4% → 63.6%`), violating the gold contract `global.mean_d <= 0.340`.
+- **Solution**: Always verify new AB pools with `datagen/dataset_profile.py --contract datagen/contracts/mix9_freestyle_gold.yaml` before training; filter balanced AB pools to decisive-clean games (`0% draw_cap`) and blend them with wide-opening AB (`60/40` hybrid in `P9_28M_hybrid_ab` → `-39.78` WB Clock).
+
+### 3.10 Unverified Opening Generators & Hard-Cut Ply-Boundary Cliffs
+- **Opening generator trap**: Never launch large-scale AB selfplay without first auditing a small sample (`~1,000` games) for root balance (`med|sc[0]|`), `max_cheb >= 5` wide-board coverage, and zero malformed moves — a bad UHO/opening generator can produce heavily lopsided or center-trapped pools that waste an entire cloud run.
+- **Hard-cut ply-boundary cliff**: Discontinuously switching policy KD alpha at `ply 12/13` (`P4b`, `P5a_ply13`) degrades real-clock stability compared to smooth, continuous `T=0.65` target sharpening.
 
 ---
 

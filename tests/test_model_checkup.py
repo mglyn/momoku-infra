@@ -184,6 +184,14 @@ class TestModelCheckup(unittest.TestCase):
             self.assertAlmostEqual(res["value"]["cp_median_abs"], 155.0)
             self.assertEqual(res["ply_bands"]["0-12"]["count"], 1)
             self.assertEqual(res["ply_bands"]["46+"]["count"], 1)
+            self.assertEqual(set(res["diagnostic_slices"].keys()), {k for k, _ in mc.DIAGNOSTIC_SLICE_ORDER})
+            # p1 has 15 moves and |v|=0.10 -> counted in bal_lt020 and mid13_30_bal
+            self.assertEqual(res["diagnostic_slices"]["bal_lt020"]["count"], 1)
+            self.assertEqual(res["diagnostic_slices"]["mid13_30_bal"]["count"], 1)
+            self.assertEqual(res["diagnostic_slices"]["decisive_ge085"]["count"], 0)
+            # _legal_non_winning_moves starts at (0,0), which has chebyshev distance 7 from (7,7)
+            self.assertEqual(res["diagnostic_slices"]["cheb_ge5"]["count"], 4)
+            self.assertEqual(res["diagnostic_slices"]["cheb_le4"]["count"], 0)
 
             # Fail-closed on eval nnue=0 fallback
             eval_fb = fake_stdout.replace("info eval cp 200 wdl 650 250 100 nnue 1", "info eval cp 200 wdl 650 250 100 nnue 0", 1)
@@ -448,6 +456,210 @@ class TestModelCheckup(unittest.TestCase):
         self.assertNotIn("Test </script> Title", html_out)
         # Missing contract_check must render muted N/A, never green PASS
         self.assertIn('<td class="muted">N/A</td>', html_out)
+
+    def test_calibrate_policy_affine_roundtrip_and_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src = _make_synthetic_weight(
+                tdp / "src.bin.lz4",
+                pol_bias=-2.0,
+                pol_weight_val=0.25,
+            )
+            dst = tdp / "cal.bin.lz4"
+            res = mc.calibrate_policy_affine(
+                src,
+                dst,
+                from_gap15=4.48,
+                target_gap15=3.65,
+                from_near_mean=4.12,
+                target_near_mean=2.68,
+            )
+            exp_scale = 3.65 / 4.48
+            exp_bias_shift = 2.68 - exp_scale * 4.12
+            self.assertAlmostEqual(res["scale"], exp_scale, places=5)
+            self.assertAlmostEqual(res["bias_shift"], exp_bias_shift, places=5)
+            self.assertEqual(res["bytes_modified"], 68)
+            self.assertTrue(res["non_policy_bytes_identical"])
+            self.assertNotEqual(res["input_sha256"], res["output_sha256"])
+
+            # Verify every single non-policy byte is bit-identical and the 17 policy floats match
+            raw_in = lz4.frame.decompress(src.read_bytes())
+            raw_out = lz4.frame.decompress(dst.read_bytes())
+            self.assertEqual(len(raw_in), len(raw_out))
+            pol_off = len(raw_in) - mc.POLICY_OUT_TRAILING_BYTES
+            self.assertEqual(raw_in[:pol_off], raw_out[:pol_off])
+            self.assertEqual(raw_in[pol_off + 68 :], raw_out[pol_off + 68 :])
+            out_vals = struct.unpack_from("<17f", raw_out, pol_off)
+            for w in out_vals[:16]:
+                self.assertAlmostEqual(w, 0.25 * exp_scale, places=5)
+            self.assertAlmostEqual(out_vals[16], -2.0 * exp_scale + exp_bias_shift, places=5)
+
+            # Existing output requires overwrite=True
+            with self.assertRaises(FileExistsError):
+                mc.calibrate_policy_affine(src, dst, scale=1.0, bias_shift=0.0, overwrite=False)
+
+            # CLI subcommand roundtrip with --overwrite and --json-out
+            meta_json = tdp / "cal_meta.json"
+            rc = mc.main(
+                [
+                    "calibrate",
+                    "--input",
+                    str(src),
+                    "--output",
+                    str(dst),
+                    "--scale",
+                    "0.8",
+                    "--bias-shift",
+                    "-0.5",
+                    "--overwrite",
+                    "--json-out",
+                    str(meta_json),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            loaded = json.loads(meta_json.read_text(encoding="utf-8"))
+            self.assertAlmostEqual(loaded["after"]["policy_output_bias"], -2.0 * 0.8 - 0.5, places=5)
+
+            # Invalid parameter combinations & overflow guards
+            with self.assertRaises(ValueError):
+                mc.calibrate_policy_affine(src, tdp / "x1.bin.lz4", scale=0.0)
+            with self.assertRaises(ValueError):
+                mc.calibrate_policy_affine(src, tdp / "x2.bin.lz4", scale=1.0, from_gap15=4.0, target_gap15=3.5)
+            with self.assertRaises(ValueError):
+                mc.calibrate_policy_affine(src, tdp / "x3.bin.lz4", from_near_mean=4.0)
+            with self.assertRaises(ValueError):
+                mc.calibrate_policy_affine(src, tdp / "x4.bin.lz4", scale=1e39)
+            with mock.patch("pathlib.Path.is_symlink", return_value=True):
+                with self.assertRaisesRegex(ValueError, "Refusing to overwrite symlink"):
+                    mc.calibrate_policy_affine(src, tdp / "sym.bin.lz4", scale=1.0, overwrite=True)
+
+    def test_calibration_tail_and_gap_diagnostics_and_clock_arena(self) -> None:
+        ref = {
+            "label": "OFFICIAL",
+            "weight": {"name": "off.bin.lz4", "sha256": "a" * 64, "unused_vq_total": 25620, "policy_output_bias": 3.74},
+            "oracle": {
+                "value": {"spearman_v": 0.686, "cp_median_abs": 107.0, "cp_p90_abs": 692.0},
+                "policy": {"top1_acc": 0.52, "top3_acc": 0.77},
+                "raw_logits": {"near_mean": 2.68, "gap1_5": 3.65},
+            },
+        }
+        cand = {
+            "label": "P9_28M",
+            "weight": {"name": "p9.bin.lz4", "sha256": "b" * 64, "unused_vq_total": 5600, "policy_output_bias": -1.53},
+            "oracle": {
+                "value": {"spearman_v": 0.681, "cp_median_abs": 127.0, "cp_p90_abs": 1003.0},
+                "policy": {"top1_acc": 0.51, "top3_acc": 0.76},
+                "raw_logits": {"near_mean": 4.12, "gap1_5": 4.48},
+            },
+        }
+        cal = mc.compute_calibration_vs_reference(cand, ref)
+        self.assertAlmostEqual(cal["cp_p90_ratio"], 1003.0 / 692.0, places=3)
+        self.assertAlmostEqual(cal["raw_logit_gap1_5_ratio"], 4.48 / 3.65, places=3)
+        self.assertAlmostEqual(cal["recommended_policy_affine"]["scale"], 3.65 / 4.48, places=5)
+        self.assertAlmostEqual(
+            cal["recommended_policy_affine"]["bias_shift"], 2.68 - (3.65 / 4.48) * 4.12, places=5
+        )
+        self.assertEqual(len(cal["warnings"]), 4)
+
+        # Clock mode command construction (white-box vs default search)
+        cmd_wb = mc.build_whitebox_match_command(
+            momoku_repo=Path("rel_momoku"),
+            engine_path=Path("rel_eng"),
+            base_weight=Path("rel_off.bin.lz4"),
+            cand_weight=Path("rel_cand.bin.lz4"),
+            openings_path=Path("rel_open.json"),
+            output_dir=Path("rel_out"),
+            mode="clock",
+            tc="20+0.2",
+            whitebox=True,
+            pairs=10,
+            workers=4,
+        )
+        self.assertIn("--mode", cmd_wb)
+        self.assertIn("clock", cmd_wb)
+        self.assertIn("--tc", cmd_wb)
+        self.assertIn("20+0.2", cmd_wb)
+        self.assertNotIn("--nodes", cmd_wb)
+        self.assertIn("PolicyLmrMax=0", cmd_wb)
+
+        cmd_def = mc.build_whitebox_match_command(
+            momoku_repo=Path("rel_momoku"),
+            engine_path=Path("rel_eng"),
+            base_weight=Path("rel_off.bin.lz4"),
+            cand_weight=Path("rel_cand.bin.lz4"),
+            openings_path=Path("rel_open.json"),
+            output_dir=Path("rel_out"),
+            mode="clock",
+            tc="20+0.2",
+            whitebox=False,
+            pairs=10,
+            workers=4,
+        )
+        self.assertNotIn("PolicyLmrMax=0", cmd_def)
+
+        with self.assertRaises(ValueError):
+            mc._validate_tc("bad_tc")
+        with self.assertRaises(ValueError):
+            mc._validate_tc("0+0.2")
+
+        # Parse default-search clock arena with require_whitebox_options=False + HTML Track 1C/2 render
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            p1 = {
+                "pair_idx": 0,
+                "game_cand_black": {"end": "win_five", "opening_plies": 4, "search": [{"depth": 20}, {"depth": 18}]},
+                "game_cand_white": {"end": "draw_score", "opening_plies": 4, "search": [{"depth": 19}, {"depth": 19}]},
+            }
+            gp = tdp / "games.jsonl"
+            gp.write_text(json.dumps(p1) + "\n", encoding="utf-8")
+            sha = hashlib.sha256(gp.read_bytes()).hexdigest()
+            rep = {
+                "schema": "momoku-sprt-match-v3",
+                "mode": "clock",
+                "tc": "20+0.2",
+                "nodes": None,
+                "games_sha256": sha,
+                "openings_sha256": "deadbeef",
+                "base_options": {"Threads": 1, "Hash": 32},
+                "cand_options": {"Threads": 1, "Hash": 32},
+                "run_errors": [],
+                "sprt": {
+                    "pairs": 1,
+                    "games": 2,
+                    "wins": 1,
+                    "draws": 1,
+                    "losses": 0,
+                    "pentanomial": [0, 0, 0, 1, 0],
+                    "score": 0.75,
+                    "elo": 190.85,
+                    "elo_err95": 300.0,
+                },
+            }
+            (tdp / "report.json").write_text(json.dumps(rep), encoding="utf-8")
+            (tdp / "audit.json").write_text(json.dumps({"status": "PASS", "games_sha256": sha}), encoding="utf-8")
+            parsed = mc.parse_arena_directory(tdp, require_whitebox_options=False)
+            self.assertEqual(parsed["mode"], "clock")
+            self.assertEqual(parsed["tc"], "20+0.2")
+            self.assertFalse(parsed["whitebox"])
+
+            prof = {
+                "label": "P9_28M",
+                "weight": {"name": "p9.bin.lz4", "sha256": "2" * 64, "unused_vq_total": 5600, "policy_output_bias": -1.53},
+                "oracle": {
+                    "value": {"spearman_v": 0.681, "cp_median_abs": 127.0},
+                    "policy": {"top1_acc": 0.51, "top3_acc": 0.76, "mrr": 0.66, "only_move_top1_acc": 0.64, "only_move_miss_gt3_frac": 0.12, "mcts_cross_entropy": 1.69, "mean_entropy": 1.75},
+                    "ply_bands": {},
+                    "diagnostic_slices": {
+                        "open_5_12": {"count": 10, "policy": {"top3_acc": 0.82}, "value": {"spearman_v": 0.51}},
+                        "mid13_30_vct": {"count": 0},
+                    },
+                },
+                "contract_check": None,
+                "whitebox_arena": parsed,
+            }
+            html_out = mc.render_html_report([prof])
+            self.assertIn("Track 1C: 3-Gap Diagnostic Slices", html_out)
+            self.assertIn("Default 20+0.2", html_out)
 
 
 if __name__ == "__main__":
