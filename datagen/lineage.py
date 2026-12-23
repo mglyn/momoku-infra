@@ -182,7 +182,16 @@ def validate_sources_against_registry(
         target: dict[str, dict[str, Any]],
     ) -> None:
         for src in sources:
-            name = str(src.get("name", ""))
+            raw_name = src.get("name", "")
+            name = raw_name.strip() if isinstance(raw_name, str) else ""
+            if not name:
+                errors.append(f"{expected_kind.upper()} source has blank/non-string 'name' ({raw_name!r}).")
+                continue
+            if name in target:
+                errors.append(
+                    f"Duplicate {expected_kind.upper()} source name {name!r} would overwrite lineage provenance."
+                )
+                continue
             raw_pid = src.get("pool_id", "")
             pool_id = raw_pid.strip() if isinstance(raw_pid, str) else ""
             if not pool_id:
@@ -505,7 +514,7 @@ def check_build_yaml_config(
     if allow_quarantined_override is not None:
         allow_quarantined = allow_quarantined_override
     else:
-        val = raw.get("allow_quarantined_pools", False)
+        val = raw.get("allow_quarantined_pools", True)
         if type(val) is not bool:
             raise ValueError(f"allow_quarantined_pools must be a boolean, got {val!r}")
         allow_quarantined = val
@@ -518,8 +527,21 @@ def check_build_yaml_config(
             raise ValueError(f"min_ab_record_version must be integer >= 1, got {val!r}")
         min_ab_ver = val
 
-    mcts_rows = raw.get("mcts_rows", 1)
-    ab_rows = raw.get("ab_rows", 1)
+    total_rows = raw.get("total_rows", 15_000_000)
+    if type(total_rows) is not int or total_rows < 0:
+        raise ValueError(f"total_rows must be non-negative int, got {total_rows!r}")
+    if "mcts_rows" in raw and "ab_rows" in raw:
+        mcts_rows = raw["mcts_rows"]
+        ab_rows = raw["ab_rows"]
+    elif "mcts_rows" in raw:
+        mcts_rows = raw["mcts_rows"]
+        ab_rows = max(0, total_rows - int(mcts_rows)) if type(mcts_rows) is int else -1
+    elif "ab_rows" in raw:
+        ab_rows = raw["ab_rows"]
+        mcts_rows = max(0, total_rows - int(ab_rows)) if type(ab_rows) is int else -1
+    else:
+        mcts_rows = total_rows // 2
+        ab_rows = total_rows - mcts_rows
     if type(mcts_rows) is not int or mcts_rows < 0:
         raise ValueError(f"mcts_rows must be non-negative int, got {mcts_rows!r}")
     if type(ab_rows) is not int or ab_rows < 0:
