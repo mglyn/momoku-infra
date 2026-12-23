@@ -6,10 +6,12 @@ from __future__ import annotations
 import gzip
 import json
 import math
+import os
 from pathlib import Path
 import random
 import sys
 import tempfile
+from typing import Any
 import unittest
 
 import numpy as np
@@ -2136,6 +2138,331 @@ ply_ge55_frac: 0.0
             by_ply2 = {int(plys2[i]): pt2[i] for i in range(len(plys2))}
             np.testing.assert_allclose(by_ply2[12], _canon_pol(bn12, (0.75 * tp12 + 0.25 * rp12).astype(np.float32)), atol=2e-3)
             np.testing.assert_allclose(by_ply2[13], _canon_pol(bn13, rp13.astype(np.float32)), atol=2e-3)
+
+    def test_fast_build_parallel_and_serial_bit_exact_with_shaping_and_exclusions(self) -> None:
+        """Parallel workers=4 must be 100% bit-exact with serial workers=1 even with draw shaping & holdout exclusions."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            mcts_dir = tdp / "mcts_raw"
+            ab_dir = tdp / "ab_raw"
+            tea_dir = tdp / "tea_evalraw"
+            mcts_dir.mkdir()
+            ab_dir.mkdir()
+            tea_dir.mkdir()
+
+            # Build 3 multi-shard MCTS files and 3 multi-shard AB files with both decisive and draw games
+            all_tea_bn: list[np.ndarray] = []
+            all_tea_wld: list[np.ndarray] = []
+            all_tea_pol: list[np.ndarray] = []
+            excl_moves: list[list[str]] = []
+
+            def _valid_pol(seq: list[tuple[int, int]]) -> np.ndarray:
+                occ = {y * 15 + x for x, y in seq}
+                p = np.zeros(bod.HW, dtype=np.float32)
+                free = [c for c in range(bod.HW) if c not in occ]
+                p[free[0]] = 0.7
+                p[free[1]] = 0.3
+                return p
+
+            for fidx in range(3):
+                m_bns, m_wlds, m_td0s, m_pols = [], [], [], []
+                for gidx in range(12):
+                    seq = _make_strictly_non_terminal_moves(8 + (gidx % 10), seed=1000 + fidx * 100 + gidx)
+                    if fidx == 0 and gidx == 0:
+                        excl_moves.append([f"{x},{y}" for x, y in seq])
+                    bn, _ = _pack_board_from_moves(seq)
+                    is_draw = (gidx % 2 == 0)
+                    wld = np.array([0.2, 0.2, 0.6], dtype=np.float32) if is_draw else np.array([0.7, 0.2, 0.1], dtype=np.float32)
+                    td0 = np.array([0.0, 0.0, 1.0], dtype=np.float32) if is_draw else np.array([1.0, 0.0, 0.0], dtype=np.float32)
+                    pol = _valid_pol(seq)
+                    m_bns.append(bn)
+                    m_wlds.append(wld)
+                    m_td0s.append(td0)
+                    m_pols.append(pol)
+                    all_tea_bn.append(bn)
+                    all_tea_wld.append(np.array([0.35, 0.35, 0.30], dtype=np.float32))
+                    all_tea_pol.append(pol)
+                gt = np.zeros((len(m_bns), 27), dtype=np.float32)
+                gt[:, 0:3] = np.stack(m_td0s)
+                gt[:, 16:19] = np.stack(m_wlds)
+                gt[:, 25:27] = 1.0
+                pt = np.zeros((len(m_bns), 2, bod.HW + 1), dtype=np.float32)
+                pt[:, 0, :bod.HW] = np.stack(m_pols)
+                np.savez_compressed(
+                    mcts_dir / f"m_{fidx:02d}.npz",
+                    binaryInputNCHWPacked=np.stack(m_bns),
+                    globalTargetsNC=gt,
+                    policyTargetsNCMove=pt,
+                )
+
+                ab_records = []
+                for gidx in range(6):
+                    seq = _make_strictly_non_terminal_moves(12, seed=2000 + fidx * 100 + gidx)
+                    if fidx == 1 and gidx == 0:
+                        excl_moves.append([f"{x},{y}" for x, y in seq[:6]])
+                    is_draw = (gidx % 2 == 0)
+                    ab_records.append(
+                        {
+                            "v": 2,
+                            "op": 3,
+                            "w": "D" if is_draw else "B",
+                            "end": "draw_score" if is_draw else "five",
+                            "mv": [f"{x},{y}" for x, y in seq],
+                            "sc": [0 if is_draw else 150] * (len(seq) - 3),
+                            "dp": [10] * (len(seq) - 3),
+                            "bd": [""] * (len(seq) - 3),
+                        }
+                    )
+                    for step in range(3, len(seq)):
+                        bn_a, _ = _pack_board_from_moves(seq[:step])
+                        pol_a = _valid_pol(seq[:step])
+                        all_tea_bn.append(bn_a)
+                        all_tea_wld.append(np.array([0.4, 0.3, 0.3], dtype=np.float32))
+                        all_tea_pol.append(pol_a)
+                with gzip.open(ab_dir / f"ab_{fidx:02d}.jsonl.gz", "wt", encoding="utf-8") as fh:
+                    for rec in ab_records:
+                        fh.write(json.dumps(rec) + "\n")
+
+            # Split teacher into 3 shards to exercise parallel Phase 1
+            n_tea = len(all_tea_bn)
+            for ti in range(3):
+                lo = (ti * n_tea) // 3
+                hi = ((ti + 1) * n_tea) // 3
+                np.savez_compressed(
+                    tea_dir / f"tea_{ti:02d}.npz",
+                    binaryInputNCHWPacked=np.stack(all_tea_bn[lo:hi]),
+                    teacher_val=np.stack(all_tea_wld[lo:hi]),
+                    teacher_pol=np.stack(all_tea_pol[lo:hi]),
+                )
+
+            excl_json = tdp / "excl.json"
+            excl_json.write_text(
+                json.dumps([{"id": f"e{i}", "moves": m} for i, m in enumerate(excl_moves)]),
+                encoding="utf-8",
+            )
+
+            def _make_cfg(out_sub: str, *, workers: int, compress_level: int) -> bod.DatasetBuildConfig:
+                return bod.DatasetBuildConfig(
+                    output_dir=str(tdp / out_sub),
+                    teacher_sources=[bod.TeacherSourceSpec(name="tea", src_dir=str(tea_dir), mode="evalraw_npz")],
+                    raw_mcts_sources=[bod.RawMctsSourceSpec(name="m0", src_dir=str(mcts_dir))],
+                    raw_ab_sources=[bod.RawAbSourceSpec(name="a0", src_dir=str(ab_dir), default_version=2)],
+                    exclude_json_books=[str(excl_json)],
+                    total_rows=40,
+                    mcts_rows=20,
+                    ab_rows=20,
+                    ply_lt55_frac=1.0,
+                    ply_ge55_frac=0.0,
+                    num_buckets=4,
+                    shard_size=15,
+                    mcts_draw_keep_prob=0.65,
+                    ab_draw_keep_prob=0.65,
+                    workers=workers,
+                    npz_compress_level=compress_level,
+                    auto_profile=True,
+                    seed=12345,
+                )
+
+            man1 = bod.run_build(_make_cfg("out_w1_l1", workers=1, compress_level=1))
+            man4 = bod.run_build(_make_cfg("out_w4_l1", workers=4, compress_level=1))
+            man4_l0 = bod.run_build(_make_cfg("out_w4_l0", workers=4, compress_level=0))
+            man4_l6 = bod.run_build(_make_cfg("out_w4_l6", workers=4, compress_level=6))
+
+            self.assertTrue(man1["audit_pass"])
+            self.assertTrue(man4["audit_pass"])
+            self.assertTrue(man4_l0["audit_pass"])
+            self.assertTrue(man4_l6["audit_pass"])
+            self.assertEqual(man1["phase2a_mcts"]["dropped_draw_shaping_rows"], man4["phase2a_mcts"]["dropped_draw_shaping_rows"])
+            self.assertEqual(man1["phase2b_ab"]["dropped_draw_shaping_rows"], man4["phase2b_ab"]["dropped_draw_shaping_rows"])
+            self.assertEqual(man1["phase2a_mcts"]["leak_excluded"], man4["phase2a_mcts"]["leak_excluded"])
+            self.assertEqual(man1["phase2b_ab"]["leak_excluded"], man4["phase2b_ab"]["leak_excluded"])
+            self.assertGreater(man1["phase2a_mcts"]["leak_excluded"], 0)
+            self.assertGreater(man1["phase2b_ab"]["leak_excluded"], 0)
+
+            # Bit-exact shard arrays across workers=1 vs workers=4 AND compress_level 0 / 1 / 6!
+            aud1 = json.loads((tdp / "out_w1_l1" / bod.AUDIT_FILENAME).read_text(encoding="utf-8"))
+            aud4 = json.loads((tdp / "out_w4_l1" / bod.AUDIT_FILENAME).read_text(encoding="utf-8"))
+            self.assertNotIn("_profile_chunks", aud1)
+            self.assertNotIn("_profile_chunks", aud4)
+            self.assertEqual(aud1["shard_sha256s"], aud4["shard_sha256s"])
+            for sname in sorted(aud1["shard_sha256s"].keys()):
+                with np.load(tdp / "out_w1_l1" / sname) as z1, np.load(tdp / "out_w4_l0" / sname) as z0, np.load(tdp / "out_w4_l6" / sname) as z6:
+                    for key in ("binaryInputNCHWPacked", "globalInputNC", "globalTargetsNC", "policyTargetsNCMove"):
+                        np.testing.assert_array_equal(z1[key], z0[key])
+                        np.testing.assert_array_equal(z1[key], z6[key])
+
+            # Single-pass auto_profile must match standalone profile_npz_dataset()!
+            prof_single = json.loads((tdp / "out_w4_l1" / bod.PROFILE_FILENAME).read_text(encoding="utf-8"))
+            prof_standalone = bod.profile_npz_dataset(tdp / "out_w4_l1", name="out_w4_l1", workers=2, seed=12345)
+            self.assertEqual(prof_single["global"], prof_standalone["global"])
+            self.assertEqual(prof_single["ply_bands"], prof_standalone["ply_bands"])
+            self.assertEqual(prof_single["diversity"], prof_standalone["diversity"])
+
+    def test_teacher_cache_hit_first_occurrence_dedup_corruption_rebuild_and_invalidation(self) -> None:
+        """Teacher cache must deduplicate preserving first-occurrence precedence, hit identically, rebuild on corruption, and invalidate on source change."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            mcts_dir = tdp / "mcts"
+            tea1_dir = tdp / "tea1"
+            tea2_dir = tdp / "tea2"
+            cache_dir = tdp / "tea_cache"
+            mcts_dir.mkdir()
+            tea1_dir.mkdir()
+            tea2_dir.mkdir()
+
+            bns, m_wlds, m_pols = [], [], []
+            t1_wlds, t2_wlds = [], []
+            for i in range(16):
+                seq = _make_strictly_non_terminal_moves(10, seed=3000 + i)
+                bn_i, _ = _pack_board_from_moves(seq)
+                bns.append(bn_i)
+                m_wlds.append(np.array([0.5, 0.3, 0.2], dtype=np.float32))
+                occ = {y * 15 + x for x, y in seq}
+                p = np.zeros(bod.HW, dtype=np.float32)
+                free = [c for c in range(bod.HW) if c not in occ]
+                p[free[0]] = 0.75
+                p[free[1]] = 0.25
+                m_pols.append(p)
+                # Source 1 vs Source 2 give DISTINCT WLD for the exact same boards — Source 1 must win!
+                t1_wlds.append(np.array([0.90, 0.05, 0.05], dtype=np.float32))
+                t2_wlds.append(np.array([0.10, 0.80, 0.10], dtype=np.float32))
+
+            gt = np.zeros((16, 27), dtype=np.float32)
+            gt[:, 0:3] = np.stack(m_wlds)
+            gt[:, 16:19] = np.stack(m_wlds)
+            gt[:, 25:27] = 1.0
+            pt = np.zeros((16, 2, bod.HW + 1), dtype=np.float32)
+            pt[:, 0, :bod.HW] = np.stack(m_pols)
+            np.savez_compressed(mcts_dir / "m0.npz", binaryInputNCHWPacked=np.stack(bns), globalTargetsNC=gt, policyTargetsNCMove=pt)
+            np.savez_compressed(tea1_dir / "t1.npz", binaryInputNCHWPacked=np.stack(bns), teacher_val=np.stack(t1_wlds), teacher_pol=np.stack(m_pols))
+            np.savez_compressed(tea2_dir / "t2.npz", binaryInputNCHWPacked=np.stack(bns), teacher_val=np.stack(t2_wlds), teacher_pol=np.stack(m_pols))
+
+            def _cfg(out_name: str, use_cache: bool) -> bod.DatasetBuildConfig:
+                return bod.DatasetBuildConfig(
+                    output_dir=str(tdp / out_name),
+                    teacher_cache_dir=str(cache_dir) if use_cache else "",
+                    teacher_sources=[
+                        bod.TeacherSourceSpec(name="t1", src_dir=str(tea1_dir), mode="evalraw_npz"),
+                        bod.TeacherSourceSpec(name="t2", src_dir=str(tea2_dir), mode="evalraw_npz"),
+                    ],
+                    raw_mcts_sources=[bod.RawMctsSourceSpec(name="m0", src_dir=str(mcts_dir))],
+                    raw_ab_sources=[],
+                    total_rows=16,
+                    mcts_rows=16,
+                    ab_rows=0,
+                    ply_lt55_frac=1.0,
+                    ply_ge55_frac=0.0,
+                    num_buckets=4,
+                    shard_size=16,
+                    kd_alpha=1.0,
+                    workers=2,
+                    seed=7,
+                )
+
+            man_nocache = bod.run_build(_cfg("out_nocache", False))
+            man_miss = bod.run_build(_cfg("out_miss", True))
+            self.assertFalse(man_miss["phase1_teachers"]["cache_hit"])
+            self.assertEqual(man_miss["phase1_teachers"]["total_indexed"], 32)
+            self.assertEqual(man_miss["phase1_teachers"]["unique_indexed"], 16)
+
+            # Cached buckets must still exist after keep_temp=False build!
+            entry_dir = Path(man_miss["phase1_teachers"]["cache_dir"])
+            for b in range(4):
+                self.assertTrue((entry_dir / f"tea_b{b:02d}.bin").is_file())
+
+            # Second build hits cache and matches uncached output bit-for-bit (and keeps Source 1 WLD=0.90!)
+            man_hit = bod.run_build(_cfg("out_hit", True))
+            self.assertTrue(man_hit["phase1_teachers"]["cache_hit"])
+            self.assertEqual(man_hit["phase1_teachers"]["cache_fingerprint"], man_miss["phase1_teachers"]["cache_fingerprint"])
+            aud_nc = json.loads((tdp / "out_nocache" / bod.AUDIT_FILENAME).read_text(encoding="utf-8"))
+            aud_hit = json.loads((tdp / "out_hit" / bod.AUDIT_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(aud_nc["shard_sha256s"], aud_hit["shard_sha256s"])
+            with np.load(tdp / "out_hit" / "mix9_ds_0000.npz") as zh:
+                np.testing.assert_allclose(zh["globalTargetsNC"][:, 16], 0.90, atol=1e-5)
+
+            # Corrupt a cached bucket byte -> must fail SHA-256 verification and cleanly rebuild!
+            corrupt_target = next(entry_dir / f"tea_b{b:02d}.bin" for b in range(4) if (entry_dir / f"tea_b{b:02d}.bin").stat().st_size > 0)
+            orig_bytes = bytearray(corrupt_target.read_bytes())
+            orig_bytes[0] ^= 0xFF
+            corrupt_target.write_bytes(bytes(orig_bytes))
+            man_rebuilt = bod.run_build(_cfg("out_rebuilt", True))
+            self.assertFalse(man_rebuilt["phase1_teachers"]["cache_hit"])
+            aud_reb = json.loads((tdp / "out_rebuilt" / bod.AUDIT_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(aud_nc["shard_sha256s"], aud_reb["shard_sha256s"])
+
+            # Mutate Source 1 teacher file (change WLD + size/mtime) -> must miss cache with new fingerprint!
+            t1_new_wlds = [np.array([0.70, 0.20, 0.10], dtype=np.float32) for _ in range(16)]
+            np.savez_compressed(tea1_dir / "t1.npz", binaryInputNCHWPacked=np.stack(bns), teacher_val=np.stack(t1_new_wlds), teacher_pol=np.stack(m_pols))
+            st = (tea1_dir / "t1.npz").stat()
+            os.utime(tea1_dir / "t1.npz", ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+            man_inv = bod.run_build(_cfg("out_invalidated", True))
+            self.assertFalse(man_inv["phase1_teachers"]["cache_hit"])
+            self.assertNotEqual(man_inv["phase1_teachers"]["cache_fingerprint"], man_miss["phase1_teachers"]["cache_fingerprint"])
+            with np.load(tdp / "out_invalidated" / "mix9_ds_0000.npz") as zi:
+                np.testing.assert_allclose(zi["globalTargetsNC"][:, 16], 0.70, atol=1e-5)
+
+    def test_fast_build_config_and_cli_validation_guards(self) -> None:
+        """Fail-closed validation for workers, npz_compress_level, and teacher_cache_dir collisions."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            tea_dir = tdp / "tea"
+            mcts_dir = tdp / "mcts"
+            out_dir = tdp / "out"
+            tea_dir.mkdir()
+            mcts_dir.mkdir()
+            reg_file = tdp / "not_a_dir.txt"
+            reg_file.write_text("x", encoding="utf-8")
+
+            def _base(**kw: Any) -> bod.DatasetBuildConfig:
+                params: dict[str, Any] = dict(
+                    output_dir=str(out_dir),
+                    teacher_sources=[bod.TeacherSourceSpec(name="t", src_dir=str(tea_dir), mode="evalraw_npz")],
+                    raw_mcts_sources=[bod.RawMctsSourceSpec(name="m", src_dir=str(mcts_dir))],
+                    raw_ab_sources=[],
+                    total_rows=10,
+                    mcts_rows=10,
+                    ab_rows=0,
+                )
+                params.update(kw)
+                return bod.DatasetBuildConfig(**params)
+
+            with self.assertRaises(ValueError):
+                bod.validate_build_config(_base(workers=-1))
+            with self.assertRaises(ValueError):
+                bod.validate_build_config(_base(workers=True))  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                bod.validate_build_config(_base(npz_compress_level=-1))
+            with self.assertRaises(ValueError):
+                bod.validate_build_config(_base(npz_compress_level=10))
+            with self.assertRaises(ValueError):
+                bod.validate_build_config(_base(npz_compress_level=False))  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                bod.validate_build_config(_base(teacher_cache_dir="   "))
+            with self.assertRaises(ValueError):
+                bod.validate_build_config(_base(teacher_cache_dir=str(reg_file)))
+            # Overlap between teacher_cache_dir and output_dir or input source dir must fail closed!
+            with self.assertRaises(ValueError):
+                bod.validate_build_config(_base(teacher_cache_dir=str(out_dir)))
+            with self.assertRaises(ValueError):
+                bod.validate_build_config(_base(teacher_cache_dir=str(tea_dir)))
+
+            # Empty --teacher-cache-dir CLI override must fail closed (exit 2)
+            cfg_yaml = tdp / "cfg.yaml"
+            cfg_yaml.write_text(
+                yaml.safe_dump(
+                    {
+                        "output_dir": str(out_dir),
+                        "teacher_sources": [{"name": "t", "src_dir": str(tea_dir), "mode": "evalraw_npz"}],
+                        "raw_mcts_sources": [{"name": "m", "src_dir": str(mcts_dir)}],
+                        "raw_ab_sources": [],
+                        "total_rows": 10,
+                        "mcts_rows": 10,
+                        "ab_rows": 0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(bod.main(["build", "--config", str(cfg_yaml), "--teacher-cache-dir", ""]), 2)
 
 
 if __name__ == "__main__":

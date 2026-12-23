@@ -147,7 +147,10 @@ exclude_jsonl_bench:
 
 ```bash
 # Build audited dataset from a YAML source manifest
-bash scripts/pipeline.sh build-dataset --config /path/to/build_config.yaml
+# Tip: pass --teacher-cache-dir to reuse SHA-256-verified deduplicated Phase 1 teacher buckets across recipe iterations,
+# --workers (0=auto <= min(8, nproc//2)), and --npz-compress-level (default 1 for fast zlib).
+bash scripts/pipeline.sh build-dataset --config /path/to/build_config.yaml \
+  --teacher-cache-dir /path/to/teacher_index_cache
 
 # Independent reload-from-disk audit (pass holdout books to re-verify 8-sym zero leakage)
 bash scripts/pipeline.sh audit-dataset \
