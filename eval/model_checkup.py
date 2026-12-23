@@ -89,6 +89,7 @@ DEFAULT_ARENA_SEED = 20261217
 VALID_ARENA_MODES: tuple[str, ...] = ("nodes", "clock")
 WHITEBOX_UCI_OPTIONS: tuple[tuple[str, int], ...] = (
     ("PolicyLmrMax", 0),
+    ("PolicyPruneMaxDepth", 0),
     ("RazorMaxDepth", 0),
     ("FutilityMaxDepth", 0),
     ("AspirationMinDepth", 16),

@@ -124,6 +124,13 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
 - **Opening generator trap**: Never launch large-scale AB selfplay without first auditing a small sample (`~1,000` games) for root balance (`med|sc[0]|`), `max_cheb >= 5` wide-board coverage, and zero malformed moves — a bad UHO/opening generator can produce heavily lopsided or center-trapped pools that waste an entire cloud run.
 - **Hard-cut ply-boundary cliff**: Discontinuously switching policy KD alpha at `ply 12/13` (`P4a_phase12`, `P5a_ply13`) degrades real-clock stability compared to smooth, continuous `T=0.65` target sharpening.
 
+### 3.11 Legacy `WB5` Omitted `PolicyPruneMaxDepth=0` (`+57.2 Elo` Mirage) & Unregistered Deprecated AB Pools (`AB-v1/v2`)
+- **Legacy `WB5` mirage (`Diag C`)**: `WHITEBOX_UCI_OPTIONS` originally disabled only 5 parameters and left `PolicyPruneMaxDepth=16` active (`z_eff < 11.625 - 0.75 * d` hard `break`). Because `OFFICIAL` has lower raw `z_5 = 7.07` than our `T=0.65` models (`8.34–8.76`), disabling `PolicyLmr` while leaving `PolicyPrune` on selectively crippled `OFFICIAL` (`base bm/dbm = 3/5 → 1/1` once disabled), artificially inflating `P9_raw` by **`+57.2 Elo`** (`WB5 -39.78` vs **True `WB6 -96.94`**, `gsha=e98db07987`). Similarly, per-position `log_softmax + 11.69f` in `MovePicker::extraScore()` failed Gate A on `OFFICIAL` (`-12.39 ± 9.38`, `H0_REJECTED`, `-1.92` ply) because it destroyed `OFFICIAL`'s cross-position `LSE` (`11.70 ± 2.25`) adaptive scheduling across `PolicyPrune` and `PolicyLmr`.
+- **Silent re-injection of deprecated AB pools (`AB-v1/v2`)**: Early AB batches `AB-v1a/v1b` (Dec 15 `v1` format missing `bd` exact/bound tags, `bd="?"`) and `AB-v2a/v2b` (Dec 18 weak self-trained `v7.1` `-150..-200 Elo` selfplay at `20k` nodes) were left unregistered and undeleted, and `60.4%` (`8.45M` rows) of them were mixed back into `P9/P10a/P10b/P10c` when compensating for `AB-v3-bal5`'s narrow openings.
+- **Solutions (enforced in code)**:
+  1. `eval/model_checkup.py` `WHITEBOX_UCI_OPTIONS` now includes **`("PolicyPruneMaxDepth", 0)`** (`WB6`). Never compare legacy `WB5` scores with `WB6`.
+  2. All raw pools are now registered in [`datagen/data_registry.yaml`](../datagen/data_registry.yaml) and documented in [`docs/DATA_REGISTRY.md`](DATA_REGISTRY.md). Production dataset builds MUST set `registry_path: datagen/data_registry.yaml`, `allow_deprecated_pools: false`, and `min_ab_record_version: 2` so `build_dataset.py` rejects deprecated pools and `v1` missing-`bd` AB records fail-closed and writes complete `pool_lineage` into `manifest.json`.
+
 ---
 
 ## 4. Infrastructure & Ops Pitfalls
