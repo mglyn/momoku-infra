@@ -200,17 +200,19 @@ Never judge data or target-label changes by training/validation loss on modified
    - **Default `master` `20+0.2` Clock** (`--arena-mode clock --arena-tc 20+0.2 --arena-no-whitebox`): Production Momoku strength with unmodified heuristics.
 
 ```bash
-# Track 1 + Track 2 White-Box 20+0.2 Clock (250 pairs = 500 games on stc_tune_256.json):
+# Track 1 (+ raw-logit probe) + Track 2 White-Box 20+0.2 Clock (250 pairs = 500 games on stc_tune_256.json):
+# Note: omit --workers to use the safe <= physical_cores auto-cap (e.g., 32 on 64-vCPU, 16 on 32-vCPU, 12 on 24-CPU hosts).
 bash scripts/pipeline.sh compare-models \
   --ref OFFICIAL=/path/to/official_mix9.bin.lz4 \
   --candidates cand=/path/to/run_full/model.bin.lz4 \
   --engine /path/to/momoku_release \
   --oracle /path/to/oracle_bench_1600.jsonl \
+  --raw-logit-probe /path/to/raw_logit_probe \
   --with-arena \
   --arena-mode clock --arena-tc 20+0.2 \
   --momoku-repo /path/to/momoku \
   --openings /path/to/momoku/bench/openings/stc_tune_256.json \
-  --pairs 250 --workers 32 \
+  --pairs 250 --seed 20261221 \
   --output /path/to/checkup_wb_clock
 
 # Track 2 Default master 20+0.2 Clock (add --arena-no-whitebox on the exact same momoku git_rev):
@@ -219,11 +221,12 @@ bash scripts/pipeline.sh compare-models \
   --candidates cand=/path/to/run_full/model.bin.lz4 \
   --engine /path/to/momoku_release \
   --oracle /path/to/oracle_bench_1600.jsonl \
+  --raw-logit-probe /path/to/raw_logit_probe \
   --with-arena \
   --arena-mode clock --arena-tc 20+0.2 --arena-no-whitebox \
   --momoku-repo /path/to/momoku \
   --openings /path/to/momoku/bench/openings/stc_tune_256.json \
-  --pairs 250 --workers 32 \
+  --pairs 250 --seed 20261221 \
   --output /path/to/checkup_default_clock
 ```
 
