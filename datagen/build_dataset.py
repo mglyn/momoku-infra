@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -41,6 +41,7 @@ import tempfile
 import time
 from typing import Any
 import uuid
+import zipfile
 
 import numpy as np
 import yaml
@@ -213,6 +214,10 @@ MANIFEST_FILENAME = "manifest.json"
 PROFILE_FILENAME = "profile.json"
 REPORT_HTML_FILENAME = "dataset_report.html"
 BUILD_LOCK_FILENAME = ".build.lock"
+TEACHER_CACHE_SCHEMA_VERSION = 1
+TEACHER_CACHE_META_FILENAME = "cache_meta.json"
+TEACHER_CACHE_LOCK_FILENAME = ".teacher_cache.lock"
+DEFAULT_NPZ_COMPRESS_LEVEL = 1
 _FINE_PLY_BAND_MAP: dict[str, tuple[int, int]] = {lbl: (lo, hi) for lbl, lo, hi in FINE_PLY_BANDS}
 
 VALID_TEACHER_MODES = ("paired_teacher", "pure_b24_npz", "evalraw_npz")
@@ -424,6 +429,9 @@ class DatasetBuildConfig:
     exclude_json_books: list[str] = field(default_factory=list)
     exclude_jsonl_bench: list[str] = field(default_factory=list)
     temp_root: str = ""
+    teacher_cache_dir: str = ""
+    workers: int = 0
+    npz_compress_level: int = DEFAULT_NPZ_COMPRESS_LEVEL
     shard_prefix: str = "mix9_ds"
     shard_size: int = 50000
     num_buckets: int = 16
@@ -471,6 +479,23 @@ class DatasetBuildConfig:
         self.overwrite = _strict_bool_value("overwrite", self.overwrite)
         self.keep_temp = _strict_bool_value("keep_temp", self.keep_temp)
         self.auto_profile = _strict_bool_value("auto_profile", self.auto_profile)
+
+
+def _resolve_workers(workers: int) -> int:
+    """Resolve effective worker count; 0 auto-caps to <= min(8, physical_cores_est)."""
+    if workers == 0:
+        return min(8, max(1, (os.cpu_count() or 1) // 2))
+    return max(1, int(workers))
+
+
+def _save_npz_fast(path: Path, arrays: Mapping[str, np.ndarray], compress_level: int) -> None:
+    """Write a standard `.npz` archive with configurable zlib compression level (0=stored, 1..9=deflated)."""
+    compression = zipfile.ZIP_STORED if compress_level == 0 else zipfile.ZIP_DEFLATED
+    level = None if compress_level == 0 else int(compress_level)
+    with zipfile.ZipFile(path, "w", compression=compression, compresslevel=level) as zf:
+        for name, arr in arrays.items():
+            with zf.open(f"{name}.npy", "w", force_zip64=True) as fh:
+                np.lib.format.write_array(fh, np.ascontiguousarray(arr), allow_pickle=False)
 
 
 def hash_buckets(canon_board: np.ndarray, num_buckets: int) -> np.ndarray:
@@ -941,6 +966,19 @@ def validate_build_config(cfg: DatasetBuildConfig) -> None:
             raise FileNotFoundError(f"Distribution contract file not found: {cfg.contract_path}")
         raw_contract = load_yaml_strict(cp.read_text(encoding="utf-8"))
         validate_contract_schema(raw_contract)
+    if type(cfg.workers) is not int or cfg.workers < 0:
+        raise ValueError(f"workers must be a non-negative integer, got {cfg.workers!r}")
+    if type(cfg.npz_compress_level) is not int or not (0 <= cfg.npz_compress_level <= 9):
+        raise ValueError(f"npz_compress_level must be an integer in [0, 9], got {cfg.npz_compress_level!r}")
+    if not isinstance(cfg.teacher_cache_dir, str):
+        raise ValueError(
+            f"teacher_cache_dir must be a string path, got {type(cfg.teacher_cache_dir).__name__}"
+        )
+    if cfg.teacher_cache_dir and not cfg.teacher_cache_dir.strip():
+        raise ValueError("teacher_cache_dir must not be whitespace-only.")
+    cfg.teacher_cache_dir = cfg.teacher_cache_dir.strip()
+    if cfg.teacher_cache_dir and Path(cfg.teacher_cache_dir).exists() and not Path(cfg.teacher_cache_dir).is_dir():
+        raise ValueError(f"teacher_cache_dir exists and is not a directory: {cfg.teacher_cache_dir}")
     if not (0.0 <= cfg.min_source_frac <= 1.0):
         raise ValueError(f"min_source_frac must be in [0, 1], got {cfg.min_source_frac}")
     if cfg.max_row_deficit < 0:
@@ -991,6 +1029,11 @@ def validate_build_config(cfg: DatasetBuildConfig) -> None:
     _check_no_dir_overlap(protected_dirs, cfg.output_dir)
     if cfg.temp_root:
         _check_no_dir_overlap(protected_dirs + [cfg.output_dir], cfg.temp_root)
+    if cfg.teacher_cache_dir:
+        cache_check_dirs = protected_dirs + [cfg.output_dir]
+        if cfg.temp_root:
+            cache_check_dirs.append(cfg.temp_root)
+        _check_no_dir_overlap(cache_check_dirs, cfg.teacher_cache_dir)
 
 
 def _managed_top_level_shards(out_dir: Path, shard_prefix: str) -> list[Path]:
@@ -1056,9 +1099,9 @@ def _preflight_inputs_and_output_dir(cfg: DatasetBuildConfig, out_dir: Path) -> 
 
 
 @contextmanager
-def _build_lock(output_dir: Path):
-    output_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = output_dir / BUILD_LOCK_FILENAME
+def _dir_lock(target_dir: Path, lock_filename: str, label: str):
+    target_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = target_dir / lock_filename
     try:
         fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         try:
@@ -1068,7 +1111,7 @@ def _build_lock(output_dir: Path):
     except OSError as exc:
         if exc.errno == errno.EEXIST:
             raise DatasetAuditError(
-                f"Another dataset build holds lock {lock_path}; refusing concurrent build into {output_dir}."
+                f"Another {label} holds lock {lock_path}; refusing concurrent access to {target_dir}."
             ) from exc
         raise
     try:
@@ -1080,169 +1123,250 @@ def _build_lock(output_dir: Path):
             pass
 
 
-def _phase1_index_teachers(cfg: DatasetBuildConfig, work_dir: Path, inv_perms: np.ndarray) -> dict[str, Any]:
+@contextmanager
+def _build_lock(output_dir: Path):
+    with _dir_lock(output_dir, BUILD_LOCK_FILENAME, "dataset build"):
+        yield
+
+
+def _process_one_teacher_file(
+    sf: str,
+    tf: str | None,
+    manifest_meta: dict[str, Any] | None,
+    ts_name: str,
+    ts_mode: str,
+    allow_unverified_legacy_teacher: bool,
+    num_buckets: int,
+    inv_perms: np.ndarray,
+) -> dict[str, Any]:
+    """Load, validate, D4-canonicalize, and hash-bucket a single teacher shard."""
+    shard_label = f"{ts_name}:{os.path.basename(sf)}"
+    has_meta = False
+    prov_sig: dict[str, Any] | None = None
+    katago_sha: str | None = None
+
+    with np.load(sf) as zs:
+        bn = zs["binaryInputNCHWPacked"][:, :3, :].astype(np.uint8, copy=False)
+        if ts_mode == "pure_b24_npz":
+            wld = zs["globalTargetsNC"][:, 16:19].astype(np.float32, copy=False)
+            pol = zs["policyTargetsNCMove"][:, 0, :HW].astype(np.float32, copy=False)
+        elif ts_mode == "evalraw_npz":
+            wld_key = "teacher_val" if "teacher_val" in zs else "teacher_wld"
+            wld = zs[wld_key].astype(np.float32, copy=False)
+            pol = zs["teacher_pol"].astype(np.float32, copy=False)
+            if "teacher_meta_json" in zs:
+                has_meta = True
+                try:
+                    raw_meta = zs["teacher_meta_json"]
+                    meta_str = str(raw_meta.item()) if raw_meta.ndim == 0 else str(raw_meta)
+                    meta_obj = json.loads(meta_str)
+                except Exception as exc:
+                    raise DatasetAuditError(
+                        f"Teacher shard {shard_label} has malformed teacher_meta_json: {exc}"
+                    ) from exc
+                if not isinstance(meta_obj, dict):
+                    raise DatasetAuditError(
+                        f"Teacher shard {shard_label} teacher_meta_json must be a JSON object."
+                    )
+                model_sha = meta_obj.get("model_sha256")
+                syms_val = meta_obj.get("symmetries")
+                if not isinstance(model_sha, str) or not model_sha.strip():
+                    raise DatasetAuditError(
+                        f"Teacher shard {shard_label} teacher_meta_json missing non-empty 'model_sha256'."
+                    )
+                if type(syms_val) is not int or syms_val <= 0:
+                    raise DatasetAuditError(
+                        f"Teacher shard {shard_label} teacher_meta_json has invalid 'symmetries': {syms_val!r}."
+                    )
+                prov_sig = {
+                    "model_sha256": model_sha,
+                    "symmetries": syms_val,
+                    "vcf": meta_obj.get("vcf"),
+                    "shortcircuit": meta_obj.get("shortcircuit"),
+                    "fastcuda_mode": meta_obj.get("fastcuda_mode"),
+                }
+                if "katago_sha256" in meta_obj:
+                    ksha = meta_obj["katago_sha256"]
+                    if not isinstance(ksha, str) or not ksha.strip():
+                        raise DatasetAuditError(
+                            f"Teacher shard {shard_label} teacher_meta_json has invalid 'katago_sha256': {ksha!r}."
+                        )
+                    katago_sha = ksha.strip()
+        elif ts_mode == "paired_teacher":
+            assert tf is not None
+            with np.load(tf) as zt:
+                wld_key = "teacher_val" if "teacher_val" in zt else "teacher_wld"
+                wld = zt[wld_key].astype(np.float32, copy=False)
+                pol = zt["teacher_pol"].astype(np.float32, copy=False)
+                if "binaryInputNCHWPacked" in zt:
+                    t_bn = zt["binaryInputNCHWPacked"][:, :3, :].astype(np.uint8, copy=False)
+                    if t_bn.shape != bn.shape or not np.array_equal(t_bn[:, 1:3, :], bn[:, 1:3, :]):
+                        raise DatasetAuditError(
+                            f"Teacher source {ts_name!r}: paired board mismatch between "
+                            f"{os.path.basename(sf)} and {os.path.basename(tf)}!"
+                        )
+                elif manifest_meta is not None:
+                    exp_rows = manifest_meta.get("rows")
+                    if exp_rows is None:
+                        raise DatasetAuditError(
+                            f"Teacher source {ts_name!r}: manifest entry for {os.path.basename(sf)} "
+                            "is missing required 'rows' count."
+                        )
+                    if int(exp_rows) != len(bn):
+                        raise DatasetAuditError(
+                            f"Teacher source {ts_name!r}: manifest rows={exp_rows} != actual {len(bn)} "
+                            f"for {os.path.basename(sf)}"
+                        )
+                    prov_val = manifest_meta.get("provenance", "")
+                    if prov_val != "generated_during_inference" and not allow_unverified_legacy_teacher:
+                        raise DatasetAuditError(
+                            f"Teacher source {ts_name!r}: teacher manifest provenance={prov_val!r} "
+                            "(expected 'generated_during_inference'). Post-hoc manifests cannot authenticate "
+                            "row alignment without embedded binaryInputNCHWPacked unless "
+                            "allow_unverified_legacy_teacher=true is explicitly set."
+                        )
+                elif not allow_unverified_legacy_teacher:
+                    raise DatasetAuditError(
+                        f"Teacher source {ts_name!r}: paired teacher {os.path.basename(tf)} lacks embedded "
+                        "binaryInputNCHWPacked AND no verified manifest.json covers it. Provide a teacher "
+                        "manifest.json or set allow_unverified_legacy_teacher=true explicitly."
+                    )
+        else:
+            raise DatasetAuditError(f"Unsupported teacher mode {ts_mode!r}")
+
+    if len(bn) != len(wld) or len(bn) != len(pol):
+        raise DatasetAuditError(
+            f"Teacher shard length mismatch in {ts_name}:{sf}: bn={len(bn)} wld={len(wld)} pol={len(pol)}"
+        )
+
+    no_overlap = ~np.any((bn[:, 1, :] & bn[:, 2, :]) != 0, axis=1)
+    valid = valid_board_mask(bn) & no_overlap & valid_wld_mask(wld)
+    if not np.all(valid):
+        bn_chk, wld, pol = bn[valid].copy(), wld[valid], pol[valid]
+    else:
+        bn_chk = bn.copy()
+
+    bucket_bytes: list[bytes] = [b""] * num_buckets
+    kept = len(bn_chk)
+    if kept > 0:
+        cb, cp, _, _ = canonicalize_boards_and_policies(bn_chk, pol, inv_perms)
+        unp = np.unpackbits(cb, axis=2, bitorder="big")[:, :, :HW]
+        occ = (unp[:, 0, :] | unp[:, 1, :]).astype(bool)
+        pol_u16 = normalize_pol_u16(cp, occ)
+        wld_s = np.maximum(wld, 0.0)
+        wld_s /= np.maximum(wld_s.sum(axis=1, keepdims=True), 1e-12)
+        b_ids = hash_buckets(cb, num_buckets)
+        rec = np.empty(kept, dtype=TEA_DTYPE)
+        rec["board"] = cb
+        rec["wld"] = wld_s
+        rec["pol_u16"] = pol_u16
+        for b in range(num_buckets):
+            m = b_ids == b
+            if np.any(m):
+                bucket_bytes[b] = rec[m].tobytes()
+
+    return {
+        "shard_label": shard_label,
+        "ts_name": ts_name,
+        "ts_mode": ts_mode,
+        "has_meta": has_meta,
+        "prov_sig": prov_sig,
+        "katago_sha": katago_sha,
+        "kept": kept,
+        "bucket_bytes": bucket_bytes,
+    }
+
+
+def _phase1_index_teachers(
+    cfg: DatasetBuildConfig, work_dir: Path, inv_perms: np.ndarray, *, workers: int = 1
+) -> dict[str, Any]:
     t0 = time.time()
+    eff_workers = max(1, int(workers))
     tea_fhs = [open(work_dir / f"tea_b{b:02d}.bin", "wb") for b in range(cfg.num_buckets)]
-    per_source: dict[str, int] = {}
+    per_source: dict[str, int] = {ts.name: 0 for ts in cfg.teacher_sources}
     total = 0
     evalraw_meta_ref: tuple[str, dict[str, Any]] | None = None
     evalraw_no_meta_src: str | None = None
     evalraw_meta_shards = 0
     katago_sha256_seen: dict[str, str] = {}
     katago_sha256_shards = 0
-    try:
-        for ts in cfg.teacher_sources:
-            pairs = _pair_teacher_files(ts)
-            src_cnt = 0
-            for sf, tf, manifest_meta in pairs:
-                with np.load(sf) as zs:
-                    bn = zs["binaryInputNCHWPacked"][:, :3, :].astype(np.uint8, copy=False)
-                    if ts.mode == "pure_b24_npz":
-                        wld = zs["globalTargetsNC"][:, 16:19].astype(np.float32, copy=False)
-                        pol = zs["policyTargetsNCMove"][:, 0, :HW].astype(np.float32, copy=False)
-                    elif ts.mode == "evalraw_npz":
-                        wld_key = "teacher_val" if "teacher_val" in zs else "teacher_wld"
-                        wld = zs[wld_key].astype(np.float32, copy=False)
-                        pol = zs["teacher_pol"].astype(np.float32, copy=False)
-                        shard_label = f"{ts.name}:{os.path.basename(sf)}"
-                        if "teacher_meta_json" in zs:
-                            if evalraw_no_meta_src is not None:
-                                raise DatasetAuditError(
-                                    f"Mixed teacher_meta_json presence across evalraw_npz shards: "
-                                    f"{evalraw_no_meta_src} lacks teacher_meta_json while {shard_label} provides it."
-                                )
-                            try:
-                                raw_meta = zs["teacher_meta_json"]
-                                meta_str = str(raw_meta.item()) if raw_meta.ndim == 0 else str(raw_meta)
-                                meta_obj = json.loads(meta_str)
-                            except Exception as exc:
-                                raise DatasetAuditError(
-                                    f"Teacher shard {shard_label} has malformed teacher_meta_json: {exc}"
-                                ) from exc
-                            if not isinstance(meta_obj, dict):
-                                raise DatasetAuditError(
-                                    f"Teacher shard {shard_label} teacher_meta_json must be a JSON object."
-                                )
-                            model_sha = meta_obj.get("model_sha256")
-                            syms_val = meta_obj.get("symmetries")
-                            if not isinstance(model_sha, str) or not model_sha.strip():
-                                raise DatasetAuditError(
-                                    f"Teacher shard {shard_label} teacher_meta_json missing non-empty 'model_sha256'."
-                                )
-                            if type(syms_val) is not int or syms_val <= 0:
-                                raise DatasetAuditError(
-                                    f"Teacher shard {shard_label} teacher_meta_json has invalid 'symmetries': {syms_val!r}."
-                                )
-                            prov_sig = {
-                                "model_sha256": model_sha,
-                                "symmetries": syms_val,
-                                "vcf": meta_obj.get("vcf"),
-                                "shortcircuit": meta_obj.get("shortcircuit"),
-                                "fastcuda_mode": meta_obj.get("fastcuda_mode"),
-                            }
-                            if evalraw_meta_ref is None:
-                                evalraw_meta_ref = (shard_label, prov_sig)
-                            elif prov_sig != evalraw_meta_ref[1]:
-                                raise DatasetAuditError(
-                                    f"Teacher provenance mismatch between {evalraw_meta_ref[0]} ({evalraw_meta_ref[1]}) "
-                                    f"and {shard_label} ({prov_sig}). Refusing to mix incompatible teacher caches."
-                                )
-                            evalraw_meta_shards += 1
-                            if "katago_sha256" in meta_obj:
-                                ksha = meta_obj["katago_sha256"]
-                                if not isinstance(ksha, str) or not ksha.strip():
-                                    raise DatasetAuditError(
-                                        f"Teacher shard {shard_label} teacher_meta_json has invalid 'katago_sha256': {ksha!r}."
-                                    )
-                                ksha_clean = ksha.strip()
-                                if katago_sha256_seen and ksha_clean not in katago_sha256_seen:
-                                    prev_sha, prev_lbl = next(iter(katago_sha256_seen.items()))
-                                    raise DatasetAuditError(
-                                        f"Teacher katago_sha256 mismatch between {prev_lbl} ({prev_sha}) "
-                                        f"and {shard_label} ({ksha_clean}). Refusing to mix teacher caches from different katago binaries."
-                                    )
-                                katago_sha256_seen.setdefault(ksha_clean, shard_label)
-                                katago_sha256_shards += 1
-                        else:
-                            if evalraw_meta_ref is not None:
-                                raise DatasetAuditError(
-                                    f"Mixed teacher_meta_json presence across evalraw_npz shards: "
-                                    f"{evalraw_meta_ref[0]} provides teacher_meta_json while {shard_label} lacks it."
-                                )
-                            if evalraw_no_meta_src is None:
-                                evalraw_no_meta_src = shard_label
-                if ts.mode == "paired_teacher":
-                    with np.load(tf) as zt:
-                        wld_key = "teacher_val" if "teacher_val" in zt else "teacher_wld"
-                        wld = zt[wld_key].astype(np.float32, copy=False)
-                        pol = zt["teacher_pol"].astype(np.float32, copy=False)
-                        if "binaryInputNCHWPacked" in zt:
-                            t_bn = zt["binaryInputNCHWPacked"][:, :3, :].astype(np.uint8, copy=False)
-                            if t_bn.shape != bn.shape or not np.array_equal(t_bn[:, 1:3, :], bn[:, 1:3, :]):
-                                raise DatasetAuditError(
-                                    f"Teacher source {ts.name!r}: paired board mismatch between "
-                                    f"{os.path.basename(sf)} and {os.path.basename(tf)}!"
-                                )
-                        elif manifest_meta is not None:
-                            exp_rows = manifest_meta.get("rows")
-                            if exp_rows is None:
-                                raise DatasetAuditError(
-                                    f"Teacher source {ts.name!r}: manifest entry for {os.path.basename(sf)} "
-                                    "is missing required 'rows' count."
-                                )
-                            if int(exp_rows) != len(bn):
-                                raise DatasetAuditError(
-                                    f"Teacher source {ts.name!r}: manifest rows={exp_rows} != actual {len(bn)} "
-                                    f"for {os.path.basename(sf)}"
-                                )
-                            prov_val = manifest_meta.get("provenance", "")
-                            if prov_val != "generated_during_inference" and not ts.allow_unverified_legacy_teacher:
-                                raise DatasetAuditError(
-                                    f"Teacher source {ts.name!r}: teacher manifest provenance={prov_val!r} "
-                                    "(expected 'generated_during_inference'). Post-hoc manifests cannot authenticate "
-                                    "row alignment without embedded binaryInputNCHWPacked unless "
-                                    "allow_unverified_legacy_teacher=true is explicitly set."
-                                )
-                        elif not ts.allow_unverified_legacy_teacher:
-                            raise DatasetAuditError(
-                                f"Teacher source {ts.name!r}: paired teacher {os.path.basename(tf)} lacks embedded "
-                                "binaryInputNCHWPacked AND no verified manifest.json covers it. Provide a teacher "
-                                "manifest.json or set allow_unverified_legacy_teacher=true explicitly."
-                            )
 
-                if len(bn) != len(wld) or len(bn) != len(pol):
+    tasks: list[tuple[str, str | None, dict[str, Any] | None, str, str, bool]] = []
+    for ts in cfg.teacher_sources:
+        for sf, tf, manifest_meta in _pair_teacher_files(ts):
+            tasks.append((sf, tf, manifest_meta, ts.name, ts.mode, ts.allow_unverified_legacy_teacher))
+
+    def _consume_result(res: dict[str, Any]) -> None:
+        nonlocal total, evalraw_meta_ref, evalraw_no_meta_src, evalraw_meta_shards, katago_sha256_shards
+        shard_label = res["shard_label"]
+        if res["ts_mode"] == "evalraw_npz":
+            if res["has_meta"]:
+                if evalraw_no_meta_src is not None:
                     raise DatasetAuditError(
-                        f"Teacher shard length mismatch in {ts.name}:{sf}: bn={len(bn)} wld={len(wld)} pol={len(pol)}"
+                        f"Mixed teacher_meta_json presence across evalraw_npz shards: "
+                        f"{evalraw_no_meta_src} lacks teacher_meta_json while {shard_label} provides it."
                     )
-                no_overlap = ~np.any((bn[:, 1, :] & bn[:, 2, :]) != 0, axis=1)
-                valid = valid_board_mask(bn) & no_overlap & valid_wld_mask(wld)
-                if not np.all(valid):
-                    bn_chk, wld, pol = bn[valid].copy(), wld[valid], pol[valid]
-                else:
-                    bn_chk = bn.copy()
-                if len(bn_chk) == 0:
-                    continue
-                cb, cp, _, _ = canonicalize_boards_and_policies(bn_chk, pol, inv_perms)
-                unp = np.unpackbits(cb, axis=2, bitorder="big")[:, :, :HW]
-                occ = (unp[:, 0, :] | unp[:, 1, :]).astype(bool)
-                pol_u16 = normalize_pol_u16(cp, occ)
-                wld_s = np.maximum(wld, 0.0)
-                wld_s /= np.maximum(wld_s.sum(axis=1, keepdims=True), 1e-12)
-                b_ids = hash_buckets(cb, cfg.num_buckets)
-                rec = np.empty(len(cb), dtype=TEA_DTYPE)
-                rec["board"] = cb
-                rec["wld"] = wld_s
-                rec["pol_u16"] = pol_u16
-                for b in range(cfg.num_buckets):
-                    m = b_ids == b
-                    if np.any(m):
-                        tea_fhs[b].write(rec[m].tobytes())
-                src_cnt += len(cb)
-            per_source[ts.name] = src_cnt
-            total += src_cnt
+                prov_sig = res["prov_sig"]
+                if evalraw_meta_ref is None:
+                    evalraw_meta_ref = (shard_label, prov_sig)
+                elif prov_sig != evalraw_meta_ref[1]:
+                    raise DatasetAuditError(
+                        f"Teacher provenance mismatch between {evalraw_meta_ref[0]} ({evalraw_meta_ref[1]}) "
+                        f"and {shard_label} ({prov_sig}). Refusing to mix incompatible teacher caches."
+                    )
+                evalraw_meta_shards += 1
+                ksha_clean = res["katago_sha"]
+                if ksha_clean is not None:
+                    if katago_sha256_seen and ksha_clean not in katago_sha256_seen:
+                        prev_sha, prev_lbl = next(iter(katago_sha256_seen.items()))
+                        raise DatasetAuditError(
+                            f"Teacher katago_sha256 mismatch between {prev_lbl} ({prev_sha}) "
+                            f"and {shard_label} ({ksha_clean}). Refusing to mix teacher caches from different katago binaries."
+                        )
+                    katago_sha256_seen.setdefault(ksha_clean, shard_label)
+                    katago_sha256_shards += 1
+            else:
+                if evalraw_meta_ref is not None:
+                    raise DatasetAuditError(
+                        f"Mixed teacher_meta_json presence across evalraw_npz shards: "
+                        f"{evalraw_meta_ref[0]} provides teacher_meta_json while {shard_label} lacks it."
+                    )
+                if evalraw_no_meta_src is None:
+                    evalraw_no_meta_src = shard_label
+
+        bucket_bytes = res["bucket_bytes"]
+        for b in range(cfg.num_buckets):
+            if bucket_bytes[b]:
+                tea_fhs[b].write(bucket_bytes[b])
+        kept = int(res["kept"])
+        per_source[res["ts_name"]] += kept
+        total += kept
+
+    try:
+        if eff_workers <= 1 or len(tasks) <= 1:
+            for args in tasks:
+                _consume_result(_process_one_teacher_file(*args, cfg.num_buckets, inv_perms))
+        else:
+            max_in_flight = min(len(tasks), eff_workers * 2)
+            with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                pending = [
+                    pool.submit(_process_one_teacher_file, *tasks[i], cfg.num_buckets, inv_perms)
+                    for i in range(max_in_flight)
+                ]
+                next_idx = max_in_flight
+                while pending:
+                    fut = pending.pop(0)
+                    res = fut.result()
+                    if next_idx < len(tasks):
+                        pending.append(
+                            pool.submit(_process_one_teacher_file, *tasks[next_idx], cfg.num_buckets, inv_perms)
+                        )
+                        next_idx += 1
+                    _consume_result(res)
     finally:
         for fh in tea_fhs:
             fh.close()
+
     evalraw_prov_out: dict[str, Any] | None = None
     if evalraw_meta_ref is not None:
         evalraw_prov_out = dict(evalraw_meta_ref[1])
@@ -1257,10 +1381,323 @@ def _phase1_index_teachers(cfg: DatasetBuildConfig, work_dir: Path, inv_perms: n
     }
 
 
+def _compute_teacher_cache_fingerprint(cfg: DatasetBuildConfig) -> str:
+    """Compute a deterministic SHA-256 fingerprint over all teacher source files, stats, and bucket config."""
+    sources_desc: list[dict[str, Any]] = []
+    for ts in cfg.teacher_sources:
+        pairs = _pair_teacher_files(ts)
+        files_desc: list[dict[str, Any]] = []
+        for sf, tf, manifest_meta in pairs:
+            sf_p = Path(sf).resolve()
+            sf_st = os.stat(sf_p)
+            entry: dict[str, Any] = {
+                "sf": str(sf_p),
+                "sf_size": int(sf_st.st_size),
+                "sf_mtime_ns": int(sf_st.st_mtime_ns),
+                "tf": None,
+                "tf_size": None,
+                "tf_mtime_ns": None,
+                "manifest_meta": manifest_meta,
+            }
+            if tf is not None:
+                tf_p = Path(tf).resolve()
+                tf_st = os.stat(tf_p)
+                entry["tf"] = str(tf_p)
+                entry["tf_size"] = int(tf_st.st_size)
+                entry["tf_mtime_ns"] = int(tf_st.st_mtime_ns)
+            files_desc.append(entry)
+        sources_desc.append(
+            {
+                "name": ts.name,
+                "mode": ts.mode,
+                "allow_unverified_legacy_teacher": bool(ts.allow_unverified_legacy_teacher),
+                "files": files_desc,
+            }
+        )
+    payload = {
+        "cache_schema_version": TEACHER_CACHE_SCHEMA_VERSION,
+        "num_buckets": int(cfg.num_buckets),
+        "policy_sum": int(cfg.policy_sum),
+        "tea_dtype": str(TEA_DTYPE),
+        "sources": sources_desc,
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def _dedup_and_hash_one_teacher_bucket(bucket_path: Path) -> tuple[str, int, int, str]:
+    """Deduplicate a teacher bucket keeping exact first-occurrence order (bit-exact with Phase 3 tea_map)."""
+    arr = np.fromfile(bucket_path, dtype=TEA_DTYPE)
+    n = len(arr)
+    if n > 1:
+        keys_flat = np.ascontiguousarray(arr["board"]).reshape(n, BOARD_KEY_BYTES)
+        raw_bytes = keys_flat.tobytes()
+        seen: set[bytes] = set()
+        keep_idx: list[int] = []
+        step = BOARD_KEY_BYTES
+        for i in range(n):
+            k = raw_bytes[i * step : (i + 1) * step]
+            if k not in seen:
+                seen.add(k)
+                keep_idx.append(i)
+        if len(keep_idx) < n:
+            dedup = arr[np.asarray(keep_idx, dtype=np.int64)]
+            tmp_p = bucket_path.with_suffix(".dedup.tmp")
+            dedup.tofile(tmp_p)
+            os.replace(tmp_p, bucket_path)
+            n = len(dedup)
+    size_bytes = int(os.stat(bucket_path).st_size)
+    digest = sha256_file(bucket_path)
+    return bucket_path.name, n, size_bytes, digest
+
+
+def _try_load_verified_teacher_cache(
+    cache_entry: Path,
+    *,
+    expected_fp: str,
+    num_buckets: int,
+    policy_sum: int,
+    workers: int,
+) -> dict[str, Any] | None:
+    """Verify persistent teacher bucket cache fail-closed (metadata, sizes, parallel SHA-256)."""
+    meta_path = cache_entry / TEACHER_CACHE_META_FILENAME
+    if not meta_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict):
+            return None
+        if (
+            meta.get("cache_schema_version") != TEACHER_CACHE_SCHEMA_VERSION
+            or meta.get("fingerprint") != expected_fp
+            or meta.get("num_buckets") != num_buckets
+            or meta.get("policy_sum") != policy_sum
+        ):
+            return None
+        exp_shas = meta.get("bucket_sha256s")
+        exp_sizes = meta.get("bucket_sizes")
+        p1_summary = meta.get("phase1_summary")
+        if not isinstance(exp_shas, dict) or not isinstance(exp_sizes, dict) or not isinstance(p1_summary, dict):
+            return None
+        exp_names = [f"tea_b{b:02d}.bin" for b in range(num_buckets)]
+        if set(exp_shas.keys()) != set(exp_names) or set(exp_sizes.keys()) != set(exp_names):
+            return None
+        itemsize = TEA_DTYPE.itemsize
+        for name in exp_names:
+            bp = cache_entry / name
+            if not bp.is_file():
+                return None
+            sz = int(os.stat(bp).st_size)
+            if sz != int(exp_sizes[name]) or (sz % itemsize) != 0:
+                return None
+
+        def _verify_sha(name: str) -> bool:
+            return sha256_file(cache_entry / name) == exp_shas[name]
+
+        eff_w = min(max(1, workers), len(exp_names))
+        if eff_w <= 1:
+            ok = all(_verify_sha(name) for name in exp_names)
+        else:
+            with ThreadPoolExecutor(max_workers=eff_w) as pool:
+                ok = all(pool.map(_verify_sha, exp_names))
+        if not ok:
+            return None
+        return dict(p1_summary)
+    except Exception:
+        return None
+
+
+def _prepare_teachers(
+    cfg: DatasetBuildConfig, work_dir: Path, inv_perms: np.ndarray, *, workers: int
+) -> tuple[Path, dict[str, Any]]:
+    """Index teachers into `work_dir` or load/populate verified deduplicated `teacher_cache_dir`."""
+    if not cfg.teacher_cache_dir:
+        p1 = _phase1_index_teachers(cfg, work_dir, inv_perms, workers=workers)
+        return work_dir, p1
+
+    t0 = time.time()
+    cache_root = Path(cfg.teacher_cache_dir)
+    fp = _compute_teacher_cache_fingerprint(cfg)
+    cache_entry = cache_root / f"tea_v{TEACHER_CACHE_SCHEMA_VERSION}_{fp[:24]}"
+
+    with _dir_lock(cache_root, TEACHER_CACHE_LOCK_FILENAME, "teacher cache build"):
+        cached_summary = _try_load_verified_teacher_cache(
+            cache_entry,
+            expected_fp=fp,
+            num_buckets=cfg.num_buckets,
+            policy_sum=cfg.policy_sum,
+            workers=workers,
+        )
+        if cached_summary is not None:
+            out = dict(cached_summary)
+            out["cache_hit"] = True
+            out["cache_fingerprint"] = fp
+            out["cache_dir"] = str(cache_entry)
+            out["elapsed_s"] = round(time.time() - t0, 2)
+            return cache_entry, out
+
+        if cache_entry.exists():
+            print(
+                f"WARNING [DATASET]: Rebuilding stale/corrupt teacher cache entry {cache_entry}",
+                file=sys.stderr,
+            )
+            shutil.rmtree(cache_entry)
+
+        tmp_stage = cache_root / f".tmp_tea_{fp[:24]}_{uuid.uuid4().hex[:8]}"
+        tmp_stage.mkdir(parents=True, exist_ok=False)
+        try:
+            p1 = _phase1_index_teachers(cfg, tmp_stage, inv_perms, workers=workers)
+            bucket_paths = [tmp_stage / f"tea_b{b:02d}.bin" for b in range(cfg.num_buckets)]
+            eff_w = min(max(1, workers), len(bucket_paths))
+            if eff_w <= 1:
+                dedup_res = [_dedup_and_hash_one_teacher_bucket(bp) for bp in bucket_paths]
+            else:
+                with ThreadPoolExecutor(max_workers=eff_w) as pool:
+                    dedup_res = list(pool.map(_dedup_and_hash_one_teacher_bucket, bucket_paths))
+
+            bucket_sizes: dict[str, int] = {}
+            bucket_shas: dict[str, str] = {}
+            unique_total = 0
+            for bname, uniq_n, sz, digest in dedup_res:
+                unique_total += uniq_n
+                bucket_sizes[bname] = sz
+                bucket_shas[bname] = digest
+
+            p1_stored = dict(p1)
+            p1_stored["unique_indexed"] = unique_total
+            meta_payload = {
+                "cache_schema_version": TEACHER_CACHE_SCHEMA_VERSION,
+                "created_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "fingerprint": fp,
+                "num_buckets": cfg.num_buckets,
+                "policy_sum": cfg.policy_sum,
+                "bucket_sizes": bucket_sizes,
+                "bucket_sha256s": bucket_shas,
+                "phase1_summary": p1_stored,
+            }
+            _atomic_write_json(tmp_stage / TEACHER_CACHE_META_FILENAME, meta_payload)
+            os.replace(tmp_stage, cache_entry)
+        except BaseException:
+            shutil.rmtree(tmp_stage, ignore_errors=True)
+            raise
+
+    out = dict(p1_stored)
+    out["cache_hit"] = False
+    out["cache_fingerprint"] = fp
+    out["cache_dir"] = str(cache_entry)
+    out["elapsed_s"] = round(time.time() - t0, 2)
+    return cache_entry, out
+
+
+def _process_one_mcts_file(
+    sf: str,
+    src_id: int,
+    mcts_min_ply: int,
+    mcts_max_ply: int,
+    excl: set[bytes],
+    inv_perms: np.ndarray,
+    num_buckets: int,
+    shaping_active: bool,
+) -> dict[str, Any]:
+    """Load, validate, D4-canonicalize, and filter one MCTS .npz shard."""
+    with np.load(sf) as z:
+        bn = z["binaryInputNCHWPacked"][:, :3, :].astype(np.uint8, copy=False)
+        gt_all = z["globalTargetsNC"].astype(np.float32, copy=False)
+        wld = gt_all[:, 16:19]
+        td0 = gt_all[:, 0:3]
+        pol = z["policyTargetsNCMove"][:, 0, :HW].astype(np.float32, copy=False)
+    n_raw = len(bn)
+    no_overlap = ~np.any((bn[:, 1, :] & bn[:, 2, :]) != 0, axis=1)
+    wt_ok = (
+        np.isfinite(gt_all[:, 25:27]).all(axis=1)
+        & (gt_all[:, 25] > 0.0)
+        & (gt_all[:, 26] > 0.0)
+        if gt_all.shape[1] >= 27
+        else np.ones(len(bn), dtype=bool)
+    )
+    pol_ok = np.isfinite(pol).all(axis=1) & (pol >= 0.0).all(axis=1) & (pol.sum(axis=1) > 0.0)
+    valid = valid_board_mask(bn) & no_overlap & valid_wld_mask(wld) & wt_ok & pol_ok
+    if not np.all(valid):
+        bn_chk, wld, td0, pol = bn[valid].copy(), wld[valid], td0[valid], pol[valid]
+    else:
+        bn_chk = bn.copy()
+    if len(bn_chk) == 0:
+        return {"n_raw": n_raw, "n_ex": 0, "n_ply_drop": 0, "empty": True}
+
+    cb, cp, stones, _ = canonicalize_boards_and_policies(bn_chk, pol, inv_perms)
+    raw_bytes = np.ascontiguousarray(cb).reshape(len(cb), BOARD_KEY_BYTES).tobytes()
+    step = BOARD_KEY_BYTES
+    keep = np.fromiter(
+        (raw_bytes[i * step : (i + 1) * step] not in excl for i in range(len(cb))),
+        dtype=bool,
+        count=len(cb),
+    )
+    n_ex = int((~keep).sum())
+    if n_ex:
+        cb, cp, stones, wld, td0 = cb[keep], cp[keep], stones[keep], wld[keep], td0[keep]
+    if len(cb) == 0:
+        return {"n_raw": n_raw, "n_ex": n_ex, "n_ply_drop": 0, "empty": True}
+
+    n_ply_drop = 0
+    if mcts_min_ply > 0 or mcts_max_ply < HW - 1:
+        ply_ok = (stones >= mcts_min_ply) & (stones <= mcts_max_ply)
+        n_ply_drop = int((~ply_ok).sum())
+        if n_ply_drop:
+            cb, cp, stones, wld, td0 = cb[ply_ok], cp[ply_ok], stones[ply_ok], wld[ply_ok], td0[ply_ok]
+        if len(cb) == 0:
+            return {"n_raw": n_raw, "n_ex": n_ex, "n_ply_drop": n_ply_drop, "empty": True}
+
+    if shaping_active:
+        # Defer draw-shaping RNG to main thread for 100% bit-exact serial parity
+        return {
+            "n_raw": n_raw,
+            "n_ex": n_ex,
+            "n_ply_drop": n_ply_drop,
+            "empty": False,
+            "shaping_deferred": True,
+            "src_id": src_id,
+            "cb": cb,
+            "cp": cp,
+            "stones": stones,
+            "wld": wld,
+            "td0": td0,
+        }
+
+    unp = np.unpackbits(cb, axis=2, bitorder="big")[:, :, :HW]
+    occ = (unp[:, 0, :] | unp[:, 1, :]).astype(bool)
+    pol_u16 = normalize_pol_u16(cp, occ)
+    wld_s = np.maximum(wld, 0.0)
+    wld_s /= np.maximum(wld_s.sum(axis=1, keepdims=True), 1e-12)
+    stm = np.where((stones & 1) == 0, -1, 1).astype(np.int8)
+    b_ids = hash_buckets(cb, num_buckets)
+    rec = np.empty(len(cb), dtype=RAW_MCTS_DTYPE)
+    rec["board"] = cb
+    rec["stm"] = stm
+    rec["ply"] = np.minimum(stones, 255).astype(np.uint8)
+    rec["src_id"] = src_id
+    rec["wld"] = wld_s
+    rec["pol_u16"] = pol_u16
+    bucket_bytes: list[bytes] = [b""] * num_buckets
+    for b in range(num_buckets):
+        m = b_ids == b
+        if np.any(m):
+            bucket_bytes[b] = rec[m].tobytes()
+    return {
+        "n_raw": n_raw,
+        "n_ex": n_ex,
+        "n_ply_drop": n_ply_drop,
+        "empty": False,
+        "shaping_deferred": False,
+        "kept": len(cb),
+        "bucket_bytes": bucket_bytes,
+    }
+
+
 def _phase2a_ingest_mcts(
-    cfg: DatasetBuildConfig, work_dir: Path, excl: set[bytes], inv_perms: np.ndarray
+    cfg: DatasetBuildConfig, work_dir: Path, excl: set[bytes], inv_perms: np.ndarray, *, workers: int = 1
 ) -> dict[str, Any]:
     t0 = time.time()
+    eff_workers = max(1, int(workers))
     fhs = [open(work_dir / f"raw_mcts_b{b:02d}.bin", "wb") for b in range(cfg.num_buckets)]
     total_raw = 0
     total_kept = 0
@@ -1268,96 +1705,127 @@ def _phase2a_ingest_mcts(
     dropped_ply_bounds = 0
     dropped_draw_shaping = 0
     raw_td0_draw_rows = 0
-    per_source_in: dict[str, int] = {}
+    per_source_in: dict[str, int] = {ms.name: 0 for ms in cfg.raw_mcts_sources}
     mcts_ply_keep_table = _build_ply_keep_table(cfg.mcts_draw_keep_prob, cfg.mcts_draw_keep_by_ply_band)
     mcts_shaping_active = bool(np.any(mcts_ply_keep_table < 1.0))
     mcts_shape_rng = np.random.default_rng([cfg.seed, 0x4D435453]) if mcts_shaping_active else None
+
+    tasks: list[tuple[str, int, str]] = []
+    for src_id, ms in enumerate(cfg.raw_mcts_sources):
+        files = discover_mcts_train_npz_files(ms.src_dir)
+        if not files:
+            raise DatasetAuditError(f"MCTS source {ms.name!r} has 0 train .npz files under {ms.src_dir}")
+        for sf in files:
+            tasks.append((sf, src_id, ms.name))
+
+    def _consume_mcts(ms_name: str, res: dict[str, Any]) -> None:
+        nonlocal total_raw, total_kept, total_excl, dropped_ply_bounds, dropped_draw_shaping, raw_td0_draw_rows
+        total_raw += int(res["n_raw"])
+        total_excl += int(res["n_ex"])
+        dropped_ply_bounds += int(res["n_ply_drop"])
+        if res["empty"]:
+            return
+        if not res["shaping_deferred"]:
+            bucket_bytes = res["bucket_bytes"]
+            for b in range(cfg.num_buckets):
+                if bucket_bytes[b]:
+                    fhs[b].write(bucket_bytes[b])
+            kept = int(res["kept"])
+            per_source_in[ms_name] += kept
+            total_kept += kept
+            return
+
+        assert mcts_shape_rng is not None
+        cb, cp, stones, wld, td0 = res["cb"], res["cp"], res["stones"], res["wld"], res["td0"]
+        td0_ok = valid_wld_mask(td0)
+        raw_d = np.where(td0_ok, td0[:, 2], wld[:, 2])
+        is_draw = raw_d > cfg.draw_threshold
+        raw_td0_draw_rows += int(is_draw.sum())
+        kp = mcts_ply_keep_table[np.minimum(stones, HW)]
+        need_sample = is_draw & (kp < 1.0)
+        if np.any(need_sample):
+            shape_keep = np.ones(len(cb), dtype=bool)
+            idx_ns = np.nonzero(need_sample)[0]
+            shape_keep[idx_ns] = mcts_shape_rng.random(len(idx_ns)) < kp[idx_ns]
+            n_drop_draw = int((~shape_keep).sum())
+            if n_drop_draw:
+                dropped_draw_shaping += n_drop_draw
+                cb, cp, stones, wld = cb[shape_keep], cp[shape_keep], stones[shape_keep], wld[shape_keep]
+            if len(cb) == 0:
+                return
+        unp = np.unpackbits(cb, axis=2, bitorder="big")[:, :, :HW]
+        occ = (unp[:, 0, :] | unp[:, 1, :]).astype(bool)
+        pol_u16 = normalize_pol_u16(cp, occ)
+        wld_s = np.maximum(wld, 0.0)
+        wld_s /= np.maximum(wld_s.sum(axis=1, keepdims=True), 1e-12)
+        stm = np.where((stones & 1) == 0, -1, 1).astype(np.int8)
+        b_ids = hash_buckets(cb, cfg.num_buckets)
+        rec = np.empty(len(cb), dtype=RAW_MCTS_DTYPE)
+        rec["board"] = cb
+        rec["stm"] = stm
+        rec["ply"] = np.minimum(stones, 255).astype(np.uint8)
+        rec["src_id"] = int(res["src_id"])
+        rec["wld"] = wld_s
+        rec["pol_u16"] = pol_u16
+        for b in range(cfg.num_buckets):
+            m = b_ids == b
+            if np.any(m):
+                fhs[b].write(rec[m].tobytes())
+        per_source_in[ms_name] += len(cb)
+        total_kept += len(cb)
+
     try:
-        for src_id, ms in enumerate(cfg.raw_mcts_sources):
-            files = discover_mcts_train_npz_files(ms.src_dir)
-            if not files:
-                raise DatasetAuditError(f"MCTS source {ms.name!r} has 0 train .npz files under {ms.src_dir}")
-            d_kept = 0
-            for sf in files:
-                with np.load(sf) as z:
-                    bn = z["binaryInputNCHWPacked"][:, :3, :].astype(np.uint8, copy=False)
-                    gt_all = z["globalTargetsNC"].astype(np.float32, copy=False)
-                    wld = gt_all[:, 16:19]
-                    td0 = gt_all[:, 0:3]
-                    pol = z["policyTargetsNCMove"][:, 0, :HW].astype(np.float32, copy=False)
-                total_raw += len(bn)
-                no_overlap = ~np.any((bn[:, 1, :] & bn[:, 2, :]) != 0, axis=1)
-                wt_ok = (
-                    np.isfinite(gt_all[:, 25:27]).all(axis=1)
-                    & (gt_all[:, 25] > 0.0)
-                    & (gt_all[:, 26] > 0.0)
-                    if gt_all.shape[1] >= 27
-                    else np.ones(len(bn), dtype=bool)
+        if eff_workers <= 1 or len(tasks) <= 1:
+            for sf, src_id, ms_name in tasks:
+                _consume_mcts(
+                    ms_name,
+                    _process_one_mcts_file(
+                        sf, src_id, cfg.mcts_min_ply, cfg.mcts_max_ply, excl, inv_perms, cfg.num_buckets, mcts_shaping_active
+                    ),
                 )
-                pol_ok = np.isfinite(pol).all(axis=1) & (pol >= 0.0).all(axis=1) & (pol.sum(axis=1) > 0.0)
-                valid = valid_board_mask(bn) & no_overlap & valid_wld_mask(wld) & wt_ok & pol_ok
-                if not np.all(valid):
-                    bn_chk, wld, td0, pol = bn[valid].copy(), wld[valid], td0[valid], pol[valid]
-                else:
-                    bn_chk = bn.copy()
-                if len(bn_chk) == 0:
-                    continue
-                cb, cp, stones, _ = canonicalize_boards_and_policies(bn_chk, pol, inv_perms)
-                raw_bytes = np.ascontiguousarray(cb).reshape(len(cb), BOARD_KEY_BYTES)
-                keep = np.fromiter((raw_bytes[i].tobytes() not in excl for i in range(len(cb))), dtype=bool, count=len(cb))
-                n_ex = int((~keep).sum())
-                total_excl += n_ex
-                if n_ex:
-                    cb, cp, stones, wld, td0 = cb[keep], cp[keep], stones[keep], wld[keep], td0[keep]
-                if len(cb) == 0:
-                    continue
-                if cfg.mcts_min_ply > 0 or cfg.mcts_max_ply < HW - 1:
-                    ply_ok = (stones >= cfg.mcts_min_ply) & (stones <= cfg.mcts_max_ply)
-                    n_ply_drop = int((~ply_ok).sum())
-                    if n_ply_drop:
-                        dropped_ply_bounds += n_ply_drop
-                        cb, cp, stones, wld, td0 = cb[ply_ok], cp[ply_ok], stones[ply_ok], wld[ply_ok], td0[ply_ok]
-                    if len(cb) == 0:
-                        continue
-                if mcts_shaping_active:
-                    assert mcts_shape_rng is not None
-                    td0_ok = valid_wld_mask(td0)
-                    raw_d = np.where(td0_ok, td0[:, 2], wld[:, 2])
-                    is_draw = raw_d > cfg.draw_threshold
-                    raw_td0_draw_rows += int(is_draw.sum())
-                    kp = mcts_ply_keep_table[np.minimum(stones, HW)]
-                    need_sample = is_draw & (kp < 1.0)
-                    if np.any(need_sample):
-                        shape_keep = np.ones(len(cb), dtype=bool)
-                        idx_ns = np.nonzero(need_sample)[0]
-                        shape_keep[idx_ns] = mcts_shape_rng.random(len(idx_ns)) < kp[idx_ns]
-                        n_drop_draw = int((~shape_keep).sum())
-                        if n_drop_draw:
-                            dropped_draw_shaping += n_drop_draw
-                            cb, cp, stones, wld = cb[shape_keep], cp[shape_keep], stones[shape_keep], wld[shape_keep]
-                        if len(cb) == 0:
-                            continue
-                unp = np.unpackbits(cb, axis=2, bitorder="big")[:, :, :HW]
-                occ = (unp[:, 0, :] | unp[:, 1, :]).astype(bool)
-                pol_u16 = normalize_pol_u16(cp, occ)
-                wld_s = np.maximum(wld, 0.0)
-                wld_s /= np.maximum(wld_s.sum(axis=1, keepdims=True), 1e-12)
-                stm = np.where((stones & 1) == 0, -1, 1).astype(np.int8)
-                b_ids = hash_buckets(cb, cfg.num_buckets)
-                rec = np.empty(len(cb), dtype=RAW_MCTS_DTYPE)
-                rec["board"] = cb
-                rec["stm"] = stm
-                rec["ply"] = np.minimum(stones, 255).astype(np.uint8)
-                rec["src_id"] = src_id
-                rec["wld"] = wld_s
-                rec["pol_u16"] = pol_u16
-                for b in range(cfg.num_buckets):
-                    m = b_ids == b
-                    if np.any(m):
-                        fhs[b].write(rec[m].tobytes())
-                d_kept += len(cb)
-                total_kept += len(cb)
-            per_source_in[ms.name] = d_kept
+        else:
+            max_in_flight = min(len(tasks), eff_workers * 2)
+            with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                pending = [
+                    (
+                        tasks[i][2],
+                        pool.submit(
+                            _process_one_mcts_file,
+                            tasks[i][0],
+                            tasks[i][1],
+                            cfg.mcts_min_ply,
+                            cfg.mcts_max_ply,
+                            excl,
+                            inv_perms,
+                            cfg.num_buckets,
+                            mcts_shaping_active,
+                        ),
+                    )
+                    for i in range(max_in_flight)
+                ]
+                next_idx = max_in_flight
+                while pending:
+                    ms_name, fut = pending.pop(0)
+                    res = fut.result()
+                    if next_idx < len(tasks):
+                        pending.append(
+                            (
+                                tasks[next_idx][2],
+                                pool.submit(
+                                    _process_one_mcts_file,
+                                    tasks[next_idx][0],
+                                    tasks[next_idx][1],
+                                    cfg.mcts_min_ply,
+                                    cfg.mcts_max_ply,
+                                    excl,
+                                    inv_perms,
+                                    cfg.num_buckets,
+                                    mcts_shaping_active,
+                                ),
+                            )
+                        )
+                        next_idx += 1
+                    _consume_mcts(ms_name, res)
     finally:
         for fh in fhs:
             fh.close()
@@ -1373,37 +1841,59 @@ def _phase2a_ingest_mcts(
     }
 
 
-def _phase2b_ingest_ab(
-    cfg: DatasetBuildConfig, work_dir: Path, excl: set[bytes], perms: np.ndarray, inv_perms: np.ndarray
+_AB_WORKER_STATE: dict[str, Any] = {}
+
+
+def _init_ab_worker(excl: set[bytes], perms: np.ndarray, inv_perms: np.ndarray) -> None:
+    _AB_WORKER_STATE["excl"] = excl
+    _AB_WORKER_STATE["perms"] = perms
+    _AB_WORKER_STATE["inv_perms"] = inv_perms
+
+
+def _process_one_ab_file_worker(
+    sf: str,
+    src_id: int,
+    default_version: int,
+    ab_min_ply: int,
+    ab_max_ply: int,
+    ab_draw_cap_policy: str,
+    ab_cp_temp: float,
+    ab_mate_thresh: int,
+    ab_bd_policy: str,
+    num_buckets: int,
+    shaping_active: bool,
 ) -> dict[str, Any]:
-    t0 = time.time()
-    fhs = [open(work_dir / f"raw_ab_b{b:02d}.bin", "wb") for b in range(cfg.num_buckets)]
+    """Parse, canonicalize, and bucket one AB `.jsonl.gz` shard in a worker process."""
+    excl: set[bytes] = _AB_WORKER_STATE["excl"]
+    perms: np.ndarray = _AB_WORKER_STATE["perms"]
+    inv_perms: np.ndarray = _AB_WORKER_STATE["inv_perms"]
+
     total_games = 0
     total_plies = 0
-    total_kept = 0
     total_excl = 0
     dropped_draw_cap = 0
     dropped_ply_bounds = 0
-    dropped_draw_shaping = 0
-    per_source_in: dict[str, int] = {}
-    ab_ply_keep_table = _build_ply_keep_table(cfg.ab_draw_keep_prob, cfg.ab_draw_keep_by_ply_band)
-    ab_shaping_active = bool(np.any(ab_ply_keep_table < 1.0))
-    ab_shape_rng = np.random.default_rng([cfg.seed, 0x41425348]) if ab_shaping_active else None
 
-    chunk = 65_536
+    chunk = 32_768
     buf_planes = np.zeros((chunk, 3, HW), dtype=np.uint8)
     buf_planes[:, 0, :] = 1
     buf_stm = np.empty(chunk, dtype=np.int8)
     buf_ply = np.empty(chunk, dtype=np.uint8)
     buf_wmc = np.empty(chunk, dtype=np.int16)
-    buf_sid = np.empty(chunk, dtype=np.uint16)
     buf_bd = np.empty(chunk, dtype=np.uint8)
     buf_end = np.empty(chunk, dtype=np.uint8)
     buf_wld = np.empty((chunk, 3), dtype=np.float32)
+    buf_is_draw = np.empty(chunk, dtype=np.uint8) if shaping_active else None
     cur = 0
 
+    bucket_chunks: list[list[bytes]] = [[] for _ in range(num_buckets)]
+    kept_count = 0
+    deferred_recs: list[np.ndarray] = []
+    deferred_is_draw: list[np.ndarray] = []
+    deferred_is_excl: list[np.ndarray] = []
+
     def flush() -> None:
-        nonlocal cur, total_kept, total_excl
+        nonlocal cur, total_excl, kept_count
         if cur == 0:
             return
         bn = np.packbits(buf_planes[:cur], axis=2, bitorder="big")
@@ -1424,174 +1914,346 @@ def _phase2b_ingest_ab(
             if np.any(wm):
                 wmc_c[wm] = perms[s][buf_wmc[:cur][wm]].astype(np.uint8)
         cb = np.stack([np.packbits(own_c, axis=1, bitorder="big"), np.packbits(opp_c, axis=1, bitorder="big")], axis=1)
-        raw_bytes = np.ascontiguousarray(cb).reshape(cur, BOARD_KEY_BYTES)
-        keep = np.fromiter((raw_bytes[i].tobytes() not in excl for i in range(cur)), dtype=bool, count=cur)
-        n_ex = int((~keep).sum())
-        total_excl += n_ex
-        if n_ex:
-            cb = cb[keep]
-            stm_k = buf_stm[:cur][keep]
-            ply_k = buf_ply[:cur][keep]
-            wmc_k = wmc_c[keep]
-            sid_k = buf_sid[:cur][keep]
-            bd_k = buf_bd[:cur][keep]
-            end_k = buf_end[:cur][keep]
-            wld_k = buf_wld[:cur][keep]
+        raw_bytes = np.ascontiguousarray(cb).reshape(cur, BOARD_KEY_BYTES).tobytes()
+        step_b = BOARD_KEY_BYTES
+        is_excl = np.fromiter(
+            (raw_bytes[i * step_b : (i + 1) * step_b] in excl for i in range(cur)),
+            dtype=bool,
+            count=cur,
+        )
+
+        rec = np.empty(cur, dtype=RAW_AB_DTYPE)
+        rec["board"] = cb
+        rec["stm"] = buf_stm[:cur]
+        rec["ply"] = buf_ply[:cur]
+        rec["win_mate_cell"] = wmc_c
+        rec["src_id"] = src_id
+        rec["bd_code"] = buf_bd[:cur]
+        rec["end_code"] = buf_end[:cur]
+        rec["wld"] = buf_wld[:cur]
+
+        if shaping_active:
+            assert buf_is_draw is not None
+            deferred_recs.append(rec)
+            deferred_is_draw.append(buf_is_draw[:cur].copy())
+            deferred_is_excl.append(is_excl)
         else:
-            stm_k = buf_stm[:cur]
-            ply_k = buf_ply[:cur]
-            wmc_k = wmc_c
-            sid_k = buf_sid[:cur]
-            bd_k = buf_bd[:cur]
-            end_k = buf_end[:cur]
-            wld_k = buf_wld[:cur]
-        if len(cb) > 0:
-            b_ids = hash_buckets(cb, cfg.num_buckets)
-            rec = np.empty(len(cb), dtype=RAW_AB_DTYPE)
-            rec["board"] = cb
-            rec["stm"] = stm_k
-            rec["ply"] = ply_k
-            rec["win_mate_cell"] = wmc_k
-            rec["src_id"] = sid_k
-            rec["bd_code"] = bd_k
-            rec["end_code"] = end_k
-            rec["wld"] = wld_k
-            for b in range(cfg.num_buckets):
-                m = b_ids == b
-                if np.any(m):
-                    fhs[b].write(rec[m].tobytes())
-            total_kept += len(cb)
+            n_ex = int(is_excl.sum())
+            total_excl += n_ex
+            if n_ex:
+                rec = rec[~is_excl]
+            if len(rec) > 0:
+                b_ids = hash_buckets(rec["board"], num_buckets)
+                for b in range(num_buckets):
+                    m = b_ids == b
+                    if np.any(m):
+                        bucket_chunks[b].append(rec[m].tobytes())
+                kept_count += len(rec)
+
         buf_planes[:cur, 1:, :] = 0
         cur = 0
 
+    with gzip.open(sf, "rt", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            g = json.loads(line)
+            if not isinstance(g, dict):
+                continue
+            mvs = g.get("mv")
+            scs = g.get("sc")
+            dps = g.get("dp") or []
+            op = g.get("op", 0)
+            w = g.get("w")
+            if (
+                not isinstance(mvs, list)
+                or not isinstance(scs, list)
+                or type(op) is not int
+                or op < 0
+                or not mvs
+                or not scs
+                or len(mvs) != op + len(scs)
+                or w not in ("B", "W", "D")
+            ):
+                continue
+            end_reason = str(g.get("end", "other"))
+            if ab_draw_cap_policy == "drop_all" and end_reason == "draw_cap":
+                dropped_draw_cap += len(scs)
+                continue
+            ver = int(g["v"]) if "v" in g and g["v"] is not None else int(default_version)
+            pts = g.get("pt") or [0] * len(scs)
+            bds = g.get("bd") or ["?"] * len(scs)
+            idxs: list[int] = []
+            ok = True
+            seen: set[int] = set()
+            for sq in mvs:
+                if not isinstance(sq, str):
+                    ok = False
+                    break
+                parts = sq.split(",")
+                if len(parts) != 2:
+                    ok = False
+                    break
+                try:
+                    x, y = int(parts[0]), int(parts[1])
+                except ValueError:
+                    ok = False
+                    break
+                if not (0 <= x < BOARD_SIZE and 0 <= y < BOARD_SIZE):
+                    ok = False
+                    break
+                cell = y * BOARD_SIZE + x
+                if cell in seen:
+                    ok = False
+                    break
+                seen.add(cell)
+                idxs.append(cell)
+            if not ok:
+                continue
+            total_games += 1
+            b_pts = idxs[0:op:2]
+            w_pts = idxs[1:op:2]
+            n_sc = len(scs)
+            end_code = _END_TO_CODE.get(end_reason, 4)
+            is_draw_flag = 1 if w == "D" else 0
+            for step in range(n_sc):
+                ply = op + step
+                if step > 0:
+                    prev = ply - 1
+                    if (prev & 1) == 0:
+                        b_pts.append(idxs[prev])
+                    else:
+                        w_pts.append(idxs[prev])
+                if ply < ab_min_ply or ply > ab_max_ply:
+                    dropped_ply_bounds += 1
+                    continue
+                if ab_draw_cap_policy == "drop_endgame" and end_reason == "draw_cap" and ply >= 55:
+                    dropped_draw_cap += 1
+                    continue
+                total_plies += 1
+                stm_is_b = (ply & 1) == 0
+                own_l = b_pts if stm_is_b else w_pts
+                opp_l = w_pts if stm_is_b else b_pts
+                sc = int(scs[step])
+                dp = int(dps[step]) if step < len(dps) else 0
+                pt = int(pts[step]) if step < len(pts) else 0
+                bd = str(bds[step]) if step < len(bds) else "?"
+                rw, rl, rd, wmc = compute_ab_dynamic_wld(
+                    sc=sc,
+                    dp=dp,
+                    pt=pt,
+                    bd=bd,
+                    ver=ver,
+                    step=step,
+                    n_sc=n_sc,
+                    winner=w,
+                    stm_is_b=stm_is_b,
+                    played_cell=idxs[ply],
+                    ab_cp_temp=ab_cp_temp,
+                    ab_mate_thresh=ab_mate_thresh,
+                    ab_bd_policy=ab_bd_policy,
+                )
+                buf_planes[cur, 1, own_l] = 1
+                buf_planes[cur, 2, opp_l] = 1
+                buf_stm[cur] = -1 if stm_is_b else 1
+                buf_ply[cur] = ply
+                buf_wmc[cur] = wmc
+                buf_bd[cur] = _BD_TO_CODE.get(bd, 5)
+                buf_end[cur] = end_code
+                buf_wld[cur] = (rw, rl, rd)
+                if buf_is_draw is not None:
+                    buf_is_draw[cur] = is_draw_flag
+                cur += 1
+                if cur == chunk:
+                    flush()
+    flush()
+
+    if shaping_active:
+        rec_all = np.concatenate(deferred_recs) if deferred_recs else np.empty(0, dtype=RAW_AB_DTYPE)
+        draw_all = np.concatenate(deferred_is_draw) if deferred_is_draw else np.empty(0, dtype=np.uint8)
+        excl_all = np.concatenate(deferred_is_excl) if deferred_is_excl else np.empty(0, dtype=bool)
+        return {
+            "games": total_games,
+            "raw_plies": total_plies,
+            "dropped_draw_cap": dropped_draw_cap,
+            "dropped_ply_bounds": dropped_ply_bounds,
+            "shaping_deferred": True,
+            "rec": rec_all,
+            "is_draw": draw_all,
+            "is_excl": excl_all,
+        }
+
+    return {
+        "games": total_games,
+        "raw_plies": total_plies,
+        "kept": kept_count,
+        "excl": total_excl,
+        "dropped_draw_cap": dropped_draw_cap,
+        "dropped_ply_bounds": dropped_ply_bounds,
+        "shaping_deferred": False,
+        "bucket_bytes": [b"".join(chunks) for chunks in bucket_chunks],
+    }
+
+
+def _phase2b_ingest_ab(
+    cfg: DatasetBuildConfig, work_dir: Path, excl: set[bytes], perms: np.ndarray, inv_perms: np.ndarray, *, workers: int = 1
+) -> dict[str, Any]:
+    t0 = time.time()
+    eff_workers = max(1, int(workers))
+    fhs = [open(work_dir / f"raw_ab_b{b:02d}.bin", "wb") for b in range(cfg.num_buckets)]
+    total_games = 0
+    total_plies = 0
+    total_kept = 0
+    total_excl = 0
+    dropped_draw_cap = 0
+    dropped_ply_bounds = 0
+    dropped_draw_shaping = 0
+    per_source_in: dict[str, int] = {ab.name: 0 for ab in cfg.raw_ab_sources}
+    ab_ply_keep_table = _build_ply_keep_table(cfg.ab_draw_keep_prob, cfg.ab_draw_keep_by_ply_band)
+    ab_shaping_active = bool(np.any(ab_ply_keep_table < 1.0))
+    ab_shape_rng = np.random.default_rng([cfg.seed, 0x41425348]) if ab_shaping_active else None
+
+    tasks: list[tuple[str, int, str, int]] = []
+    for src_id, ab in enumerate(cfg.raw_ab_sources):
+        files = _list_files_literal(ab.src_dir, ".jsonl.gz")
+        if not files:
+            raise DatasetAuditError(f"AB source {ab.name!r} has 0 .jsonl.gz files in {ab.src_dir}")
+        for sf in files:
+            tasks.append((sf, src_id, ab.name, int(ab.default_version)))
+
+    def _consume_ab(ab_name: str, res: dict[str, Any]) -> None:
+        nonlocal total_games, total_plies, total_kept, total_excl, dropped_draw_cap, dropped_ply_bounds, dropped_draw_shaping
+        total_games += int(res["games"])
+        dropped_draw_cap += int(res["dropped_draw_cap"])
+        dropped_ply_bounds += int(res["dropped_ply_bounds"])
+        if not res["shaping_deferred"]:
+            total_plies += int(res["raw_plies"])
+            total_excl += int(res["excl"])
+            bucket_bytes = res["bucket_bytes"]
+            for b in range(cfg.num_buckets):
+                if bucket_bytes[b]:
+                    fhs[b].write(bucket_bytes[b])
+            kept = int(res["kept"])
+            per_source_in[ab_name] += kept
+            total_kept += kept
+            return
+
+        assert ab_shape_rng is not None
+        rec = res["rec"]
+        is_draw = res["is_draw"]
+        is_excl = res["is_excl"]
+        n = len(rec)
+        if n == 0:
+            return
+        # Apply exact pre-exclusion sequential RNG draw order matching serial execution
+        shape_keep = np.ones(n, dtype=bool)
+        plys = rec["ply"]
+        for i in range(n):
+            if is_draw[i]:
+                kp = float(ab_ply_keep_table[int(plys[i])])
+                if kp <= 0.0 or (kp < 1.0 and ab_shape_rng.random() >= kp):
+                    shape_keep[i] = False
+        n_drop_shape = int((~shape_keep).sum())
+        dropped_draw_shaping += n_drop_shape
+        total_plies += n - n_drop_shape
+        rec_s = rec[shape_keep]
+        excl_s = is_excl[shape_keep]
+        n_ex = int(excl_s.sum())
+        total_excl += n_ex
+        if n_ex:
+            rec_s = rec_s[~excl_s]
+        if len(rec_s) > 0:
+            b_ids = hash_buckets(rec_s["board"], cfg.num_buckets)
+            for b in range(cfg.num_buckets):
+                m = b_ids == b
+                if np.any(m):
+                    fhs[b].write(rec_s[m].tobytes())
+            per_source_in[ab_name] += len(rec_s)
+            total_kept += len(rec_s)
+
+    def _run_serial() -> None:
+        _init_ab_worker(excl, perms, inv_perms)
+        for sf, src_id, ab_name, def_ver in tasks:
+            _consume_ab(
+                ab_name,
+                _process_one_ab_file_worker(
+                    sf,
+                    src_id,
+                    def_ver,
+                    cfg.ab_min_ply,
+                    cfg.ab_max_ply,
+                    cfg.ab_draw_cap_policy,
+                    cfg.ab_cp_temp,
+                    cfg.ab_mate_thresh,
+                    cfg.ab_bd_policy,
+                    cfg.num_buckets,
+                    ab_shaping_active,
+                ),
+            )
+
     try:
-        for src_id, ab in enumerate(cfg.raw_ab_sources):
-            files = _list_files_literal(ab.src_dir, ".jsonl.gz")
-            if not files:
-                raise DatasetAuditError(f"AB source {ab.name!r} has 0 .jsonl.gz files in {ab.src_dir}")
-            d_start = total_kept
-            for sf in files:
-                with gzip.open(sf, "rt", encoding="utf-8") as fh:
-                    for line in fh:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        g = json.loads(line)
-                        if not isinstance(g, dict):
-                            continue
-                        mvs = g.get("mv")
-                        scs = g.get("sc")
-                        dps = g.get("dp") or []
-                        op = g.get("op", 0)
-                        w = g.get("w")
-                        if (
-                            not isinstance(mvs, list)
-                            or not isinstance(scs, list)
-                            or type(op) is not int
-                            or op < 0
-                            or not mvs
-                            or not scs
-                            or len(mvs) != op + len(scs)
-                            or w not in ("B", "W", "D")
-                        ):
-                            continue
-                        end_reason = str(g.get("end", "other"))
-                        if cfg.ab_draw_cap_policy == "drop_all" and end_reason == "draw_cap":
-                            dropped_draw_cap += len(scs)
-                            continue
-                        # Explicit record version takes precedence; unversioned records default to ab.default_version (1)
-                        ver = int(g["v"]) if "v" in g and g["v"] is not None else int(ab.default_version)
-                        pts = g.get("pt") or [0] * len(scs)
-                        bds = g.get("bd") or ["?"] * len(scs)
-                        idxs: list[int] = []
-                        ok = True
-                        seen: set[int] = set()
-                        for sq in mvs:
-                            if not isinstance(sq, str):
-                                ok = False
-                                break
-                            parts = sq.split(",")
-                            if len(parts) != 2:
-                                ok = False
-                                break
-                            try:
-                                x, y = int(parts[0]), int(parts[1])
-                            except ValueError:
-                                ok = False
-                                break
-                            if not (0 <= x < BOARD_SIZE and 0 <= y < BOARD_SIZE):
-                                ok = False
-                                break
-                            cell = y * BOARD_SIZE + x
-                            if cell in seen:
-                                ok = False
-                                break
-                            seen.add(cell)
-                            idxs.append(cell)
-                        if not ok:
-                            continue
-                        total_games += 1
-                        b_pts = idxs[0:op:2]
-                        w_pts = idxs[1:op:2]
-                        n_sc = len(scs)
-                        end_code = _END_TO_CODE.get(end_reason, 4)
-                        for step in range(n_sc):
-                            ply = op + step
-                            if step > 0:
-                                prev = ply - 1
-                                if (prev & 1) == 0:
-                                    b_pts.append(idxs[prev])
-                                else:
-                                    w_pts.append(idxs[prev])
-                            if ply < cfg.ab_min_ply or ply > cfg.ab_max_ply:
-                                dropped_ply_bounds += 1
-                                continue
-                            if cfg.ab_draw_cap_policy == "drop_endgame" and end_reason == "draw_cap" and ply >= 55:
-                                dropped_draw_cap += 1
-                                continue
-                            if ab_shaping_active and w == "D":
-                                assert ab_shape_rng is not None
-                                kp = float(ab_ply_keep_table[ply])
-                                if kp <= 0.0 or (kp < 1.0 and ab_shape_rng.random() >= kp):
-                                    dropped_draw_shaping += 1
-                                    continue
-                            total_plies += 1
-                            stm_is_b = (ply & 1) == 0
-                            own_l = b_pts if stm_is_b else w_pts
-                            opp_l = w_pts if stm_is_b else b_pts
-                            sc = int(scs[step])
-                            dp = int(dps[step]) if step < len(dps) else 0
-                            pt = int(pts[step]) if step < len(pts) else 0
-                            bd = str(bds[step]) if step < len(bds) else "?"
-                            rw, rl, rd, wmc = compute_ab_dynamic_wld(
-                                sc=sc,
-                                dp=dp,
-                                pt=pt,
-                                bd=bd,
-                                ver=ver,
-                                step=step,
-                                n_sc=n_sc,
-                                winner=w,
-                                stm_is_b=stm_is_b,
-                                played_cell=idxs[ply],
-                                ab_cp_temp=cfg.ab_cp_temp,
-                                ab_mate_thresh=cfg.ab_mate_thresh,
-                                ab_bd_policy=cfg.ab_bd_policy,
+        if eff_workers <= 1 or len(tasks) <= 1:
+            _run_serial()
+        else:
+            pool_workers = min(eff_workers, len(tasks))
+            max_in_flight = min(len(tasks), pool_workers * 2)
+            try:
+                pool_ctx = ProcessPoolExecutor(
+                    max_workers=pool_workers,
+                    initializer=_init_ab_worker,
+                    initargs=(excl, perms, inv_perms),
+                )
+            except (OSError, PermissionError):
+                _run_serial()
+            else:
+                with pool_ctx as pool:
+                    pending = [
+                        (
+                            tasks[i][2],
+                            pool.submit(
+                                _process_one_ab_file_worker,
+                                tasks[i][0],
+                                tasks[i][1],
+                                tasks[i][3],
+                                cfg.ab_min_ply,
+                                cfg.ab_max_ply,
+                                cfg.ab_draw_cap_policy,
+                                cfg.ab_cp_temp,
+                                cfg.ab_mate_thresh,
+                                cfg.ab_bd_policy,
+                                cfg.num_buckets,
+                                ab_shaping_active,
+                            ),
+                        )
+                        for i in range(max_in_flight)
+                    ]
+                    next_idx = max_in_flight
+                    while pending:
+                        ab_name, fut = pending.pop(0)
+                        res = fut.result()
+                        if next_idx < len(tasks):
+                            pending.append(
+                                (
+                                    tasks[next_idx][2],
+                                    pool.submit(
+                                        _process_one_ab_file_worker,
+                                        tasks[next_idx][0],
+                                        tasks[next_idx][1],
+                                        tasks[next_idx][3],
+                                        cfg.ab_min_ply,
+                                        cfg.ab_max_ply,
+                                        cfg.ab_draw_cap_policy,
+                                        cfg.ab_cp_temp,
+                                        cfg.ab_mate_thresh,
+                                        cfg.ab_bd_policy,
+                                        cfg.num_buckets,
+                                        ab_shaping_active,
+                                    ),
+                                )
                             )
-                            buf_planes[cur, 1, own_l] = 1
-                            buf_planes[cur, 2, opp_l] = 1
-                            buf_stm[cur] = -1 if stm_is_b else 1
-                            buf_ply[cur] = ply
-                            buf_wmc[cur] = wmc
-                            buf_sid[cur] = src_id
-                            buf_bd[cur] = _BD_TO_CODE.get(bd, 5)
-                            buf_end[cur] = end_code
-                            buf_wld[cur] = (rw, rl, rd)
-                            cur += 1
-                            if cur == chunk:
-                                flush()
-            flush()
-            per_source_in[ab.name] = total_kept - d_start
+                            next_idx += 1
+                        _consume_ab(ab_name, res)
     finally:
         for fh in fhs:
             fh.close()
@@ -1608,38 +2270,74 @@ def _phase2b_ingest_ab(
     }
 
 
-def _count_bucket_teacher_hits(cfg: DatasetBuildConfig, work_dir: Path) -> tuple[list[int], list[int], list[int], list[int]]:
+def _count_bucket_teacher_hits(
+    cfg: DatasetBuildConfig, work_dir: Path, tea_dir: Path | None = None, *, workers: int = 1
+) -> tuple[list[int], list[int], list[int], list[int]]:
     """Bounded-RAM count pass measuring exact per-bucket teacher-hit availability for proportional apportionment."""
+    eff_tea_dir = tea_dir if tea_dir is not None else work_dir
     m_mid_av = [0] * cfg.num_buckets
     m_end_av = [0] * cfg.num_buckets
     a_mid_av = [0] * cfg.num_buckets
     a_end_av = [0] * cfg.num_buckets
-    for b in range(cfg.num_buckets):
-        tea_arr = np.fromfile(work_dir / f"tea_b{b:02d}.bin", dtype=TEA_DTYPE)
-        tea_keys = np.ascontiguousarray(tea_arr["board"]).reshape(len(tea_arr), BOARD_KEY_BYTES)
-        tea_set = {tea_keys[i].tobytes() for i in range(len(tea_arr))}
+
+    def _count_one_bucket(b: int) -> tuple[int, int, int, int, int]:
+        tea_arr = np.fromfile(eff_tea_dir / f"tea_b{b:02d}.bin", dtype=TEA_DTYPE)
+        tea_raw = np.ascontiguousarray(tea_arr["board"]).reshape(len(tea_arr), BOARD_KEY_BYTES).tobytes()
+        step_b = BOARD_KEY_BYTES
+        tea_set = {tea_raw[i * step_b : (i + 1) * step_b] for i in range(len(tea_arr))}
+        del tea_arr, tea_raw
+        mm = me = am = ae = 0
         if cfg.mcts_rows > 0:
             m_arr = np.fromfile(work_dir / f"raw_mcts_b{b:02d}.bin", dtype=RAW_MCTS_DTYPE)
-            m_keys = np.ascontiguousarray(m_arr["board"]).reshape(len(m_arr), BOARD_KEY_BYTES)
-            hit = np.fromiter((m_keys[i].tobytes() in tea_set for i in range(len(m_arr))), dtype=bool, count=len(m_arr))
-            m_mid_av[b] = int((hit & (m_arr["ply"] < 55)).sum())
-            m_end_av[b] = int((hit & (m_arr["ply"] >= 55)).sum())
-            del m_arr, m_keys, hit
+            m_raw = np.ascontiguousarray(m_arr["board"]).reshape(len(m_arr), BOARD_KEY_BYTES).tobytes()
+            hit = np.fromiter(
+                (m_raw[i * step_b : (i + 1) * step_b] in tea_set for i in range(len(m_arr))),
+                dtype=bool,
+                count=len(m_arr),
+            )
+            mm = int((hit & (m_arr["ply"] < 55)).sum())
+            me = int((hit & (m_arr["ply"] >= 55)).sum())
+            del m_arr, m_raw, hit
         if cfg.ab_rows > 0:
             a_arr = np.fromfile(work_dir / f"raw_ab_b{b:02d}.bin", dtype=RAW_AB_DTYPE)
-            a_keys = np.ascontiguousarray(a_arr["board"]).reshape(len(a_arr), BOARD_KEY_BYTES)
-            hit = np.fromiter((a_keys[i].tobytes() in tea_set for i in range(len(a_arr))), dtype=bool, count=len(a_arr))
-            a_mid_av[b] = int((hit & (a_arr["ply"] < 55)).sum())
-            a_end_av[b] = int((hit & (a_arr["ply"] >= 55)).sum())
-            del a_arr, a_keys, hit
-        del tea_arr, tea_keys, tea_set
+            a_raw = np.ascontiguousarray(a_arr["board"]).reshape(len(a_arr), BOARD_KEY_BYTES).tobytes()
+            hit = np.fromiter(
+                (a_raw[i * step_b : (i + 1) * step_b] in tea_set for i in range(len(a_arr))),
+                dtype=bool,
+                count=len(a_arr),
+            )
+            am = int((hit & (a_arr["ply"] < 55)).sum())
+            ae = int((hit & (a_arr["ply"] >= 55)).sum())
+            del a_arr, a_raw, hit
+        del tea_set
+        return b, mm, me, am, ae
+
+    eff_w = min(max(1, int(workers)), cfg.num_buckets)
+    if eff_w <= 1:
+        results = [_count_one_bucket(b) for b in range(cfg.num_buckets)]
+    else:
+        with ThreadPoolExecutor(max_workers=eff_w) as pool:
+            results = list(pool.map(_count_one_bucket, range(cfg.num_buckets)))
+    for b, mm, me, am, ae in results:
+        m_mid_av[b] = mm
+        m_end_av[b] = me
+        a_mid_av[b] = am
+        a_end_av[b] = ae
     return m_mid_av, m_end_av, a_mid_av, a_end_av
 
 
 def _phase3_and_4_blend_and_write(
-    cfg: DatasetBuildConfig, work_dir: Path, stage_out_dir: Path, *, dry_run: bool = False
+    cfg: DatasetBuildConfig,
+    work_dir: Path,
+    stage_out_dir: Path,
+    *,
+    dry_run: bool = False,
+    tea_dir: Path | None = None,
+    workers: int = 1,
 ) -> dict[str, Any]:
     t0 = time.time()
+    eff_tea_dir = tea_dir if tea_dir is not None else work_dir
+    eff_workers = max(1, int(workers))
     n_out_shards = max(1, math.ceil(cfg.total_rows / cfg.shard_size))
     shard_tmp_dir = work_dir / "out_shards"
     shard_fhs: list[Any] = []
@@ -1660,7 +2358,9 @@ def _phase3_and_4_blend_and_write(
     target_ab_mid = cfg.ab_rows - target_ab_end
 
     # Apportion per-bucket quotas proportionally to real teacher-hit counts (eliminates skew deficits)
-    m_mid_av, m_end_av, a_mid_av, a_end_av = _count_bucket_teacher_hits(cfg, work_dir)
+    m_mid_av, m_end_av, a_mid_av, a_end_av = _count_bucket_teacher_hits(
+        cfg, work_dir, eff_tea_dir, workers=eff_workers
+    )
     q_mcts_mid = _apportion_quotas_by_availability(target_mcts_mid, m_mid_av)
     q_mcts_end = _apportion_quotas_by_availability(target_mcts_end, m_end_av)
     q_ab_mid = _apportion_quotas_by_availability(target_ab_mid, a_mid_av)
@@ -1688,14 +2388,16 @@ def _phase3_and_4_blend_and_write(
     }
 
     try:
+        step_b = BOARD_KEY_BYTES
         for b in range(cfg.num_buckets):
-            tea_arr = np.fromfile(work_dir / f"tea_b{b:02d}.bin", dtype=TEA_DTYPE)
-            tea_keys = np.ascontiguousarray(tea_arr["board"]).reshape(len(tea_arr), BOARD_KEY_BYTES)
+            tea_arr = np.fromfile(eff_tea_dir / f"tea_b{b:02d}.bin", dtype=TEA_DTYPE)
+            tea_raw = np.ascontiguousarray(tea_arr["board"]).reshape(len(tea_arr), step_b).tobytes()
             tea_map: dict[bytes, int] = {}
             for i in range(len(tea_arr)):
-                k = tea_keys[i].tobytes()
+                k = tea_raw[i * step_b : (i + 1) * step_b]
                 if k not in tea_map:
                     tea_map[k] = i
+            del tea_raw
             tea_wld = tea_arr["wld"]
             tea_pol = tea_arr["pol_u16"]
 
@@ -1753,9 +2455,9 @@ def _phase3_and_4_blend_and_write(
             if cfg.mcts_rows > 0:
                 m_arr = np.fromfile(work_dir / f"raw_mcts_b{b:02d}.bin", dtype=RAW_MCTS_DTYPE)
                 stats["mcts_total_in"] += len(m_arr)
-                m_keys = np.ascontiguousarray(m_arr["board"]).reshape(len(m_arr), BOARD_KEY_BYTES)
+                m_raw = np.ascontiguousarray(m_arr["board"]).reshape(len(m_arr), step_b).tobytes()
                 t_idx = np.fromiter(
-                    (tea_map.get(m_keys[i].tobytes(), -1) for i in range(len(m_arr))),
+                    (tea_map.get(m_raw[i * step_b : (i + 1) * step_b], -1) for i in range(len(m_arr))),
                     dtype=np.int32,
                     count=len(m_arr),
                 )
@@ -1805,17 +2507,18 @@ def _phase3_and_4_blend_and_write(
                             stats["mcts_end_kept"] += int((ply_k >= 55).sum())
                             np.add.at(mcts_src_counts, m_arr["src_id"][kept_sl], 1)
                             for i_k in kept_sl:
-                                emitted_keys.add(m_keys[i_k].tobytes())
+                                ik = int(i_k)
+                                emitted_keys.add(m_raw[ik * step_b : (ik + 1) * step_b])
                     stats["mcts_unique_boards"] += len(emitted_keys)
-                del m_arr, m_keys, t_idx
+                del m_arr, m_raw, t_idx
 
             # AB bucket
             if cfg.ab_rows > 0:
                 a_arr = np.fromfile(work_dir / f"raw_ab_b{b:02d}.bin", dtype=RAW_AB_DTYPE)
                 stats["ab_total_in"] += len(a_arr)
-                a_keys = np.ascontiguousarray(a_arr["board"]).reshape(len(a_arr), BOARD_KEY_BYTES)
+                a_raw = np.ascontiguousarray(a_arr["board"]).reshape(len(a_arr), step_b).tobytes()
                 t_idx = np.fromiter(
-                    (tea_map.get(a_keys[i].tobytes(), -1) for i in range(len(a_arr))),
+                    (tea_map.get(a_raw[i * step_b : (i + 1) * step_b], -1) for i in range(len(a_arr))),
                     dtype=np.int32,
                     count=len(a_arr),
                 )
@@ -1860,13 +2563,15 @@ def _phase3_and_4_blend_and_write(
                             ab_ge80_total += int(ge80.sum())
                             ab_ge80_draw_cap += int((ge80 & (a_arr["end_code"][kept_sl] == _END_TO_CODE["draw_cap"])).sum())
                             for i_k in kept_sl:
-                                emitted_keys.add(a_keys[i_k].tobytes())
+                                ik = int(i_k)
+                                emitted_keys.add(a_raw[ik * step_b : (ik + 1) * step_b])
                     stats["ab_unique_boards"] += len(emitted_keys)
-                del a_arr, a_keys, t_idx
+                del a_arr, a_raw, t_idx
 
-            del tea_arr, tea_keys, tea_map, tea_wld, tea_pol
+            del tea_arr, tea_map, tea_wld, tea_pol
             if not cfg.keep_temp:
-                (work_dir / f"tea_b{b:02d}.bin").unlink(missing_ok=True)
+                if eff_tea_dir == work_dir:
+                    (work_dir / f"tea_b{b:02d}.bin").unlink(missing_ok=True)
                 (work_dir / f"raw_mcts_b{b:02d}.bin").unlink(missing_ok=True)
                 (work_dir / f"raw_ab_b{b:02d}.bin").unlink(missing_ok=True)
             gc.collect()
@@ -1919,16 +2624,19 @@ def _phase3_and_4_blend_and_write(
             shard_path = stage_out_dir / shard_name
             if shard_path.parent.resolve() != stage_out_resolved:
                 raise DatasetAuditError(f"Shard path escaped staging directory: {shard_path}")
-            np.savez_compressed(
+            _save_npz_fast(
                 shard_path,
-                binaryInputNCHWPacked=bn,
-                globalInputNC=gi,
-                globalTargetsNC=gt,
-                policyTargetsNCMove=pt,
+                {
+                    "binaryInputNCHWPacked": bn,
+                    "globalInputNC": gi,
+                    "globalTargetsNC": gt,
+                    "policyTargetsNCMove": pt,
+                },
+                cfg.npz_compress_level,
             )
             return shard_name, sha256_file(shard_path), n
 
-        max_phase4_workers = min(8, max(1, os.cpu_count() or 1), n_out_shards)
+        max_phase4_workers = min(eff_workers, n_out_shards)
         if max_phase4_workers <= 1:
             results = [_write_one_shard(s) for s in range(n_out_shards)]
         else:
@@ -2075,6 +2783,10 @@ def audit_dataset_from_disk(
     min_source_frac: float = 0.0,
     ab_ge80_draw_cap_frac: float | None = None,
     max_draw_cap_ge80_frac: float | None = None,
+    workers: int = 0,
+    collect_profile_chunks: bool = False,
+    profile_d4_keep_prob: float = 0.0,
+    profile_seed: int = 42,
 ) -> dict[str, Any]:
     """Independent reload-from-disk fail-closed audit matching Mix9 trainer's recursive `.npz` scan."""
     root = Path(out_dir)
@@ -2099,26 +2811,14 @@ def audit_dataset_from_disk(
             )
 
     _, inv_perms = _build_d4_tables()
-    total_rows = 0
-    bad_board_rows = 0
-    bad_stm_rows = 0
-    bad_wld_rows = 0
-    bad_pol_rows = 0
-    occ_pol_violations = 0
-    leak_hits = 0
-    non_standard_parity_rows = 0
-    odd_stone_rows = 0
-    odd_own_gt_opp_rows = 0
-    wld_sum = np.zeros(3, dtype=np.float64)
-    ply_hist = np.zeros(226, dtype=np.int64)
-    actual_shas: dict[str, str] = {}
 
-    for sp, rel_name in zip(npz_files, rel_names):
+    def _audit_one_shard(item: tuple[int, Path, str]) -> dict[str, Any]:
+        shard_idx, sp, rel_name = item
+        shard_violations: list[str] = []
         sha = sha256_file(sp)
-        actual_shas[rel_name] = sha
         if expected_shard_sha256s is not None and rel_name in expected_shard_sha256s:
             if sha != expected_shard_sha256s[rel_name]:
-                violations.append(f"SHA-256 mismatch on {rel_name}")
+                shard_violations.append(f"SHA-256 mismatch on {rel_name}")
         try:
             with np.load(sp) as z:
                 bn_raw = z["binaryInputNCHWPacked"]
@@ -2132,47 +2832,127 @@ def audit_dataset_from_disk(
                 gt = gt_all[:, 16:19]
                 pt = pt_raw[:, 0, :HW]
         except Exception as exc:
-            violations.append(f"Schema/read error in {rel_name}: {exc}")
-            continue
+            shard_violations.append(f"Schema/read error in {rel_name}: {exc}")
+            return {"rel_name": rel_name, "sha": sha, "violations": shard_violations, "ok": False}
 
         n = len(bn)
-        total_rows += n
-
         vb = valid_board_mask(bn) & (~np.any((bn[:, 1, :] & bn[:, 2, :]) != 0, axis=1))
         vw = valid_wld_mask(gt)
-        bad_board_rows += int((~vb).sum())
-        bad_wld_rows += int((~vw).sum())
+        s_bad_board = int((~vb).sum())
+        s_bad_wld = int((~vw).sum())
 
-        wld_sum += gt.sum(axis=0, dtype=np.float64)
+        s_wld_sum = gt.sum(axis=0, dtype=np.float64)
         wld_s = gt.sum(axis=1)
-        bad_wld_rows += int((np.abs(wld_s - 1.0) > 1e-3).sum())
+        s_bad_wld += int((np.abs(wld_s - 1.0) > 1e-3).sum())
         if not np.allclose(gt_all[:, 0:3], gt, atol=1e-6):
-            bad_wld_rows += int((np.abs(gt_all[:, 0:3] - gt).max(axis=1) > 1e-6).sum())
+            s_bad_wld += int((np.abs(gt_all[:, 0:3] - gt).max(axis=1) > 1e-6).sum())
 
         unp = np.unpackbits(bn[:, 1:3, :], axis=2, bitorder="big")[:, :, :HW]
         own_cnt = unp[:, 0, :].sum(axis=1)
         opp_cnt = unp[:, 1, :].sum(axis=1)
         occ = (unp[:, 0, :] | unp[:, 1, :]).astype(bool)
         stones = occ.sum(axis=1)
-        non_standard_parity_rows += int(((own_cnt != (stones // 2)) | (opp_cnt != ((stones + 1) // 2))).sum())
+        s_non_std = int(((own_cnt != (stones // 2)) | (opp_cnt != ((stones + 1) // 2))).sum())
         odd_mask = (stones & 1) == 1
-        odd_stone_rows += int(odd_mask.sum())
-        odd_own_gt_opp_rows += int((odd_mask & (own_cnt > opp_cnt)).sum())
+        s_odd = int(odd_mask.sum())
+        s_odd_gt = int((odd_mask & (own_cnt > opp_cnt)).sum())
         expected_stm = np.where((stones & 1) == 0, -1, 1).astype(np.int8)
-        bad_stm_rows += int((gi != expected_stm).sum())
-        np.add.at(ply_hist, np.minimum(stones, 225), 1)
+        s_bad_stm = int((gi != expected_stm).sum())
+        s_ply_hist = np.bincount(np.minimum(stones, 225), minlength=226).astype(np.int64)
 
         pol_sum_ok = pt.sum(axis=1, dtype=np.int64) == policy_sum
         pol_nonneg = (pt >= 0).all(axis=1)
-        bad_pol_rows += int((~(pol_sum_ok & pol_nonneg)).sum())
-        occ_pol_violations += int(((pt > 0) & occ).any(axis=1).sum())
+        s_bad_pol = int((~(pol_sum_ok & pol_nonneg)).sum())
+        s_occ_pol = int(((pt > 0) & occ).any(axis=1).sum())
 
+        s_leak = 0
         if exclude_keys:
-            # Rebuild exact 58-byte canonical D4 board keys matching load_all_excluded_keys!
             k58 = _canonical_keys_58_from_packed(bn, inv_perms)
+            raw_k58 = np.ascontiguousarray(k58).tobytes()
+            step_b = BOARD_KEY_BYTES
             for i in range(n):
-                if k58[i].tobytes() in exclude_keys:
-                    leak_hits += 1
+                if raw_k58[i * step_b : (i + 1) * step_b] in exclude_keys:
+                    s_leak += 1
+
+        prof_chunk: dict[str, Any] | None = None
+        if collect_profile_chunks:
+            td0 = gt_all[:, 0:3]
+            td0_valid = valid_wld_mask(td0)
+            td0_draw = td0[:, 2] > 0.5
+            prof_chunk = profile_npz_arrays(
+                bn[:, 1, :],
+                bn[:, 2, :],
+                gt,
+                pt.astype(np.float32, copy=False),
+                td0_valid=td0_valid,
+                td0_draw=td0_draw,
+                d4_keep_prob=profile_d4_keep_prob,
+                rng=np.random.default_rng(int(profile_seed) + shard_idx * 1009),
+                kind="katago_npz",
+            )
+
+        return {
+            "rel_name": rel_name,
+            "sha": sha,
+            "violations": shard_violations,
+            "ok": True,
+            "n": n,
+            "bad_board": s_bad_board,
+            "bad_stm": s_bad_stm,
+            "bad_wld": s_bad_wld,
+            "bad_pol": s_bad_pol,
+            "occ_pol": s_occ_pol,
+            "leak": s_leak,
+            "non_std": s_non_std,
+            "odd": s_odd,
+            "odd_gt": s_odd_gt,
+            "wld_sum": s_wld_sum,
+            "ply_hist": s_ply_hist,
+            "prof_chunk": prof_chunk,
+        }
+
+    items = [(idx, sp, rn) for idx, (sp, rn) in enumerate(zip(npz_files, rel_names))]
+    eff_w = min(_resolve_workers(workers), max(1, len(items)))
+    if eff_w <= 1 or len(items) <= 1:
+        shard_results = [_audit_one_shard(it) for it in items]
+    else:
+        with ThreadPoolExecutor(max_workers=eff_w) as pool:
+            shard_results = list(pool.map(_audit_one_shard, items))
+
+    total_rows = 0
+    bad_board_rows = 0
+    bad_stm_rows = 0
+    bad_wld_rows = 0
+    bad_pol_rows = 0
+    occ_pol_violations = 0
+    leak_hits = 0
+    non_standard_parity_rows = 0
+    odd_stone_rows = 0
+    odd_own_gt_opp_rows = 0
+    wld_sum = np.zeros(3, dtype=np.float64)
+    ply_hist = np.zeros(226, dtype=np.int64)
+    actual_shas: dict[str, str] = {}
+    profile_chunks: list[dict[str, Any]] = []
+
+    for sr in shard_results:
+        actual_shas[sr["rel_name"]] = sr["sha"]
+        violations.extend(sr["violations"])
+        if not sr["ok"]:
+            continue
+        total_rows += sr["n"]
+        bad_board_rows += sr["bad_board"]
+        bad_stm_rows += sr["bad_stm"]
+        bad_wld_rows += sr["bad_wld"]
+        bad_pol_rows += sr["bad_pol"]
+        occ_pol_violations += sr["occ_pol"]
+        leak_hits += sr["leak"]
+        non_standard_parity_rows += sr["non_std"]
+        odd_stone_rows += sr["odd"]
+        odd_own_gt_opp_rows += sr["odd_gt"]
+        wld_sum += sr["wld_sum"]
+        ply_hist += sr["ply_hist"]
+        if collect_profile_chunks and sr["prof_chunk"] is not None:
+            profile_chunks.append(sr["prof_chunk"])
 
     if bad_board_rows > 0:
         violations.append(f"Found {bad_board_rows} invalid board rows on disk")
@@ -2214,7 +2994,7 @@ def audit_dataset_from_disk(
     )
     violations.extend(dist_violations)
 
-    return {
+    result_dict: dict[str, Any] = {
         "schema_version": 1,
         "audited_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "pass": len(violations) == 0,
@@ -2248,6 +3028,9 @@ def audit_dataset_from_disk(
             "odd_own_gt_opp_frac": round(odd_own_gt_opp_frac, 5),
         },
     }
+    if collect_profile_chunks:
+        result_dict["_profile_chunks"] = profile_chunks
+    return result_dict
 
 
 def _publish_staged_with_rollback(
@@ -2377,12 +3160,15 @@ def run_build(cfg: DatasetBuildConfig, *, dry_run: bool = False) -> dict[str, An
         work_dir = temp_base / f"build_{build_id}"
         work_dir.mkdir(parents=True, exist_ok=False)
         try:
+            eff_workers = _resolve_workers(cfg.workers)
             perms, inv_perms = _build_d4_tables()
             excl = load_all_excluded_keys(cfg.exclude_json_books, cfg.exclude_jsonl_bench, inv_perms)
-            p1 = _phase1_index_teachers(cfg, work_dir, inv_perms)
-            p2a = _phase2a_ingest_mcts(cfg, work_dir, excl, inv_perms) if cfg.mcts_rows > 0 else {}
-            p2b = _phase2b_ingest_ab(cfg, work_dir, excl, perms, inv_perms) if cfg.ab_rows > 0 else {}
-            p34 = _phase3_and_4_blend_and_write(cfg, work_dir, work_dir / "unused_stage", dry_run=True)
+            tea_dir, p1 = _prepare_teachers(cfg, work_dir, inv_perms, workers=eff_workers)
+            p2a = _phase2a_ingest_mcts(cfg, work_dir, excl, inv_perms, workers=eff_workers) if cfg.mcts_rows > 0 else {}
+            p2b = _phase2b_ingest_ab(cfg, work_dir, excl, perms, inv_perms, workers=eff_workers) if cfg.ab_rows > 0 else {}
+            p34 = _phase3_and_4_blend_and_write(
+                cfg, work_dir, work_dir / "unused_stage", dry_run=True, tea_dir=tea_dir, workers=eff_workers
+            )
             profile = p34["dry_run_profile"]
             assert profile is not None
 
@@ -2459,14 +3245,22 @@ def run_build(cfg: DatasetBuildConfig, *, dry_run: bool = False) -> dict[str, An
 
         work_dir.mkdir(parents=True, exist_ok=False)
         try:
+            eff_workers = _resolve_workers(cfg.workers)
             perms, inv_perms = _build_d4_tables()
             excl = load_all_excluded_keys(cfg.exclude_json_books, cfg.exclude_jsonl_bench, inv_perms)
-            p1 = _phase1_index_teachers(cfg, work_dir, inv_perms)
-            p2a = _phase2a_ingest_mcts(cfg, work_dir, excl, inv_perms) if cfg.mcts_rows > 0 else {}
-            p2b = _phase2b_ingest_ab(cfg, work_dir, excl, perms, inv_perms) if cfg.ab_rows > 0 else {}
-            p34 = _phase3_and_4_blend_and_write(cfg, work_dir, stage_out_dir, dry_run=False)
+            tea_dir, p1 = _prepare_teachers(cfg, work_dir, inv_perms, workers=eff_workers)
+            p2a = _phase2a_ingest_mcts(cfg, work_dir, excl, inv_perms, workers=eff_workers) if cfg.mcts_rows > 0 else {}
+            p2b = _phase2b_ingest_ab(cfg, work_dir, excl, perms, inv_perms, workers=eff_workers) if cfg.ab_rows > 0 else {}
+            p34 = _phase3_and_4_blend_and_write(
+                cfg, work_dir, stage_out_dir, dry_run=False, tea_dir=tea_dir, workers=eff_workers
+            )
 
-            # Audit staged shards BEFORE replacing any pre-existing files in out_dir!
+            need_profile = bool(cfg.auto_profile or cfg.contract_path.strip())
+            d4_keep_prob = min(1.0, 500_000.0 / float(max(p34["written_rows"], 1))) if need_profile else 0.0
+            d4_mode = ("exact" if d4_keep_prob >= 1.0 else "sampled") if p34["written_rows"] > 0 else "empty"
+            t_aud = time.time()
+
+            # Single-pass parallel reload-from-disk audit (+ optional auto-profile) BEFORE replacing out_dir!
             audit = audit_dataset_from_disk(
                 stage_out_dir,
                 expected_total_rows=cfg.total_rows,
@@ -2482,7 +3276,13 @@ def run_build(cfg: DatasetBuildConfig, *, dry_run: bool = False) -> dict[str, An
                 min_source_frac=cfg.min_source_frac,
                 ab_ge80_draw_cap_frac=p34["ab_stats"]["ge80_draw_cap_frac"] if cfg.ab_rows > 0 else None,
                 max_draw_cap_ge80_frac=cfg.max_draw_cap_ge80_frac,
+                workers=eff_workers,
+                collect_profile_chunks=need_profile,
+                profile_d4_keep_prob=d4_keep_prob,
+                profile_seed=cfg.seed,
             )
+            audit_profile_chunks = audit.pop("_profile_chunks", None)
+            audit_elapsed = time.time() - t_aud
             if not audit["pass"]:
                 raise DatasetAuditError(
                     "Staged reload-from-disk dataset audit FAILED (existing output left untouched):\n  - "
@@ -2510,13 +3310,17 @@ def run_build(cfg: DatasetBuildConfig, *, dry_run: bool = False) -> dict[str, An
 
             profile_payload: dict[str, Any] | None = None
             report_html: str | None = None
-            if cfg.auto_profile or cfg.contract_path.strip():
-                prof_workers = min(8, max(1, os.cpu_count() or 1))
-                profile_payload = profile_npz_dataset(
-                    stage_out_dir,
+            if need_profile:
+                assert audit_profile_chunks is not None
+                profile_payload = finalize_npz_results(
+                    audit_profile_chunks,
                     name=out_dir.name,
-                    workers=prof_workers,
-                    seed=cfg.seed,
+                    dataset_dir=str(out_dir.resolve()),
+                    num_shards=audit["num_shards"],
+                    shards_discovered=audit["num_shards"],
+                    is_partial=False,
+                    d4_mode=d4_mode,
+                    elapsed_s=audit_elapsed,
                 )
                 profile_payload["dataset_dir"] = str(out_dir.resolve())
                 profile_payload["name"] = out_dir.name
@@ -2630,6 +3434,16 @@ def load_build_config(path: str | Path) -> DatasetBuildConfig:
     if ab_band_raw is None:
         raise ValueError("Config key 'ab_draw_keep_by_ply_band' must be a mapping, got null")
 
+    cache_raw = raw.get("teacher_cache_dir", "")
+    if cache_raw is None:
+        teacher_cache_str = ""
+    elif isinstance(cache_raw, str):
+        if cache_raw and not cache_raw.strip():
+            raise ValueError("Config key 'teacher_cache_dir' must not be whitespace-only.")
+        teacher_cache_str = cache_raw.strip()
+    else:
+        raise ValueError(f"Config key 'teacher_cache_dir' must be a string path, got {type(cache_raw).__name__}")
+
     return DatasetBuildConfig(
         output_dir=str(raw["output_dir"]),
         teacher_sources=teacher_sources,
@@ -2638,6 +3452,9 @@ def load_build_config(path: str | Path) -> DatasetBuildConfig:
         exclude_json_books=list(raw.get("exclude_json_books") or []),
         exclude_jsonl_bench=list(raw.get("exclude_jsonl_bench") or []),
         temp_root=str(raw.get("temp_root", "")),
+        teacher_cache_dir=teacher_cache_str,
+        workers=_strict_int(raw, "workers", 0),
+        npz_compress_level=_strict_int(raw, "npz_compress_level", DEFAULT_NPZ_COMPRESS_LEVEL),
         shard_prefix=str(raw.get("shard_prefix", "mix9_ds")),
         shard_size=int(raw.get("shard_size", 50000)),
         num_buckets=int(raw.get("num_buckets", 16)),
@@ -2748,12 +3565,16 @@ def main(argv: list[str] | None = None) -> int:
     bp.add_argument("--contract", default=None, help="Optional YAML distribution contract enforced fail-closed before publish")
     bp.add_argument("--no-auto-profile", action="store_true", default=False, help="Skip writing profile.json & dataset_report.html")
     bp.add_argument("--dry-run", action="store_true", default=False, help="Preview exact post-shaping distribution & contract check without writing to output_dir (uses temp work dir)")
+    bp.add_argument("--teacher-cache-dir", default=None, help="Optional persistent directory to cache verified deduplicated Phase 1 teacher buckets")
+    bp.add_argument("--workers", type=int, default=None, help="Worker count for parallel ingestion, shard writing, and audit (0=auto <= min(8, nproc//2), 1=serial)")
+    bp.add_argument("--npz-compress-level", type=int, default=None, help="zlib compression level 0..9 for output .npz shards (default: 1)")
     bp.add_argument("--seed", type=int, default=None)
 
     ap_aud = sub.add_parser("audit", help="Re-run independent reload-from-disk audit on an existing dataset dir")
     ap_aud.add_argument("--dir", required=True, help="Dataset directory containing .npz shards and audit.json")
     ap_aud.add_argument("--exclude-json", nargs="*", default=[])
     ap_aud.add_argument("--exclude-jsonl", nargs="*", default=[])
+    ap_aud.add_argument("--workers", type=int, default=0, help="Worker count for parallel shard audit (0=auto, 1=serial)")
 
     args = ap.parse_args(argv)
     try:
@@ -2808,6 +3629,16 @@ def main(argv: list[str] | None = None) -> int:
                 cfg.contract_path = args.contract.strip()
             if args.no_auto_profile:
                 cfg.auto_profile = False
+            if args.teacher_cache_dir is not None:
+                if not args.teacher_cache_dir.strip():
+                    raise ValueError(
+                        "--teacher-cache-dir must be a non-empty path (omit flag to inherit config)."
+                    )
+                cfg.teacher_cache_dir = args.teacher_cache_dir.strip()
+            if args.workers is not None:
+                cfg.workers = args.workers
+            if args.npz_compress_level is not None:
+                cfg.npz_compress_level = args.npz_compress_level
             if args.seed is not None:
                 cfg.seed = args.seed
             manifest = run_build(cfg, dry_run=args.dry_run)
@@ -2847,6 +3678,7 @@ def main(argv: list[str] | None = None) -> int:
                 policy_sum=int(prev.get("policy_sum", DEFAULT_POLICY_SUM)),
                 exclude_keys=excl,
                 expected_shard_sha256s=shard_shas,
+                workers=args.workers,
             )
             print(json.dumps(res, indent=2))
             return 0 if res["pass"] else 2
