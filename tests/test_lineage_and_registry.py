@@ -134,6 +134,17 @@ class TestDataRegistryAndLineage(unittest.TestCase):
                 allow_deprecated=True,
                 min_ab_record_version=2,
             )
+        # Duplicate source name rejected (R2-02)
+        with self.assertRaisesRegex(ValueError, "Duplicate TEACHER source name 'b24'"):
+            lineage.validate_sources_against_registry(
+                mcts_sources=[],
+                ab_sources=[],
+                teacher_sources=[
+                    {"name": "b24", "pool_id": "TEACHER-mcts-gold-b24"},
+                    {"name": "b24", "pool_id": "TEACHER-mcts-tight-b24"},
+                ],
+                registry=reg,
+            )
         # Active mainline MCTS + quarantined AB + teacher passes when allow_quarantined=True
         pl = lineage.validate_sources_against_registry(
             mcts_sources=[{"name": "gold", "pool_id": "MCTS-v3-gold"}],
@@ -226,6 +237,25 @@ class TestDataRegistryAndLineage(unittest.TestCase):
             self.assertEqual(ok["ab_pools"], {})
             self.assertEqual(ok["teacher_pools"]["t_gold"]["pool_id"], "TEACHER-mcts-gold-b24")
 
+            # Omitting allow_quarantined_pools defaults to True (matching build_dataset.py),
+            # and omitting ab_rows derives ab_rows = total_rows - mcts_rows = 0 (R2-01)
+            cfg_def = root / "def.yaml"
+            cfg_def.write_text(
+                f"registry_path: {lineage.DEFAULT_REGISTRY_PATH.as_posix()}\n"
+                "total_rows: 100\n"
+                "mcts_rows: 100\n"
+                "raw_mcts_sources:\n"
+                "  - {name: loose, src_dir: /tmp/a, pool_id: MCTS-v4-loose}\n"
+                "raw_ab_sources:\n"
+                "  - {name: old_w1, src_dir: /tmp/b, pool_id: AB-v1a-w1}\n"
+                "teacher_sources:\n"
+                "  - {name: t_gold, src_dir: /tmp/t, mode: pure_b24_npz, pool_id: TEACHER-mcts-gold-b24}\n",
+                encoding="utf-8",
+            )
+            ok_def = lineage.check_build_yaml_config(cfg_def)
+            self.assertEqual(ok_def["mcts_pools"]["loose"]["pool_id"], "MCTS-v4-loose")
+            self.assertEqual(ok_def["ab_pools"], {})
+
     def test_record_model_cross_checks_audit_and_separates_training_vs_tool_git_rev(self):
         """Regression test for R1-04 & R1-07."""
         with tempfile.TemporaryDirectory() as td:
@@ -296,17 +326,20 @@ class TestDataRegistryAndLineage(unittest.TestCase):
                 s1_config_path=s1_p,
                 extra_transforms={"cap_strength": 0.05},
             )
+            self.assertEqual(card["model"]["label"], "clean_v1")
             self.assertTrue(card["dataset"]["audit_verified"])
             self.assertTrue(card["dataset"]["audit_pass"])
             self.assertEqual(card["training_git_rev"], "ab0d6ba")
             self.assertEqual(card["training_code_sha256"], "f00dbabe")
             self.assertEqual(card["dataset"]["ab_sources"][0]["pool_id"], "AB-v4-wide-50k")
+            self.assertEqual(card["dataset"]["ab_sources"][0]["half_pct"], 100.0)
             self.assertEqual(card["dataset"]["teacher_sources"][0]["pool_id"], "TEACHER-mcts-gold-b24")
             trace_txt = lineage.format_lineage_trace(card)
             self.assertIn("MCTS-v3-gold", trace_txt)
             self.assertIn("AB-v4-wide-50k", trace_txt)
             self.assertIn("TEACHER-mcts-gold-b24", trace_txt)
             self.assertIn("f00dbabe", trace_txt)
+            self.assertIn("cap_strength", trace_txt)
 
     def test_whitebox_uci_options_includes_policy_prune_max_depth_zero(self):
         opts = dict(mc.WHITEBOX_UCI_OPTIONS)
