@@ -478,7 +478,7 @@ class TestModelCheckup(unittest.TestCase):
             exp_bias_shift = 2.68 - exp_scale * 4.12
             self.assertAlmostEqual(res["scale"], exp_scale, places=5)
             self.assertAlmostEqual(res["bias_shift"], exp_bias_shift, places=5)
-            self.assertEqual(res["bytes_modified"], 68)
+            self.assertEqual(res["policy_region_bytes"], 68)
             self.assertTrue(res["non_policy_bytes_identical"])
             self.assertNotEqual(res["input_sha256"], res["output_sha256"])
 
@@ -489,6 +489,20 @@ class TestModelCheckup(unittest.TestCase):
             pol_off = len(raw_in) - mc.POLICY_OUT_TRAILING_BYTES
             self.assertEqual(raw_in[:pol_off], raw_out[:pol_off])
             self.assertEqual(raw_in[pol_off + 68 :], raw_out[pol_off + 68 :])
+            expected_changed = sum(
+                1 for a, b in zip(raw_in[pol_off : pol_off + 68], raw_out[pol_off : pol_off + 68]) if a != b
+            )
+            self.assertEqual(res["bytes_modified"], expected_changed)
+            self.assertGreater(res["bytes_modified"], 0)
+            self.assertLessEqual(res["bytes_modified"], 68)
+
+            # Verify actual changed byte counts for identity (0B) and bias-only (<=4B, 0 weight bytes)
+            id_res = mc.calibrate_policy_affine(src, tdp / "id.bin.lz4", scale=1.0, bias_shift=0.0)
+            self.assertEqual(id_res["policy_region_bytes"], 68)
+            self.assertEqual(id_res["bytes_modified"], 0)
+            bias_res = mc.calibrate_policy_affine(src, tdp / "bias_only.bin.lz4", scale=1.0, bias_shift=0.37)
+            self.assertEqual(bias_res["policy_region_bytes"], 68)
+            self.assertEqual(bias_res["bytes_modified"], 4)
             out_vals = struct.unpack_from("<17f", raw_out, pol_off)
             for w in out_vals[:16]:
                 self.assertAlmostEqual(w, 0.25 * exp_scale, places=5)
@@ -529,9 +543,48 @@ class TestModelCheckup(unittest.TestCase):
                 mc.calibrate_policy_affine(src, tdp / "x3.bin.lz4", from_near_mean=4.0)
             with self.assertRaises(ValueError):
                 mc.calibrate_policy_affine(src, tdp / "x4.bin.lz4", scale=1e39)
+            # --json-out colliding with --input or --output must fail BEFORE writing anything
+            src_bytes_before = src.read_bytes()
+            fresh_out = tdp / "never_created.bin.lz4"
+            with self.assertRaisesRegex(ValueError, "collides with input/output weight path"):
+                mc.main(
+                    [
+                        "calibrate",
+                        "--input",
+                        str(src),
+                        "--output",
+                        str(fresh_out),
+                        "--scale",
+                        "0.8",
+                        "--json-out",
+                        str(src),
+                    ]
+                )
+            self.assertEqual(src.read_bytes(), src_bytes_before)
+            self.assertFalse(fresh_out.exists())
+
+            with self.assertRaisesRegex(ValueError, "collides with input/output weight path"):
+                mc.main(
+                    [
+                        "calibrate",
+                        "--input",
+                        str(src),
+                        "--output",
+                        str(fresh_out),
+                        "--scale",
+                        "0.8",
+                        "--json-out",
+                        str(fresh_out),
+                    ]
+                )
+            self.assertFalse(fresh_out.exists())
+
             with mock.patch("pathlib.Path.is_symlink", return_value=True):
                 with self.assertRaisesRegex(ValueError, "Refusing to overwrite symlink"):
                     mc.calibrate_policy_affine(src, tdp / "sym.bin.lz4", scale=1.0, overwrite=True)
+            with mock.patch("os.path.isjunction", return_value=True, create=True):
+                with self.assertRaisesRegex(ValueError, "Refusing to overwrite symlink/junction"):
+                    mc.calibrate_policy_affine(src, tdp / "junc.bin.lz4", scale=1.0, overwrite=True)
 
     def test_calibration_tail_and_gap_diagnostics_and_clock_arena(self) -> None:
         ref = {
@@ -605,10 +658,38 @@ class TestModelCheckup(unittest.TestCase):
         # Parse default-search clock arena with require_whitebox_options=False + HTML Track 1C/2 render
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
+            # Invalid clock tc must fail BEFORE deleting an existing arena directory (--overwrite)
+            existing_arena = tdp / "keep_me"
+            existing_arena.mkdir()
+            sentinel = existing_arena / "sentinel.txt"
+            sentinel.write_text("intact", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Invalid --arena-tc"):
+                mc.run_whitebox_arena(
+                    momoku_repo=tdp,
+                    engine_path=tdp / "eng",
+                    base_weight=tdp / "b.bin.lz4",
+                    cand_weight=tdp / "c.bin.lz4",
+                    openings_path=tdp / "o.json",
+                    output_dir=existing_arena,
+                    mode="clock",
+                    tc="invalid_tc",
+                    workers=1,
+                    overwrite=True,
+                )
+            self.assertTrue(sentinel.is_file())
+
             p1 = {
                 "pair_idx": 0,
-                "game_cand_black": {"end": "win_five", "opening_plies": 4, "search": [{"depth": 20}, {"depth": 18}]},
-                "game_cand_white": {"end": "draw_score", "opening_plies": 4, "search": [{"depth": 19}, {"depth": 19}]},
+                "game_cand_black": {
+                    "end": "win_adjudicated_mate",
+                    "opening_plies": 4,
+                    "search": [{"depth": 20}, {"depth": 18}],
+                },
+                "game_cand_white": {
+                    "end": "draw_adjudicated_score",
+                    "opening_plies": 4,
+                    "search": [{"depth": 19}, {"depth": 19}],
+                },
             }
             gp = tdp / "games.jsonl"
             gp.write_text(json.dumps(p1) + "\n", encoding="utf-8")
@@ -617,7 +698,7 @@ class TestModelCheckup(unittest.TestCase):
                 "schema": "momoku-sprt-match-v3",
                 "mode": "clock",
                 "tc": "20+0.2",
-                "nodes": None,
+                "nodes": 40000,  # Real momoku v3 clock reports retain the preset nodes value
                 "games_sha256": sha,
                 "openings_sha256": "deadbeef",
                 "base_options": {"Threads": 1, "Hash": 32},
@@ -660,6 +741,7 @@ class TestModelCheckup(unittest.TestCase):
             html_out = mc.render_html_report([prof])
             self.assertIn("Track 1C: 3-Gap Diagnostic Slices", html_out)
             self.assertIn("Default 20+0.2", html_out)
+            self.assertNotIn("40,000n", html_out)
 
 
 if __name__ == "__main__":

@@ -109,16 +109,18 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
 - **Symptom**: Pure MCTS selfplay plateaus on Alpha-Beta midgame tactics regardless of scale; conversely, blending AB Value with a fixed static `0.65/0.25(T=260)/0.10` loses `-25.8` H2H / `-55.4` vs Official.
 - **Solution**: Maintain a strict **`50%` MCTS + `50%` Momoku 50k-node AB** floor (`67/33` MCTS-heavy `P6_24M` regressed `-22 Elo`), using Rapfi-style **`dynamic_value_lambda` + `WinrateModel(T=200, mate=20000)`**.
 
-### 3.9 Narrow-Opening AB Pools & Draw Flood Collapse Strength Even When Policy Top-3 Rises (`-50 Elo`)
-- **Symptom**: `P8_bal5_20M` (100% `ab_bal5` AB half) lifted `5-12` opening & `13-30` VCT Policy Top-3 above Official and cut unused VQ codes, yet **dropped `-49` to `-52 Elo` across all 3 tracks** (`-102.22` WB Clock vs `-53.22` for `P7_20M`).
+### 3.9 Narrow-Opening AB Pools & Draw Flood Collapse Strength Even When Policy Top-3 Rises (`-41` to `-52 Elo`)
+- **Symptom**: `P8_bal5_20M` (100% `ab_bal5` AB half) lifted `5-12` opening & `13-30` VCT Policy Top-3 above Official and cut unused VQ codes, yet **dropped `-41` to `-52 Elo` vs `P7_20M` across all 3 tracks** (`-49.00` WB Clock: `-102.22` vs `-53.22`; `-41.45` `200k` WB; `-51.86` Default Clock).
 - **Root causes**:
-  1. **Unique-board starvation**: Narrow balanced 5-ply openings reduced unique AB boards by `-37.5%` (`9.45M → 5.90M`, `natural_dup_factor = 1.694×` vs contract cap `<= 1.50`).
-  2. **Draw flood**: Unfiltered balanced selfplay pushed `mean_D` from `0.343 → 0.395` (`five% 74.4% → 63.6%`), violating the gold contract `global.mean_d <= 0.340`.
-- **Solution**: Always verify new AB pools with `datagen/dataset_profile.py --contract datagen/contracts/mix9_freestyle_gold.yaml` before training; filter balanced AB pools to decisive-clean games (`0% draw_cap`) and blend them with wide-opening AB (`60/40` hybrid in `P9_28M_hybrid_ab` → `-39.78` WB Clock).
+  1. **AB-half unique-board starvation**: Narrow balanced 5-ply openings reduced unique AB boards by `-37.5%` (`9.45M → 5.90M`, AB-half `natural_dup_factor = 1.694×`; note that in the 50/50 mixed dataset the aggregate ratio `20M / 14.80M = 1.351×` masks the AB-half collapse below the `1.50` warn threshold).
+  2. **Draw flood**: Unfiltered balanced selfplay pushed built-dataset `global.mean_d` from `0.343 → 0.395` (AB `five% 74.4% → 63.6%`), violating the hard gold contract gate `global.mean_d <= 0.340` (`error`).
+- **Solution**: Check each stage with its matching schema:
+  - **Raw AB `.jsonl.gz` pools**: inspect with `datagen/dataset_profile.py profile --dir <raw_ab>` (`global_ab` schema; verify root balance, `max_cheb >= 5`, `bd_hist`, and `five%`).
+  - **Built KataGo `.npz` datasets** (both AB-only subsets and final mixed training sets): validate with `datagen/dataset_profile.py profile --dir <ds> --exact-d4 --contract datagen/contracts/mix9_freestyle_gold.yaml` (`global.mean_d <= 0.340` is a fail-closed `error` gate; `diversity.natural_dup_factor <= 1.50` is a `warn` guardrail) AND inspect `manifest.ab.natural_dup_factor` so AB-half collapse is never diluted by the MCTS half. Filter balanced AB pools to decisive-clean games (`0% draw_cap`) and blend with wide-opening AB (`60/40` hybrid in `P9_28M_hybrid_ab` → `-39.78` WB Clock).
 
 ### 3.10 Unverified Opening Generators & Hard-Cut Ply-Boundary Cliffs
 - **Opening generator trap**: Never launch large-scale AB selfplay without first auditing a small sample (`~1,000` games) for root balance (`med|sc[0]|`), `max_cheb >= 5` wide-board coverage, and zero malformed moves — a bad UHO/opening generator can produce heavily lopsided or center-trapped pools that waste an entire cloud run.
-- **Hard-cut ply-boundary cliff**: Discontinuously switching policy KD alpha at `ply 12/13` (`P4b`, `P5a_ply13`) degrades real-clock stability compared to smooth, continuous `T=0.65` target sharpening.
+- **Hard-cut ply-boundary cliff**: Discontinuously switching policy KD alpha at `ply 12/13` (`P4a_phase12`, `P5a_ply13`) degrades real-clock stability compared to smooth, continuous `T=0.65` target sharpening.
 
 ---
 
