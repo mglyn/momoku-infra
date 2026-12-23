@@ -191,29 +191,43 @@ To resume an interrupted Stage 2 run, re-run the exact same command with `--resu
 
 ---
 
-### Stage 6 — Two-Track Model Checkup & Release Evaluation (`eval/model_checkup.py`)
+### Stage 6 — Two-Track Model Checkup & Double Real-Clock Evaluation (`eval/model_checkup.py`)
 
-Never judge data or target-label changes by training/validation loss on modified targets, and never rely solely on Momoku's default `20+0.1` clock mode (which couples search depth to Official Mix9's raw logit bias and `|cp|` scale). Always run the standardized two-track checkup first:
+Never judge data or target-label changes by training/validation loss on modified targets, and **retire fixed-node (`50k`/`200k`) arenas as playing-strength judges** (fixed nodes ignore tree-shape/NPS differences and cause ranking inversions vs real clock play). Always run:
+1. **Track 1 (5s diagnostic X-Ray)**: Weight anatomy + frozen `1,600v` MCTS Oracle Value/Policy X-Ray + Track 1C 3-Gap slices (`bal_lt020`, `mid13_30_bal`, `mid13_30_vct`, `open_5_12`, `cheb_le4`/`cheb_ge5`) + `--raw-logit-probe`.
+2. **Track 2 — Mandatory Double Real-Clock `20+0.2` (`500` games = `250` pairs each on `stc_tune_256.json`, identical pinned `momoku` `git_rev`)**:
+   - **White-Box `20+0.2` Clock** (`--arena-mode clock --arena-tc 20+0.2`): Pure NNUE search strength with scale-sensitive `PolicyLmr`/`Razor`/`Futility` disabled.
+   - **Default `master` `20+0.2` Clock** (`--arena-mode clock --arena-tc 20+0.2 --arena-no-whitebox`): Production Momoku strength with unmodified heuristics.
 
 ```bash
-# Compare one or more candidate .bin.lz4 weights against Official (or previous best):
-#   Track 1: Weight anatomy (dead VQ codes, policy bias) + frozen 1,600v MCTS Oracle Value/Policy X-Ray
-#            (pass optional --raw-logit-probe <bin> for raw-logit Policy-LMR calibration advice)
-#   Track 2: Order-preserving 50,000-node white-box AB arena (PolicyLmr/Razor/Futility disabled)
-#            Use stc_tune_256.json during iterative screening so ltc_validate_256.json stays strictly held-out!
+# Track 1 + Track 2 White-Box 20+0.2 Clock (250 pairs = 500 games on stc_tune_256.json):
 bash scripts/pipeline.sh compare-models \
   --ref OFFICIAL=/path/to/official_mix9.bin.lz4 \
   --candidates cand=/path/to/run_full/model.bin.lz4 \
   --engine /path/to/momoku_release \
   --oracle /path/to/oracle_bench_1600.jsonl \
   --with-arena \
+  --arena-mode clock --arena-tc 20+0.2 \
   --momoku-repo /path/to/momoku \
   --openings /path/to/momoku/bench/openings/stc_tune_256.json \
-  --nodes 50000 --pairs 100 --workers 12 \
-  --output /path/to/checkup_out
+  --pairs 250 --workers 32 \
+  --output /path/to/checkup_wb_clock
+
+# Track 2 Default master 20+0.2 Clock (add --arena-no-whitebox on the exact same momoku git_rev):
+bash scripts/pipeline.sh compare-models \
+  --ref OFFICIAL=/path/to/official_mix9.bin.lz4 \
+  --candidates cand=/path/to/run_full/model.bin.lz4 \
+  --engine /path/to/momoku_release \
+  --oracle /path/to/oracle_bench_1600.jsonl \
+  --with-arena \
+  --arena-mode clock --arena-tc 20+0.2 --arena-no-whitebox \
+  --momoku-repo /path/to/momoku \
+  --openings /path/to/momoku/bench/openings/stc_tune_256.json \
+  --pairs 250 --workers 32 \
+  --output /path/to/checkup_default_clock
 ```
 
-Once a candidate wins cleanly on Track 1 + Track 2 (500+ games for final confirmation), run Momoku's real-clock STC `10+0.1` and held-out LTC `60+0.6` Pentanomial SPRT release gates.
+Once a candidate wins cleanly on **both** Double Real-Clock `20+0.2` tracks, run Momoku's real-clock STC `10+0.1` and held-out LTC `60+0.6` Pentanomial SPRT release gates (never use `ltc_validate_256.json` during iterative tuning).
 
 ---
 

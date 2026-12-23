@@ -64,8 +64,8 @@ Two-Stage Mix9s -> Mix9sVQ Training (python -m training.models.mix9 train, RTX 5
         │  ──► export.py model.bin.lz4 (+ model.sha256)
         ▼
 3-Tier Evaluation Funnel (eval/model_checkup.py + Momoku verify-games)
-        │  Track 1: Weight anatomy + search-independent Oracle Value/Policy X-Ray
-        │  Track 2: Order-preserving 50k-node white-box AB arena (no scale-sensitive pruning)
+        │  Track 1: Weight anatomy + search-independent Oracle Value/Policy X-Ray + 3-Gap slices
+        │  Track 2: Double Real-Clock 20+0.2 (500g White-Box + 500g Default master, pinned git_rev)
         │  Release gates: Clock STC 10+0.1 (stc_tune_256.json) -> Held-out LTC 60+0.6 (ltc_validate_256.json)
 ```
 
@@ -107,7 +107,7 @@ runs are historical references; current release decisions use real game clocks.
   - `scripts/`: `train_mix9svq.sh` (preflight → Stage 1 → verified S1 EMA handoff → Stage 2 → `.bin.lz4` export).
 - `eval/`:
   - `build_oracle_bench.py`: Construct a frozen stratified Freestyle 15×15 benchmark set labeled with high-visit zero-noise KataGomo Oracle (validated via `eval/oracle_audit.py`).
-  - `model_checkup.py`: Standardized two-track Mix9sVQ checkup suite — Track 1 static `.bin.lz4` weight anatomy & Oracle Value/Policy X-Ray, Track 2 order-preserving 50k-node white-box AB arena, contract gate (`eval/contracts/mix9_model_checkup.yaml`), and offline HTML comparison reports.
+  - `model_checkup.py`: Standardized two-track Mix9sVQ checkup suite — Track 1 static `.bin.lz4` weight anatomy, 1,600v Oracle Value/Policy X-Ray, and 3-Gap diagnostic slices; Track 2 Double Real-Clock `20+0.2` arena (White-Box + Default `--arena-no-whitebox`), affine policy calibration (`calibrate`), contract gate (`eval/contracts/mix9_model_checkup.yaml`), and offline HTML comparison reports.
 
 ## Upstream Credits & Licenses
 
