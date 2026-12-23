@@ -214,7 +214,71 @@ pools:
     notes: "Planned clean wide-opening modern AB mainline pool to permanently replace deprecated AB-v1 and AB-v2."
     defect_reason: ""
 
-  # ==================== Orphan / Deprecated Teacher Caches ====================
+  # ==================== Teacher Caches (KataGomo b24 8-sym vcf=1) ====================
+
+  TEACHER-mcts-gold-b24:
+    kind: teacher
+    status: active
+    mainline: true
+    created_date: "2026-12-16"
+    logical_dir: "teacher_b24_8sym/mcts_gold"
+    generator: "KataGomo b24 8-sym evalraw (vcf=1)"
+    model_sha256: "e53c8a5a24655b654a3d29b4fe2471475d228b65e731e3371d80dedb34bf5f7e"
+    nodes_or_visits: "0v 8-sym b24"
+    opening_book: "paired with MCTS-v3-gold"
+    draw_policy: "n/a"
+    format_version: 1
+    rows_raw: 7822582
+    notes: "Paired b24 8-sym vcf=1 teacher cache for MCTS-v3-gold."
+    defect_reason: ""
+
+  TEACHER-mcts-tight-b24:
+    kind: teacher
+    status: active
+    mainline: true
+    created_date: "2026-12-21"
+    logical_dir: "teacher_b24_8sym/mcts_tight"
+    generator: "KataGomo b24 8-sym evalraw (vcf=1)"
+    model_sha256: "e53c8a5a24655b654a3d29b4fe2471475d228b65e731e3371d80dedb34bf5f7e"
+    nodes_or_visits: "0v 8-sym b24"
+    opening_book: "paired with MCTS-v5-tight"
+    draw_policy: "n/a"
+    format_version: 1
+    rows_raw: 1965338
+    notes: "Paired b24 8-sym vcf=1 teacher cache for MCTS-v5-tight."
+    defect_reason: ""
+
+  TEACHER-ab-bal5-b24:
+    kind: teacher
+    status: quarantined
+    mainline: false
+    created_date: "2026-12-23"
+    logical_dir: "teacher_b24_8sym/ab_bal5_clean"
+    generator: "KataGomo b24 8-sym evalraw (vcf=1)"
+    model_sha256: "e53c8a5a24655b654a3d29b4fe2471475d228b65e731e3371d80dedb34bf5f7e"
+    nodes_or_visits: "0v 8-sym b24"
+    opening_book: "paired with AB-v3-bal5"
+    draw_policy: "n/a"
+    format_version: 1
+    rows_raw: 8655724
+    notes: "Paired b24 8-sym vcf=1 teacher cache for quarantined AB-v3-bal5."
+    defect_reason: "Paired with quarantined narrow-opening AB-v3-bal5 pool."
+
+  TEACHER-ab-v4-wide-b24:
+    kind: teacher
+    status: planned
+    mainline: true
+    created_date: "2026-12-24"
+    logical_dir: "ab_v4_wide_50k_teacher_b24"
+    generator: "KataGomo b24 8-sym evalraw (vcf=1)"
+    model_sha256: "e53c8a5a24655b654a3d29b4fe2471475d228b65e731e3371d80dedb34bf5f7e"
+    nodes_or_visits: "0v 8-sym b24"
+    opening_book: "paired with AB-v4-wide-50k"
+    draw_policy: "n/a"
+    format_version: 1
+    rows_raw: 0
+    notes: "Planned b24 8-sym vcf=1 teacher cache for AB-v4-wide-50k."
+    defect_reason: ""
 
   TEACHER-dsv9-orphan:
     kind: teacher

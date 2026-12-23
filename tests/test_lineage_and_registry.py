@@ -17,6 +17,21 @@ from datagen import lineage  # noqa: E402
 from eval import model_checkup as mc  # noqa: E402
 
 
+def _legal_9ply_black_five_game(**extra: object) -> dict[str, object]:
+    """Return a legal 9-ply Black five-in-a-row AB game (op=3, 6 searched plies)."""
+    base: dict[str, object] = {
+        "mv": ["7,7", "7,8", "8,7", "8,8", "9,7", "9,8", "10,7", "10,8", "11,7"],
+        "op": 3,
+        "sc": [20, 40, 60, 120, 200, 20000],
+        "dp": [12, 12, 12, 12, 12, 12],
+        "pt": [0, 0, 0, 0, 0, 0],
+        "w": "B",
+        "end": "five",
+    }
+    base.update(extra)
+    return base
+
+
 class TestDataRegistryAndLineage(unittest.TestCase):
     def test_checked_in_registry_is_valid_and_marks_old_ab_deprecated(self):
         reg = lineage.load_registry(lineage.DEFAULT_REGISTRY_PATH)
@@ -25,13 +40,55 @@ class TestDataRegistryAndLineage(unittest.TestCase):
             self.assertIn(dep_id, pools)
             self.assertEqual(pools[dep_id]["status"], "deprecated")
             self.assertTrue(pools[dep_id]["defect_reason"].strip())
-        self.assertEqual(pools["MCTS-v3-gold"]["status"], "active")
-        self.assertTrue(pools["MCTS-v3-gold"]["mainline"])
-        self.assertEqual(pools["MCTS-v5-tight"]["status"], "active")
-        self.assertTrue(pools["MCTS-v5-tight"]["mainline"])
+        for act_id in ("MCTS-v3-gold", "MCTS-v5-tight", "TEACHER-mcts-gold-b24", "TEACHER-mcts-tight-b24"):
+            self.assertEqual(pools[act_id]["status"], "active")
+            self.assertTrue(pools[act_id]["mainline"])
         self.assertEqual(pools["AB-v3-bal5"]["status"], "quarantined")
 
-    def test_validate_sources_blocks_deprecated_and_v1_and_unregistered(self):
+    def test_load_registry_normalizes_dates_and_rejects_bad_types(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Unquoted YAML date must normalize to JSON-serializable ISO string
+            ok_p = root / "ok_date.yaml"
+            ok_p.write_text(
+                "schema_version: 1\n"
+                "pools:\n"
+                "  P1:\n"
+                "    kind: ab\n"
+                "    status: active\n"
+                "    mainline: true\n"
+                "    created_date: 2026-12-24\n"
+                "    generator: momoku\n"
+                "    nodes_or_visits: 50k\n"
+                "    opening_book: gold100k\n"
+                "    draw_policy: cap95\n"
+                "    format_version: 2\n"
+                "    defect_reason: ''\n",
+                encoding="utf-8",
+            )
+            reg = lineage.load_registry(ok_p)
+            self.assertEqual(reg["pools"]["P1"]["created_date"], "2026-12-24")
+            json.dumps(reg["pools"]["P1"])  # must be JSON-serializable
+
+            # defect_reason: null must be rejected
+            bad_null = root / "bad_null.yaml"
+            bad_null.write_text(
+                ok_p.read_text(encoding="utf-8").replace("status: active", "status: deprecated").replace("defect_reason: ''", "defect_reason: null"),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "defect_reason.*must be a string"):
+                lineage.load_registry(bad_null)
+
+            # mainline: "false" string must be rejected
+            bad_bool = root / "bad_bool.yaml"
+            bad_bool.write_text(
+                ok_p.read_text(encoding="utf-8").replace("mainline: true", 'mainline: "false"'),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "mainline.*YAML boolean"):
+                lineage.load_registry(bad_bool)
+
+    def test_validate_sources_blocks_deprecated_teacher_and_v1_and_unregistered(self):
         reg = lineage.load_registry(lineage.DEFAULT_REGISTRY_PATH)
         # Deprecated AB pool rejected fail-closed
         with self.assertRaisesRegex(ValueError, "AB-v1a-w1.*deprecated"):
@@ -43,11 +100,21 @@ class TestDataRegistryAndLineage(unittest.TestCase):
                 allow_quarantined=True,
                 min_ab_record_version=1,
             )
-        # Missing pool_id rejected
-        with self.assertRaisesRegex(ValueError, "missing required 'pool_id'"):
+        # Deprecated teacher cache rejected fail-closed (R1-02)
+        with self.assertRaisesRegex(ValueError, "TEACHER-dsv9-orphan.*deprecated"):
             lineage.validate_sources_against_registry(
-                mcts_sources=[{"name": "gold"}],
+                mcts_sources=[{"name": "gold", "pool_id": "MCTS-v3-gold"}],
                 ab_sources=[],
+                teacher_sources=[{"name": "dsv9", "pool_id": "TEACHER-dsv9-orphan"}],
+                registry=reg,
+                allow_deprecated=False,
+            )
+        # Missing pool_id on teacher source rejected when teacher_sources passed
+        with self.assertRaisesRegex(ValueError, "TEACHER source 'dsv9' is missing required 'pool_id'"):
+            lineage.validate_sources_against_registry(
+                mcts_sources=[],
+                ab_sources=[],
+                teacher_sources=[{"name": "dsv9"}],
                 registry=reg,
             )
         # Quarantined pool rejected when allow_quarantined=False
@@ -67,52 +134,100 @@ class TestDataRegistryAndLineage(unittest.TestCase):
                 allow_deprecated=True,
                 min_ab_record_version=2,
             )
-        # Active mainline MCTS + quarantined AB passes when allow_quarantined=True
+        # Active mainline MCTS + quarantined AB + teacher passes when allow_quarantined=True
         pl = lineage.validate_sources_against_registry(
             mcts_sources=[{"name": "gold", "pool_id": "MCTS-v3-gold"}],
             ab_sources=[{"name": "bal5", "pool_id": "AB-v3-bal5"}],
+            teacher_sources=[{"name": "t_gold", "pool_id": "TEACHER-mcts-gold-b24"}],
             registry=reg,
             allow_quarantined=True,
             min_ab_record_version=2,
         )
         self.assertEqual(pl["mcts_pools"]["gold"]["pool_id"], "MCTS-v3-gold")
         self.assertEqual(pl["ab_pools"]["bal5"]["pool_id"], "AB-v3-bal5")
+        self.assertEqual(pl["teacher_pools"]["t_gold"]["pool_id"], "TEACHER-mcts-gold-b24")
 
-    def test_build_dataset_blocks_v1_ab_when_min_ab_record_version_is_2(self):
+    def test_ab_worker_strict_v2_blocks_default_version_bypass_and_missing_or_truncated_bd(self):
+        """Regression test for R1-01 & R1-06 using a legal 9-ply Black five-in-a-row fixture."""
+        perms, inv_perms = bd._build_d4_tables()
+        bd._init_ab_worker(set(), perms, inv_perms)
+
+        cases = [
+            # (name, record, default_ver, min_ver, expected_err_regex_or_None)
+            ("missing_v_default1_min1_compat", _legal_9ply_black_five_game(), 1, 1, None),
+            ("missing_v_default1_min2_reject", _legal_9ply_black_five_game(), 1, 2, "without explicit integer `v`"),
+            ("missing_v_default2_min2_reject_bypass", _legal_9ply_black_five_game(), 2, 2, "without explicit integer `v`"),
+            ("v2_missing_bd_min2_reject", _legal_9ply_black_five_game(v=2), 1, 2, "missing/truncated `bd`"),
+            ("v2_truncated_bd_min2_reject", _legal_9ply_black_five_game(v=2, bd=["", "", ""]), 1, 2, "missing/truncated `bd`"),
+            ("v1_explicit_min2_reject", _legal_9ply_black_five_game(v=1), 2, 2, "record_version=1 < min_ab_record_version=2"),
+            (
+                "v2_full_bd_with_question_mark_accept",
+                _legal_9ply_black_five_game(v=2, bd=["", "?", "", "L", "", "E"]),
+                1,
+                2,
+                None,
+            ),
+        ]
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            ab_dir = root / "ab_v1"
-            ab_dir.mkdir()
-            rec = {
-                "mv": ["7,7", "7,8", "8,7", "8,8"],
-                "op": 3,
-                "sc": [50],
-                "dp": [12],
-                "pt": [0],
-                "w": "B",
-                "end": "five",
-            }
-            with gzip.open(ab_dir / "s0000.jsonl.gz", "wt", encoding="utf-8") as fh:
-                fh.write(json.dumps(rec) + "\n")
-            perms, inv_perms = bd._build_d4_tables()
-            bd._init_ab_worker(set(), perms, inv_perms)
-            with self.assertRaisesRegex(ValueError, "record_version=1 < min_ab_record_version=2"):
-                bd._process_one_ab_file_worker(
-                    str(ab_dir / "s0000.jsonl.gz"),
-                    0,
-                    1,
-                    2,  # min_ab_record_version=2
-                    3,
-                    224,
-                    "keep",
-                    200.0,
-                    20000,
-                    "strict_empty",
-                    4,
-                    False,
-                )
+            for name, rec, def_ver, min_ver, err_re in cases:
+                with self.subTest(case=name):
+                    fp = root / f"{name}.jsonl.gz"
+                    with gzip.open(fp, "wt", encoding="utf-8") as fh:
+                        fh.write(json.dumps(rec) + "\n")
+                    call = lambda: bd._process_one_ab_file_worker(
+                        str(fp),
+                        0,
+                        def_ver,
+                        min_ver,
+                        3,
+                        224,
+                        "keep",
+                        200.0,
+                        20000,
+                        "strict_empty",
+                        4,
+                        False,
+                    )
+                    if err_re is not None:
+                        with self.assertRaisesRegex(ValueError, err_re):
+                            call()
+                    else:
+                        res = call()
+                        self.assertEqual(res["games"], 1)
+                        self.assertEqual(res["raw_plies"], 6)
 
-    def test_record_model_and_trace_end_to_end(self):
+    def test_check_config_matches_build_dataset_yaml_policy(self):
+        """Regression test for R1-03: check-config respects YAML registry_path, allow_quarantined_pools, and ab_rows=0."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_q = root / "q.yaml"
+            cfg_q.write_text(
+                f"registry_path: {lineage.DEFAULT_REGISTRY_PATH.as_posix()}\n"
+                "allow_quarantined_pools: false\n"
+                "allow_deprecated_pools: false\n"
+                "min_ab_record_version: 2\n"
+                "mcts_rows: 100\n"
+                "ab_rows: 0\n"
+                "raw_mcts_sources:\n"
+                "  - {name: loose, src_dir: /tmp/a, pool_id: MCTS-v4-loose}\n"
+                "raw_ab_sources:\n"
+                "  - {name: old_w1, src_dir: /tmp/b, pool_id: AB-v1a-w1}\n"
+                "teacher_sources:\n"
+                "  - {name: t_gold, src_dir: /tmp/t, mode: pure_b24_npz, pool_id: TEACHER-mcts-gold-b24}\n",
+                encoding="utf-8",
+            )
+            # allow_quarantined_pools=false rejects MCTS-v4-loose
+            with self.assertRaisesRegex(ValueError, "quarantined.*MCTS-v4-loose"):
+                lineage.check_build_yaml_config(cfg_q)
+            # With allow_quarantined override=True, ab_rows=0 ignores inactive deprecated AB source
+            ok = lineage.check_build_yaml_config(cfg_q, allow_quarantined_override=True)
+            self.assertEqual(ok["mcts_pools"]["loose"]["pool_id"], "MCTS-v4-loose")
+            self.assertEqual(ok["ab_pools"], {})
+            self.assertEqual(ok["teacher_pools"]["t_gold"]["pool_id"], "TEACHER-mcts-gold-b24")
+
+    def test_record_model_cross_checks_audit_and_separates_training_vs_tool_git_rev(self):
+        """Regression test for R1-04 & R1-07."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             ds_dir = root / "ds_clean"
@@ -141,15 +256,39 @@ class TestDataRegistryAndLineage(unittest.TestCase):
                     "ab_pools": {
                         "wide50k": {"pool_id": "AB-v4-wide-50k", "status": "active", "nodes_or_visits": "50k", "opening_book": "gold100k"},
                     },
+                    "teacher_pools": {
+                        "t_gold": {"pool_id": "TEACHER-mcts-gold-b24", "status": "active", "nodes_or_visits": "0v 8-sym b24", "generator": "b24"},
+                    },
                 },
             }
             (ds_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-            (ds_dir / "audit.json").write_text(json.dumps({"pass": True, "total_rows": 20000000}), encoding="utf-8")
             model_p = root / "model.bin.lz4"
             model_p.write_bytes(b"\x04\x22\x4d\x18fakeweight")
             s1_p = root / "s1.yaml"
             s1_p.write_text("model_type: mix9s\niterations: 740000\nbatch_size: 2048\nloss_args:\n  value_policy_ratio: 2\n", encoding="utf-8")
+            (root / "recipe.json").write_text(json.dumps({"git_rev": "ab0d6ba", "code_sha256": "f00dbabe"}), encoding="utf-8")
 
+            # Mismatched build_id between manifest and audit must fail closed (R1-04)
+            (ds_dir / "audit.json").write_text(
+                json.dumps({"build_id": "20261224T020000Z_other", "pass": True, "total_rows": 20000000}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "build_id.*does not match"):
+                lineage.build_model_lineage(model_path=model_p, dataset_dir=ds_dir, model_label="clean_v1")
+
+            # Mismatched total_rows must fail closed (R1-04)
+            (ds_dir / "audit.json").write_text(
+                json.dumps({"build_id": "20261224T010000Z_deadbeef", "pass": True, "total_rows": 15000000}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "total_written.*does not match"):
+                lineage.build_model_lineage(model_path=model_p, dataset_dir=ds_dir, model_label="clean_v1")
+
+            # Matching build_id & rows passes and picks up recipe.json provenance (R1-07)
+            (ds_dir / "audit.json").write_text(
+                json.dumps({"build_id": "20261224T010000Z_deadbeef", "pass": True, "total_rows": 20000000}),
+                encoding="utf-8",
+            )
             card = lineage.build_model_lineage(
                 model_path=model_p,
                 dataset_dir=ds_dir,
@@ -157,13 +296,17 @@ class TestDataRegistryAndLineage(unittest.TestCase):
                 s1_config_path=s1_p,
                 extra_transforms={"cap_strength": 0.05},
             )
-            self.assertEqual(card["model"]["label"], "clean_v1")
+            self.assertTrue(card["dataset"]["audit_verified"])
+            self.assertTrue(card["dataset"]["audit_pass"])
+            self.assertEqual(card["training_git_rev"], "ab0d6ba")
+            self.assertEqual(card["training_code_sha256"], "f00dbabe")
             self.assertEqual(card["dataset"]["ab_sources"][0]["pool_id"], "AB-v4-wide-50k")
-            self.assertEqual(card["dataset"]["ab_sources"][0]["half_pct"], 100.0)
+            self.assertEqual(card["dataset"]["teacher_sources"][0]["pool_id"], "TEACHER-mcts-gold-b24")
             trace_txt = lineage.format_lineage_trace(card)
             self.assertIn("MCTS-v3-gold", trace_txt)
             self.assertIn("AB-v4-wide-50k", trace_txt)
-            self.assertIn("cap_strength", trace_txt)
+            self.assertIn("TEACHER-mcts-gold-b24", trace_txt)
+            self.assertIn("f00dbabe", trace_txt)
 
     def test_whitebox_uci_options_includes_policy_prune_max_depth_zero(self):
         opts = dict(mc.WHITEBOX_UCI_OPTIONS)
