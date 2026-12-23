@@ -406,10 +406,17 @@ class TeacherSourceSpec:
         )
 
 
+try:
+    from datagen.lineage import load_registry, validate_sources_against_registry
+except ImportError:  # pragma: no cover
+    from lineage import load_registry, validate_sources_against_registry  # type: ignore[no-redef]
+
+
 @dataclass
 class RawMctsSourceSpec:
     name: str
     src_dir: str
+    pool_id: str = ""
 
 
 @dataclass
@@ -418,6 +425,7 @@ class RawAbSourceSpec:
     src_dir: str
     # Legacy v1 AB shards omit `v` and `bd`; default to v1 unless record specifies `v`.
     default_version: int = 1
+    pool_id: str = ""
 
 
 @dataclass
@@ -470,6 +478,10 @@ class DatasetBuildConfig:
     draw_threshold: float = 0.5
     auto_profile: bool = True
     contract_path: str = ""
+    registry_path: str = ""
+    allow_deprecated_pools: bool = False
+    allow_quarantined_pools: bool = True
+    min_ab_record_version: int = 1
     min_source_frac: float = 0.001
     max_row_deficit: int = 0
     overwrite: bool = False
@@ -479,6 +491,8 @@ class DatasetBuildConfig:
         self.overwrite = _strict_bool_value("overwrite", self.overwrite)
         self.keep_temp = _strict_bool_value("keep_temp", self.keep_temp)
         self.auto_profile = _strict_bool_value("auto_profile", self.auto_profile)
+        self.allow_deprecated_pools = _strict_bool_value("allow_deprecated_pools", self.allow_deprecated_pools)
+        self.allow_quarantined_pools = _strict_bool_value("allow_quarantined_pools", self.allow_quarantined_pools)
 
 
 def _resolve_workers(workers: int) -> int:
@@ -956,6 +970,25 @@ def validate_build_config(cfg: DatasetBuildConfig) -> None:
     cfg.draw_threshold = _strict_real_value(
         "draw_threshold", cfg.draw_threshold, lo=0.0, hi=1.0, strict_lo=True, strict_hi=True
     )
+    if type(cfg.min_ab_record_version) is not int or cfg.min_ab_record_version < 1:
+        raise ValueError(
+            f"min_ab_record_version must be an integer >= 1, got {cfg.min_ab_record_version!r}"
+        )
+    if not isinstance(cfg.registry_path, str):
+        raise ValueError(f"registry_path must be a string path, got {type(cfg.registry_path).__name__}")
+    if cfg.registry_path.strip():
+        rp = Path(cfg.registry_path)
+        if not rp.is_file():
+            raise ValueError(f"registry_path does not exist or is not a file: {rp}")
+        reg = load_registry(rp)
+        validate_sources_against_registry(
+            mcts_sources=[asdict(s) for s in cfg.raw_mcts_sources] if cfg.mcts_rows > 0 else [],
+            ab_sources=[asdict(s) for s in cfg.raw_ab_sources] if cfg.ab_rows > 0 else [],
+            registry=reg,
+            allow_deprecated=cfg.allow_deprecated_pools,
+            allow_quarantined=cfg.allow_quarantined_pools,
+            min_ab_record_version=cfg.min_ab_record_version,
+        )
     if not isinstance(cfg.contract_path, str):
         raise ValueError(f"contract_path must be a string path, got {type(cfg.contract_path).__name__}")
     if cfg.contract_path.strip():
@@ -1872,6 +1905,7 @@ def _process_one_ab_file_worker(
     sf: str,
     src_id: int,
     default_version: int,
+    min_ab_record_version: int,
     ab_min_ply: int,
     ab_max_ply: int,
     ab_draw_cap_policy: str,
@@ -2000,6 +2034,11 @@ def _process_one_ab_file_worker(
                 dropped_draw_cap += len(scs)
                 continue
             ver = int(g["v"]) if "v" in g and g["v"] is not None else int(default_version)
+            if ver < min_ab_record_version:
+                raise ValueError(
+                    f"AB shard {sf} contains record_version={ver} < min_ab_record_version={min_ab_record_version} "
+                    f"(legacy v1 AB records without exact `bd` bounds are blocked)."
+                )
             pts = g.get("pt") or [0] * len(scs)
             bds = g.get("bd") or ["?"] * len(scs)
             idxs: list[int] = []
@@ -2199,6 +2238,7 @@ def _phase2b_ingest_ab(
                     sf,
                     src_id,
                     def_ver,
+                    cfg.min_ab_record_version,
                     cfg.ab_min_ply,
                     cfg.ab_max_ply,
                     cfg.ab_draw_cap_policy,
@@ -2235,6 +2275,7 @@ def _phase2b_ingest_ab(
                                 tasks[i][0],
                                 tasks[i][1],
                                 tasks[i][3],
+                                cfg.min_ab_record_version,
                                 cfg.ab_min_ply,
                                 cfg.ab_max_ply,
                                 cfg.ab_draw_cap_policy,
@@ -2260,6 +2301,7 @@ def _phase2b_ingest_ab(
                                         tasks[next_idx][0],
                                         tasks[next_idx][1],
                                         tasks[next_idx][3],
+                                        cfg.min_ab_record_version,
                                         cfg.ab_min_ply,
                                         cfg.ab_max_ply,
                                         cfg.ab_draw_cap_policy,
@@ -3165,6 +3207,16 @@ def run_build(cfg: DatasetBuildConfig, *, dry_run: bool = False) -> dict[str, An
     t_all = time.time()
     self_test_d4()
     validate_build_config(cfg)
+    pool_lineage: dict[str, Any] | None = None
+    if cfg.registry_path.strip():
+        pool_lineage = validate_sources_against_registry(
+            mcts_sources=[asdict(s) for s in cfg.raw_mcts_sources] if cfg.mcts_rows > 0 else [],
+            ab_sources=[asdict(s) for s in cfg.raw_ab_sources] if cfg.ab_rows > 0 else [],
+            registry=load_registry(cfg.registry_path),
+            allow_deprecated=cfg.allow_deprecated_pools,
+            allow_quarantined=cfg.allow_quarantined_pools,
+            min_ab_record_version=cfg.min_ab_record_version,
+        )
 
     out_dir = Path(cfg.output_dir)
     build_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
@@ -3227,6 +3279,7 @@ def run_build(cfg: DatasetBuildConfig, *, dry_run: bool = False) -> dict[str, An
                 "dry_run": True,
                 "build_id": build_id,
                 "config": asdict(cfg),
+                "pool_lineage": pool_lineage,
                 "phase1_teachers": p1,
                 "phase2a_mcts": p2a,
                 "phase2b_ab": p2b,
@@ -3314,6 +3367,7 @@ def run_build(cfg: DatasetBuildConfig, *, dry_run: bool = False) -> dict[str, An
                 "schema_version": 1,
                 "build_id": build_id,
                 "config": asdict(cfg),
+                "pool_lineage": pool_lineage,
                 "phase1_teachers": p1,
                 "phase2a_mcts": p2a,
                 "phase2b_ab": p2b,
@@ -3453,6 +3507,16 @@ def load_build_config(path: str | Path) -> DatasetBuildConfig:
     if ab_band_raw is None:
         raise ValueError("Config key 'ab_draw_keep_by_ply_band' must be a mapping, got null")
 
+    registry_raw = raw.get("registry_path", "")
+    if registry_raw is None:
+        registry_str = ""
+    elif isinstance(registry_raw, str):
+        if registry_raw and not registry_raw.strip():
+            raise ValueError("Config key 'registry_path' must not be whitespace-only.")
+        registry_str = registry_raw.strip()
+    else:
+        raise ValueError(f"Config key 'registry_path' must be a string path, got {type(registry_raw).__name__}")
+
     cache_raw = raw.get("teacher_cache_dir", "")
     if cache_raw is None:
         teacher_cache_str = ""
@@ -3543,6 +3607,10 @@ def load_build_config(path: str | Path) -> DatasetBuildConfig:
         ),
         auto_profile=_strict_bool(raw, "auto_profile", True),
         contract_path=contract_str,
+        registry_path=registry_str,
+        allow_deprecated_pools=_strict_bool(raw, "allow_deprecated_pools", False),
+        allow_quarantined_pools=_strict_bool(raw, "allow_quarantined_pools", True),
+        min_ab_record_version=_strict_int(raw, "min_ab_record_version", 1),
         min_source_frac=float(raw.get("min_source_frac", 0.001)),
         max_row_deficit=int(raw.get("max_row_deficit", 0)),
         overwrite=_strict_bool(raw, "overwrite", False),

@@ -1,0 +1,70 @@
+# Data Pool Registry & Model Lineage Guide
+
+Machine-readable source of truth: [`datagen/data_registry.yaml`](../datagen/data_registry.yaml)  
+CLI & validation helper: [`datagen/lineage.py`](../datagen/lineage.py)
+
+Every raw MCTS / Alpha-Beta selfplay batch and teacher cache MUST be registered with an immutable `pool_id`, exact generation provenance, and lifecycle status (`active`, `quarantined`, `deprecated`, `deleted`, or `planned`) **before** being referenced in any dataset build config.
+
+---
+
+## 1. Registered Data Pools
+
+### 1.1 MCTS Raw Pools (`KataGomo b24c256h8tflrs`, `400v` full / `100v` cheap 75%)
+
+| `pool_id` | Status | Mainline | Date | Raw Rows | Opening Book | Draw Policy | Notes |
+|---|---|---:|---|---:|---|---|---|
+| **`MCTS-v3-gold`** | **`active`** | **Yes** | `2026-12-15` | `7,822,582` | `startposes_gold_superset_100k` (50%) + native (50%) | `maxMoves=110, earlyDraw=0.85/4t/0.92` | Primary mainline MCTS pool (`gold.cfg`). |
+| **`MCTS-v5-tight`** | **`active`** | **Yes** | `2026-12-21` | `1,965,338` | `startposes_gold_superset_100k` (50%) + native (50%) | `maxMoves=110, earlyDraw=0.85/4t/0.92` | Exact parameter parity with `MCTS-v3-gold`. |
+| `MCTS-v1-400v` | `active` | No | `2026-12-13` | `798,564` | Native policy-init | `maxMoves=225` | Initial 400v batch; different opening/draw spec from mainline. |
+| `MCTS-v2-swap1` | `active` | No | `2026-12-14` | `1,915,190` | `startposes_swap1_30k` | `maxMoves=225` | Swap1 30k batch; different opening/draw spec from mainline. |
+| `MCTS-v4-loose` | `quarantined` | No | `2026-12-20` | `4,153,027` | `startposes_gold_superset_100k` (50%) + native (50%) | `maxMoves=225, earlyDraw=0.95/8t/0.75` | Looser early-draw cutoff than mainline `gold.cfg`. |
+
+### 1.2 Alpha-Beta Raw Pools (`Momoku`)
+
+| `pool_id` | Status | Mainline | Date | Raw Rows | Engine · Weights · Nodes · Format | Known Defect / Caveat |
+|---|---|---:|---|---:|---|---|
+| **`AB-v4-wide-50k`** | **`planned`** | **Yes** | `2026-12-24` | `pending` | `Momoku@b7e8cc5` · Official `6bc0d1b0` · `50k` · **`v2`** | Upcoming clean wide-opening (`startposes_gold_superset_100k`) AB mainline pool. |
+| `AB-v3-bal5` | `quarantined` | No | `2026-12-23` | `8,655,724` *(clean)* | Modern Momoku · Official `6bc0d1b0` · `50k` · `v2` | Clean engine/weight/format, but **narrow 5-ply center openings only** (standalone collapses AB unique boards `-37.5%`). |
+| `AB-v1a-w1` | **`deprecated`** | No | `2026-12-15` | `1,190,415` | Early Momoku · legacy · **`v1` (no `bd`)** | **BLOCKED**: `v1` omits exact/bound `bd` markers (`bd="?"`); early weaker binary. |
+| `AB-v1b-w2` | **`deprecated`** | No | `2026-12-15` | `5,008,286` | Early Momoku · legacy · **`v1` (no `bd`)** | **BLOCKED**: Same `v1` missing-`bd` defect; made up `24.8%` of `P9/P10` AB half. |
+| `AB-v2a-w3` | **`deprecated`** | No | `2026-12-18` | `3,008,277` | Dec 18 Momoku · weak `v7.1_pure_b24_kd` · `20k` · `v2` | **BLOCKED**: Weak self-trained `v7.1` (`-150..-200 Elo`) selfplay at shallow `20k` nodes; `0%` official weight play. |
+| `AB-v2b-w4` | **`deprecated`** | No | `2026-12-18` | `3,008,107` | Dec 18 Momoku · weak `v7.1_96k_lr18` · `20k` · `v2` | **BLOCKED**: Same weak `v7.1` `20k` shallow selfplay defect. |
+| `AB-v2c-cf10` | **`deprecated`** | No | `2026-12-18` | `1,000,000` | Dec 18 Momoku · weak `v7.1_96k_lr18` · `20k` · `v2` | **BLOCKED**: Weak `v7.1` `20k` counterfactual branches (falsified `+2.1 ± 21.5`). |
+
+### 1.3 Orphan / Deprecated Teacher Caches
+
+| `pool_id` | Status | Date | Rows | Defect |
+|---|---|---|---:|---|
+| `TEACHER-dsv9-orphan` | **`deprecated`** | `2026-12-19` | `18,247,827` | Orphaned pure-`b24` teacher-only shards (`evalraw_out_dsv9`) without matching raw AB/MCTS source files. |
+
+---
+
+## 2. Fail-Closed Build & Lineage Workflow
+
+1. **Enforce registry & `v2` AB schema in every dataset build YAML**:
+   ```yaml
+   registry_path: datagen/data_registry.yaml
+   allow_deprecated_pools: false
+   allow_quarantined_pools: false   # set true only when intentionally mixing a quarantined auxiliary pool
+   min_ab_record_version: 2         # fail-closed on legacy v1 AB records missing `bd`
+   ```
+   Every entry in `raw_mcts_sources` and `raw_ab_sources` declares its registered `pool_id`. `datagen/build_dataset.py` refuses unregistered, `deprecated`, `deleted`, or `planned` pools fail-closed and writes resolved `pool_lineage` into `manifest.json`.
+
+2. **Pre-check any build YAML before launching**:
+   ```bash
+   python3 datagen/lineage.py list-pools
+   python3 datagen/lineage.py check-config --config build_clean.yaml --no-quarantined --min-ab-version 2
+   ```
+
+3. **Bind full lineage to every exported model (`.bin.lz4` → training → dataset → raw pools)**:
+   ```bash
+   python3 datagen/lineage.py record-model \
+     --model /path/to/run/model.bin.lz4 \
+     --dataset-dir /path/to/dataset \
+     --label my_model_v1 \
+     --s1-config /path/to/run/stage1.yaml \
+     --s2-config /path/to/run/stage2.yaml \
+     --output /path/to/run/model_lineage.json
+
+   python3 datagen/lineage.py trace /path/to/run/model_lineage.json
+   ```

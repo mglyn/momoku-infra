@@ -1,0 +1,233 @@
+schema_version: 1
+# Immutable Data Pool Registry for Momoku 15x15 Freestyle Mix9sVQ training.
+#
+# Rules:
+#   - Every raw MCTS / AB / teacher batch MUST be registered here with a unique pool_id
+#     before being referenced in any dataset build YAML.
+#   - Pools marked `deprecated`, `deleted`, or `planned` are REJECTED fail-closed by
+#     `datagen/build_dataset.py` (when `registry_path` is set) and `datagen/lineage.py`.
+#   - Pools marked `quarantined` carry an explicit caveat (e.g. non-mainline draw cutoff
+#     or narrow openings) and are rejected when `allow_quarantined_pools: false`.
+#   - Never store machine-local absolute paths, private hostnames, or credentials here.
+
+pools:
+  # ==================== MCTS Raw Pools (KataGomo b24c256h8tflrs 400v) ====================
+
+  MCTS-v1-400v:
+    kind: mcts
+    status: active
+    mainline: false
+    created_date: "2026-12-13"
+    logical_dir: "freestyle15_b24c256_400v"
+    generator: "KataGomo selfplay (b24c256h8tflrs)"
+    model_sha256: "e53c8a5a24655b654a3d29b4fe2471475d228b65e731e3371d80dedb34bf5f7e"
+    nodes_or_visits: "400v full / 100v cheap (75%)"
+    opening_book: "native empty-board policy-init"
+    draw_policy: "maxMovesPerGame=225, allowResignation=false"
+    format_version: 1
+    rows_raw: 798564
+    notes: "Initial 400v Freestyle selfplay batch."
+    defect_reason: ""
+
+  MCTS-v2-swap1:
+    kind: mcts
+    status: active
+    mainline: false
+    created_date: "2026-12-14"
+    logical_dir: "freestyle15_b24c256_400v_v2"
+    generator: "KataGomo selfplay (b24c256h8tflrs)"
+    model_sha256: "e53c8a5a24655b654a3d29b4fe2471475d228b65e731e3371d80dedb34bf5f7e"
+    nodes_or_visits: "400v full / 100v cheap (75%)"
+    opening_book: "startposes_swap1_30k"
+    draw_policy: "maxMovesPerGame=225, allowResignation=false"
+    format_version: 1
+    rows_raw: 1915190
+    notes: "Swap1 30k opening 400v selfplay batch."
+    defect_reason: ""
+
+  MCTS-v3-gold:
+    kind: mcts
+    status: active
+    mainline: true
+    created_date: "2026-12-15"
+    logical_dir: "freestyle15_gold_superset"
+    generator: "KataGomo selfplay (b24c256h8tflrs, selfplay_f15_5090dv2_gold.cfg)"
+    model_sha256: "e53c8a5a24655b654a3d29b4fe2471475d228b65e731e3371d80dedb34bf5f7e"
+    nodes_or_visits: "400v full / 100v cheap (75%)"
+    opening_book: "startposes_gold_superset_100k (50%) + native policy-init (50%)"
+    draw_policy: "maxMovesPerGame=110, earlyDrawThreshold=0.85, earlyDrawConsecTurns=4, earlyDrawProbSelfplay=0.92"
+    format_version: 1
+    rows_raw: 7822582
+    notes: "Primary mainline MCTS pool with wide 100k Gold Superset openings and tight draw control."
+    defect_reason: ""
+
+  MCTS-v4-loose:
+    kind: mcts
+    status: quarantined
+    mainline: false
+    created_date: "2026-12-20"
+    logical_dir: "mcts_loose_r1..r3"
+    generator: "KataGomo selfplay (b24c256h8tflrs, relaxed early-draw)"
+    model_sha256: "e53c8a5a24655b654a3d29b4fe2471475d228b65e731e3371d80dedb34bf5f7e"
+    nodes_or_visits: "400v full / 100v cheap (75%)"
+    opening_book: "startposes_gold_superset_100k (50%) + native policy-init (50%)"
+    draw_policy: "maxMovesPerGame=225, earlyDrawThreshold=0.95, earlyDrawConsecTurns=8, earlyDrawProbSelfplay=0.75"
+    format_version: 1
+    rows_raw: 4153027
+    notes: "Three idle-window shifts (r1 1.49M, r2 1.49M, r3 1.17M); quarantined because looser early-draw cutoff differs from mainline gold.cfg."
+    defect_reason: "Non-mainline loose early-draw cutoff (maxMovesPerGame=225, earlyDrawThreshold=0.95) raises draw inflation unless compensated."
+
+  MCTS-v5-tight:
+    kind: mcts
+    status: active
+    mainline: true
+    created_date: "2026-12-21"
+    logical_dir: "mcts_tight_w1..w2"
+    generator: "KataGomo selfplay (b24c256h8tflrs, exact gold.cfg parity)"
+    model_sha256: "e53c8a5a24655b654a3d29b4fe2471475d228b65e731e3371d80dedb34bf5f7e"
+    nodes_or_visits: "400v full / 100v cheap (75%)"
+    opening_book: "startposes_gold_superset_100k (50%) + native policy-init (50%)"
+    draw_policy: "maxMovesPerGame=110, earlyDrawThreshold=0.85, earlyDrawConsecTurns=4, earlyDrawProbSelfplay=0.92"
+    format_version: 1
+    rows_raw: 1965338
+    notes: "Two shifts (w1 0.99M, w2 0.98M) with bit-identical config parameters to MCTS-v3-gold."
+    defect_reason: ""
+
+  # ==================== Alpha-Beta Raw Pools (Momoku) ====================
+
+  AB-v1a-w1:
+    kind: ab
+    status: deprecated
+    mainline: false
+    created_date: "2026-12-15"
+    logical_dir: "ab_raw_shards"
+    generator: "Early Momoku AB selfplay (v1 record format)"
+    engine_sha256: "legacy-2026-12-15"
+    weights: "legacy-early"
+    nodes_or_visits: "legacy-ab"
+    opening_book: "legacy-wide-5ply"
+    draw_policy: "legacy-v1"
+    format_version: 1
+    rows_raw: 1190415
+    notes: "Deprecated early AB batch; mistakenly mixed back into P9/P10a/P10b/P10c (5.7% of AB half)."
+    defect_reason: "Record format v1 omits exact/bound marker (`bd`), treating all rows as `bd='?'` without fail-high/fail-low distinction; generated by early weaker Momoku binary."
+
+  AB-v1b-w2:
+    kind: ab
+    status: deprecated
+    mainline: false
+    created_date: "2026-12-15"
+    logical_dir: "ab_raw_shards_b2"
+    generator: "Early Momoku AB selfplay (v1 record format)"
+    engine_sha256: "legacy-2026-12-15"
+    weights: "legacy-early"
+    nodes_or_visits: "legacy-ab"
+    opening_book: "legacy-wide-5ply"
+    draw_policy: "legacy-v1"
+    format_version: 1
+    rows_raw: 5008286
+    notes: "Deprecated early AB batch; mistakenly mixed back into P9/P10a/P10b/P10c (24.8% of AB half)."
+    defect_reason: "Record format v1 omits exact/bound marker (`bd`), treating all rows as `bd='?'`; generated by early weaker Momoku binary."
+
+  AB-v2a-w3:
+    kind: ab
+    status: deprecated
+    mainline: false
+    created_date: "2026-12-18"
+    logical_dir: "ab_w3_raw"
+    generator: "Momoku AB selfplay (2026-12-18 binary, v2 record format)"
+    engine_sha256: "6c91573c39f6a4e9e8fa34536c0e044017eaa92efa1e6e4bbbc20bc14aa8e4eb"
+    weights: "v7_1_pure_b24_kd (sha256: 576fb8944fa9b56d)"
+    nodes_or_visits: "20000 nodes/move"
+    opening_book: "3-ply wide"
+    draw_policy: "v2 draw_cap/draw_score"
+    format_version: 2
+    rows_raw: 3008277
+    notes: "Deprecated weak selfplay batch; mistakenly mixed back into P9/P10a/P10b/P10c (14.9% of AB half)."
+    defect_reason: "Generated by weak early self-trained v7.1 weight (-150 to -200 Elo vs Official) at shallow 20k nodes/move with 0% official weight play."
+
+  AB-v2b-w4:
+    kind: ab
+    status: deprecated
+    mainline: false
+    created_date: "2026-12-18"
+    logical_dir: "ab_w4_raw"
+    generator: "Momoku AB selfplay (2026-12-18 binary, v2 record format)"
+    engine_sha256: "6c91573c39f6a4e9e8fa34536c0e044017eaa92efa1e6e4bbbc20bc14aa8e4eb"
+    weights: "v7.1_96k_lr18 (sha256: 2d6cecf0fe53a4d2)"
+    nodes_or_visits: "20000 nodes/move"
+    opening_book: "3-ply wide"
+    draw_policy: "v2 draw_cap/draw_score"
+    format_version: 2
+    rows_raw: 3008107
+    notes: "Deprecated weak selfplay batch; mistakenly mixed back into P9/P10a/P10b/P10c (14.9% of AB half)."
+    defect_reason: "Generated by weak early self-trained v7.1 weight (-150 to -200 Elo vs Official) at shallow 20k nodes/move with 0% official weight play."
+
+  AB-v2c-cf10:
+    kind: ab
+    status: deprecated
+    mainline: false
+    created_date: "2026-12-18"
+    logical_dir: "ab_cf10_raw"
+    generator: "Momoku AB counterfactual branches (2026-12-18 binary, v2)"
+    engine_sha256: "6c91573c39f6a4e9e8fa34536c0e044017eaa92efa1e6e4bbbc20bc14aa8e4eb"
+    weights: "v7.1_96k_lr18 (sha256: 2d6cecf0fe53a4d2)"
+    nodes_or_visits: "20000 nodes/move"
+    opening_book: "counterfactual 16-ply branch starts"
+    draw_policy: "v2"
+    format_version: 2
+    rows_raw: 1000000
+    notes: "Counterfactual branch experiment."
+    defect_reason: "Weak v7.1 20k selfplay; counterfactual ablation falsified (+2.08 +/- 21.52 H2H, -7.3 vs Official)."
+
+  AB-v3-bal5:
+    kind: ab
+    status: quarantined
+    mainline: false
+    created_date: "2026-12-23"
+    logical_dir: "ab_bal5_decisive_clean (filtered from ab_bal5_raw)"
+    generator: "Modern Momoku AB selfplay (v2 record format, strict exact bd)"
+    engine_sha256: "8b4e3a1b5e375460a05af7abc502b092e0e559d42e2df75fcf51189d9f002f36"
+    weights: "Official mix9svqfreestyle_bsmix (sha256: 6bc0d1b0ff8e1d85)"
+    nodes_or_visits: "50000 nodes/move"
+    opening_book: "balanced 5-ply center openings"
+    draw_policy: "decisive-clean filter: 87.7% five / 12.3% draw_score / 0% draw_cap (raw had 30% draw)"
+    format_version: 2
+    rows_raw: 8655724
+    notes: "Clean modern 50k v2 engine/weight quality, but quarantined as auxiliary-only because narrow 5-ply openings collapse standalone AB unique boards by -37.5% (P8_bal5: -123.02 Default)."
+    defect_reason: "Narrow 5-ply center opening distribution; cannot serve as standalone AB half without wide-opening coverage."
+
+  AB-v4-wide-50k:
+    kind: ab
+    status: planned
+    mainline: true
+    created_date: "2026-12-24"
+    logical_dir: "ab_v4_wide_50k"
+    generator: "Momoku@b7e8cc5 AB selfplay (v2 record format, strict exact bd)"
+    engine_sha256: "pending"
+    weights: "Official mix9svqfreestyle_bsmix (sha256: 6bc0d1b0ff8e1d85)"
+    nodes_or_visits: "50000 nodes/move"
+    opening_book: "startposes_gold_superset_100k (wide geometry cheb>=5 + balanced/mild tilt) + perturb_prob=0.10 (ply<28, topk=4)"
+    draw_policy: "draw_min_ply=65, draw_consec=6, draw_max_cp=25, draw_max_ply=95"
+    format_version: 2
+    rows_raw: 0
+    notes: "Planned clean wide-opening modern AB mainline pool to permanently replace deprecated AB-v1 and AB-v2."
+    defect_reason: ""
+
+  # ==================== Orphan / Deprecated Teacher Caches ====================
+
+  TEACHER-dsv9-orphan:
+    kind: teacher
+    status: deprecated
+    mainline: false
+    created_date: "2026-12-19"
+    logical_dir: "evalraw_out_dsv9"
+    generator: "KataGomo b24 8-sym evalraw (vcf=1)"
+    model_sha256: "e53c8a5a24655b654a3d29b4fe2471475d228b65e731e3371d80dedb34bf5f7e"
+    nodes_or_visits: "0v 8-sym b24"
+    opening_book: "legacy ds_v9_30m unseen pools"
+    draw_policy: "n/a"
+    format_version: 1
+    rows_raw: 18247827
+    notes: "Orphaned teacher-only shards left over from 2026-12-19 ds_v9_30m build."
+    defect_reason: "Matching raw AB/MCTS source files are no longer retained; lacks 25% raw AB dynamic search/win_mate_cell and 400v MCTS policy supervision."
