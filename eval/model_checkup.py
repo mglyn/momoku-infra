@@ -127,7 +127,7 @@ _TC_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*\+\s*(\d+(?:\.\d+)?)\s*$")
 
 
 def _refuse_symlink_or_junction(path: Path, role: str) -> None:
-    if path.is_symlink() or (hasattr(os, "isjunction") and os.path.isjunction(path)):
+    if path.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(path)):
         raise ValueError(f"Refusing to overwrite symlink/junction {role}: {path}")
 
 
@@ -157,6 +157,7 @@ def _validate_tc(tc: str) -> str:
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
+    _refuse_symlink_or_junction(path, "output file")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
@@ -384,6 +385,9 @@ def calibrate_policy_affine(
 
     patched = bytearray(raw)
     struct.pack_into("<16ff", patched, pol_off, *new_w_f32, new_bias_f32)
+    actual_bytes_changed = sum(
+        1 for a, b in zip(raw[pol_off : pol_off + 68], patched[pol_off : pol_off + 68]) if a != b
+    )
     out_compressed = lz4.frame.compress(bytes(patched))
     out_sha = hashlib.sha256(out_compressed).hexdigest()
     _atomic_write_bytes(out_path, out_compressed)
@@ -406,7 +410,8 @@ def calibrate_policy_affine(
             "policy_output_weight_mean": float(f"{new_w.mean():.6e}"),
             "policy_output_weight_norm": float(f"{float(np.linalg.norm(new_w)):.6e}"),
         },
-        "bytes_modified": 68,
+        "policy_region_bytes": 68,
+        "bytes_modified": actual_bytes_changed,
         "non_policy_bytes_identical": True,
     }
 
@@ -1178,18 +1183,10 @@ def run_whitebox_arena(
     safe_workers = _resolve_safe_workers(workers)
     repo_r = Path(momoku_repo).resolve()
     out_raw = Path(output_dir)
-    if out_raw.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(out_raw)):
-        raise ValueError(f"Refusing to overwrite symlink/junction arena directory: {out_raw}")
+    _refuse_symlink_or_junction(out_raw, "arena directory")
     output_dir = out_raw.parent.resolve() / out_raw.name
-    if output_dir.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(output_dir)):
-        raise ValueError(f"Refusing to overwrite symlink/junction arena directory: {output_dir}")
-    if output_dir.exists():
-        if not overwrite:
-            raise FileExistsError(f"Arena output directory already exists: {output_dir} (pass --overwrite)")
-        import shutil
-        shutil.rmtree(output_dir)
-    output_dir.parent.mkdir(parents=True, exist_ok=True)
-
+    _refuse_symlink_or_junction(output_dir, "arena directory")
+    # Build and validate match command before deleting any existing arena directory.
     cmd = build_whitebox_match_command(
         momoku_repo=repo_r,
         engine_path=Path(engine_path).resolve(),
@@ -1205,6 +1202,13 @@ def run_whitebox_arena(
         workers=safe_workers,
         seed=seed,
     )
+    if output_dir.exists():
+        if not overwrite:
+            raise FileExistsError(f"Arena output directory already exists: {output_dir} (pass --overwrite)")
+        import shutil
+        shutil.rmtree(output_dir)
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+
     proc = subprocess.run(cmd, cwd=str(repo_r), check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"Track 2 arena failed with exit code {proc.returncode}")
@@ -1807,9 +1811,21 @@ def _cmd_report(args: argparse.Namespace) -> int:
 
 
 def _cmd_calibrate(args: argparse.Namespace) -> int:
+    in_path = Path(args.input)
+    out_path = Path(args.output)
+    json_path = Path(args.json_out) if args.json_out else None
+    if json_path is not None:
+        _refuse_symlink_or_junction(json_path, "json output")
+        in_norm = os.path.normcase(str(in_path.resolve(strict=False)))
+        out_norm = os.path.normcase(str(out_path.resolve(strict=False)))
+        json_norm = os.path.normcase(str(json_path.resolve(strict=False)))
+        if json_norm == in_norm or json_norm == out_norm:
+            raise ValueError(
+                f"Refusing --json-out {json_path} because it collides with input/output weight path"
+            )
     res = calibrate_policy_affine(
-        input_weight=Path(args.input),
-        output_weight=Path(args.output),
+        input_weight=in_path,
+        output_weight=out_path,
         scale=args.scale,
         bias_shift=args.bias_shift,
         from_near_mean=args.from_near_mean,
@@ -1818,8 +1834,8 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         target_gap15=args.target_gap15,
         overwrite=bool(args.overwrite),
     )
-    if args.json_out:
-        _atomic_write_text(Path(args.json_out), json.dumps(res, indent=2) + "\n")
+    if json_path is not None:
+        _atomic_write_text(json_path, json.dumps(res, indent=2) + "\n")
     print(json.dumps(res, indent=2))
     return 0
 
