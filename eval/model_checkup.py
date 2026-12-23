@@ -15,19 +15,23 @@ Track 1 (Offline, zero search interference, ~3-5s/model):
         logit offset drift that corrupts Momoku's un-centered Policy-LMR.
       - Auto-computed reference calibration advice (NNUEValueScale, PolicyLmrBias).
 
-Track 2 (Order-Preserving White-Box Alpha-Beta Arena, default 50,000 nodes/move):
-  - Runs Momoku `momoku_tune.py match --mode nodes --nodes 50000` with PVS + TT + VCF +
-    History + NNUE Policy move-ordering preserved, while disabling scale-sensitive /
-    raw-logit-gauge-sensitive pruning thresholds on BOTH sides:
+Track 2 (Order-Preserving White-Box Alpha-Beta Arena, nodes or real game clock):
+  - Runs Momoku `momoku_tune.py match` (`--arena-mode nodes --nodes 50000` for fast local
+    screening, or `--arena-mode clock --tc 20+0.2` for authoritative deep white-box clock)
+    with PVS + TT + VCF + History + NNUE Policy move-ordering preserved, while disabling
+    scale-sensitive / raw-logit-gauge-sensitive pruning thresholds on BOTH sides:
       PolicyLmrMax=0, RazorMaxDepth=0, FutilityMaxDepth=0,
       AspirationMinDepth=16, AspirationDeltaBase=200.
+    Pass `--arena-no-whitebox` to benchmark under Momoku's default search heuristics.
   - Strictly verifies `verify-games` audit PASS and games_sha256 integrity.
 
 Subcommands:
-  checkup  Inspect a single .bin.lz4 model (Track 1 + optional Track 2 arena & contract).
-  compare  Batch-checkup a reference model + 1 or more candidates, compute deltas and
-           policy agreement, and emit a standalone offline HTML comparison report.
-  report   Render an offline HTML comparison report from existing model_profile.json files.
+  checkup    Inspect a single .bin.lz4 model (Track 1 + optional Track 2 arena & contract).
+  compare    Batch-checkup a reference model + 1 or more candidates, compute deltas and
+             policy agreement, and emit a standalone offline HTML comparison report.
+  report     Render an offline HTML comparison report from existing model_profile.json files.
+  calibrate  Apply an exact affine transform (z' = scale * z + bias_shift) to the trailing
+             float32 policy output layer of a Mix9sVQ .bin.lz4 weight file (zero PyTorch).
 """
 from __future__ import annotations
 
@@ -77,9 +81,12 @@ POLICY_OUT_TRAILING_BYTES = 112  # float[16] + float bias + 44B padding
 VALUE_L3_BYTES = 4 * 64 + 4 * 4  # FCWeight<4, 64>: 256 int8 + 16 int32 = 272B
 
 # Track 2 order-preserving white-box AB defaults (within momoku/src/search_params.h bounds).
+DEFAULT_ARENA_MODE = "nodes"
+DEFAULT_ARENA_TC = "20+0.2"
 DEFAULT_ARENA_NODES = 50000
 DEFAULT_ARENA_PAIRS = 100
 DEFAULT_ARENA_SEED = 20261217
+VALID_ARENA_MODES: tuple[str, ...] = ("nodes", "clock")
 WHITEBOX_UCI_OPTIONS: tuple[tuple[str, int], ...] = (
     ("PolicyLmrMax", 0),
     ("RazorMaxDepth", 0),
@@ -95,6 +102,19 @@ PLY_BANDS: tuple[tuple[str, int, int], ...] = (
     ("46+", 46, 1000),
 )
 
+DIAGNOSTIC_SLICE_ORDER: tuple[tuple[str, str], ...] = (
+    ("bal_lt020", "Bal |v|<0.20"),
+    ("mild_020_055", "Mild 0.20-0.55"),
+    ("sharp_055_085", "Sharp 0.55-0.85"),
+    ("decisive_ge085", "Decisive |v|>=0.85"),
+    ("mid13_30_vct", "13-30 VCT |v|>=0.85"),
+    ("mid13_30_bal", "13-30 Bal |v|<0.30"),
+    ("open_5_12", "Open 5-12"),
+    ("cheb_le4", "Center cheb<=4"),
+    ("cheb_ge5", "Wide cheb>=5"),
+    ("mid13_30_cheb_ge5", "13-30 cheb>=5"),
+)
+
 ONLY_MOVE_THRESH = 0.80
 POLICY_CE_FLOOR = 4e-4
 OFFICIAL_POLICY_LMR_BIAS_DEFAULT = 486
@@ -103,6 +123,37 @@ OFFICIAL_POLICY_LMR_SCALE_PER_LOGIT = 25.2
 _EVAL_RE = re.compile(r"^info eval cp (-?\d+) wdl (\d+) (\d+) (\d+) nnue (\d+)")
 _RAW_PROBE_RE = re.compile(r"([a-zA-Z0-9_]+)=([-+]?\d+(?:\.\d+)?)")
 _UCI_ERR_RE = re.compile(r"(duplicate|illegal|invalid|unknown move|failed|error)", re.IGNORECASE)
+_TC_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*\+\s*(\d+(?:\.\d+)?)\s*$")
+
+
+def _refuse_symlink_or_junction(path: Path, role: str) -> None:
+    if path.is_symlink() or (hasattr(os, "isjunction") and os.path.isjunction(path)):
+        raise ValueError(f"Refusing to overwrite symlink/junction {role}: {path}")
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    _refuse_symlink_or_junction(path, "output file")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _validate_tc(tc: str) -> str:
+    m = _TC_RE.match(str(tc))
+    if not m:
+        raise ValueError(f"Invalid --arena-tc {tc!r} (expected BASE+INC seconds, e.g. '20+0.2')")
+    base_s, inc_s = float(m.group(1)), float(m.group(2))
+    if not (math.isfinite(base_s) and math.isfinite(inc_s) and base_s > 0.0 and inc_s >= 0.0):
+        raise ValueError(f"Invalid --arena-tc {tc!r}: base must be > 0 and inc >= 0")
+    return f"{m.group(1)}+{m.group(2)}"
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -166,8 +217,10 @@ def _round_or_none(val: float, digits: int = 6) -> float | None:
     return round(float(val), digits)
 
 
-def inspect_weight_file(weight_path: Path, *, require_freestyle_15: bool = True) -> dict[str, Any]:
-    """Track 1A: Decompress and inspect a Mix9sVQ .bin.lz4 weight file."""
+def _read_and_validate_mix9svq(
+    weight_path: Path, *, require_freestyle_15: bool = True
+) -> tuple[bytes, bytes, str, int, int, int, int, str]:
+    """Read, decompress, and structurally validate a Mix9sVQ .bin.lz4 weight file."""
     weight_path = Path(weight_path)
     if not weight_path.is_file():
         raise FileNotFoundError(f"Weight file not found: {weight_path}")
@@ -207,6 +260,15 @@ def inspect_weight_file(weight_path: Path, *, require_freestyle_15: bool = True)
             f"Unsupported Mix9sVQ body size {body_len} in {weight_path} "
             f"(expected {EXPECTED_BODY_BYTES} for Mix9sVQ basicns 64f32p64v)"
         )
+    return compressed, raw, weight_sha, arch_hash, rule_mask, boardsize_mask, body_off, desc
+
+
+def inspect_weight_file(weight_path: Path, *, require_freestyle_15: bool = True) -> dict[str, Any]:
+    """Track 1A: Decompress and inspect a Mix9sVQ .bin.lz4 weight file."""
+    weight_path = Path(weight_path)
+    compressed, raw, weight_sha, arch_hash, rule_mask, boardsize_mask, body_off, desc = (
+        _read_and_validate_mix9svq(weight_path, require_freestyle_15=require_freestyle_15)
+    )
 
     map_off = body_off + PACKED_CODEBOOK_BYTES
     idx = np.frombuffer(raw, dtype="<u2", count=2 * SHAPE_NUM, offset=map_off).reshape(2, SHAPE_NUM)
@@ -246,6 +308,106 @@ def inspect_weight_file(weight_path: Path, *, require_freestyle_15: bool = True)
         "policy_output_weight_min": float(f"{pol_w.min():.6e}"),
         "policy_output_weight_max": float(f"{pol_w.max():.6e}"),
         "value_l3_bias_wld": val_l3_bias_scaled,
+    }
+
+
+def calibrate_policy_affine(
+    input_weight: Path,
+    output_weight: Path,
+    *,
+    scale: float | None = None,
+    bias_shift: float | None = None,
+    from_near_mean: float | None = None,
+    target_near_mean: float | None = None,
+    from_gap15: float | None = None,
+    target_gap15: float | None = None,
+    overwrite: bool = False,
+    require_freestyle_15: bool = True,
+) -> dict[str, Any]:
+    """Apply an exact affine transform (z' = scale * z + bias_shift) to Mix9sVQ policy_output.
+
+    Operates directly on the trailing 17 IEEE-754 float32 parameters (16 weights + 1 bias)
+    of a validated Mix9sVQ .bin.lz4 file without requiring PyTorch. Every other byte
+    (codebook, mappings, dwconv, value head, header, padding) remains bit-identical.
+    """
+    in_path = Path(input_weight)
+    out_path = Path(output_weight)
+    _refuse_symlink_or_junction(out_path, "output weight")
+    if out_path.exists() and not overwrite:
+        raise FileExistsError(f"Output weight already exists: {out_path} (pass --overwrite)")
+
+    if scale is not None and (from_gap15 is not None or target_gap15 is not None):
+        raise ValueError("Specify either explicit scale or (from_gap15 and target_gap15), not both")
+    if from_gap15 is not None or target_gap15 is not None:
+        if from_gap15 is None or target_gap15 is None:
+            raise ValueError("Both from_gap15 and target_gap15 must be specified together")
+        fg, tg = float(from_gap15), float(target_gap15)
+        if not (math.isfinite(fg) and math.isfinite(tg) and fg > 0.0 and tg > 0.0):
+            raise ValueError(f"from_gap15 and target_gap15 must be finite and > 0, got {fg}, {tg}")
+        eff_scale = tg / fg
+    else:
+        eff_scale = 1.0 if scale is None else float(scale)
+    if not (math.isfinite(eff_scale) and eff_scale > 0.0):
+        raise ValueError(f"scale must be finite and > 0, got {eff_scale}")
+
+    if bias_shift is not None and (from_near_mean is not None or target_near_mean is not None):
+        raise ValueError("Specify either explicit bias_shift or (from_near_mean and target_near_mean), not both")
+    if from_near_mean is not None or target_near_mean is not None:
+        if from_near_mean is None or target_near_mean is None:
+            raise ValueError("Both from_near_mean and target_near_mean must be specified together")
+        fnm, tnm = float(from_near_mean), float(target_near_mean)
+        if not (math.isfinite(fnm) and math.isfinite(tnm)):
+            raise ValueError(f"from_near_mean and target_near_mean must be finite, got {fnm}, {tnm}")
+        eff_bias_shift = tnm - eff_scale * fnm
+    else:
+        eff_bias_shift = 0.0 if bias_shift is None else float(bias_shift)
+    if not math.isfinite(eff_bias_shift):
+        raise ValueError(f"bias_shift must be finite, got {eff_bias_shift}")
+
+    _, raw, in_sha, _, _, _, _, _ = _read_and_validate_mix9svq(
+        in_path, require_freestyle_15=require_freestyle_15
+    )
+    pol_off = len(raw) - POLICY_OUT_TRAILING_BYTES
+    old_vals = struct.unpack_from("<17f", raw, pol_off)
+    if not all(math.isfinite(v) for v in old_vals):
+        raise ValueError(f"Non-finite policy_output parameters in {in_path}")
+    old_w = np.asarray(old_vals[:16], dtype=np.float64)
+    old_bias = float(old_vals[16])
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        new_w_f32 = [float(np.float32(w * eff_scale)) for w in old_w]
+        new_bias_f32 = float(np.float32(old_bias * eff_scale + eff_bias_shift))
+    if not (all(math.isfinite(v) for v in new_w_f32) and math.isfinite(new_bias_f32)):
+        raise ValueError(
+            f"Affine transform (scale={eff_scale}, bias_shift={eff_bias_shift}) overflowed float32"
+        )
+
+    patched = bytearray(raw)
+    struct.pack_into("<16ff", patched, pol_off, *new_w_f32, new_bias_f32)
+    out_compressed = lz4.frame.compress(bytes(patched))
+    out_sha = hashlib.sha256(out_compressed).hexdigest()
+    _atomic_write_bytes(out_path, out_compressed)
+
+    new_w = np.asarray(new_w_f32, dtype=np.float64)
+    return {
+        "input_path": str(in_path),
+        "input_sha256": in_sha,
+        "output_path": str(out_path),
+        "output_sha256": out_sha,
+        "scale": round(eff_scale, 6),
+        "bias_shift": round(eff_bias_shift, 6),
+        "before": {
+            "policy_output_bias": round(old_bias, 6),
+            "policy_output_weight_mean": float(f"{old_w.mean():.6e}"),
+            "policy_output_weight_norm": float(f"{float(np.linalg.norm(old_w)):.6e}"),
+        },
+        "after": {
+            "policy_output_bias": round(new_bias_f32, 6),
+            "policy_output_weight_mean": float(f"{new_w.mean():.6e}"),
+            "policy_output_weight_norm": float(f"{float(np.linalg.norm(new_w)):.6e}"),
+        },
+        "bytes_modified": 68,
+        "non_policy_bytes_identical": True,
     }
 
 
@@ -359,6 +521,23 @@ def run_raw_logit_probe(probe_bin: Path, weight_path: Path, rows: list[dict[str,
             f"Raw logit probe processed N={parsed.get('N')} positions, expected {len(rows)}"
         )
     return parsed
+
+
+def _max_chebyshev_from_center(moves: list[str], center: int = 7) -> int:
+    """Return max Chebyshev distance from board center (7, 7) across played stones."""
+    best = 0
+    for mv in moves:
+        if "," not in mv:
+            continue
+        xs, ys = mv.split(",", 1)
+        try:
+            x, y = int(xs), int(ys)
+        except ValueError:
+            continue
+        d = max(abs(x - center), abs(y - center))
+        if d > best:
+            best = d
+    return best
 
 
 def run_oracle_xray(
@@ -580,6 +759,42 @@ def run_oracle_xray(
             raw_top1_arr,
         )
 
+    abs_t_val = np.abs(t_val)
+    max_cheb = np.array([_max_chebyshev_from_center(r["moves"]) for r in rows], dtype=np.int32)
+    diag_masks: dict[str, np.ndarray] = {
+        "bal_lt020": abs_t_val < 0.20,
+        "mild_020_055": (abs_t_val >= 0.20) & (abs_t_val < 0.55),
+        "sharp_055_085": (abs_t_val >= 0.55) & (abs_t_val < 0.85),
+        "decisive_ge085": abs_t_val >= 0.85,
+        "mid13_30_vct": (plys >= 13) & (plys <= 30) & (abs_t_val >= 0.85),
+        "mid13_30_bal": (plys >= 13) & (plys <= 30) & (abs_t_val < 0.30),
+        "open_5_12": (plys >= 5) & (plys <= 12),
+        "cheb_le4": max_cheb <= 4,
+        "cheb_ge5": max_cheb >= 5,
+        "mid13_30_cheb_ge5": (plys >= 13) & (plys <= 30) & (max_cheb >= 5),
+    }
+    diagnostic_slices: dict[str, Any] = {}
+    for sname, _ in DIAGNOSTIC_SLICE_ORDER:
+        diagnostic_slices[sname] = _summarize_subset(
+            diag_masks[sname],
+            v_pred,
+            v_pred_pm,
+            t_val,
+            d_pred,
+            cps,
+            top1,
+            top3,
+            top5,
+            mrr,
+            ce,
+            ora1_mass,
+            maxp,
+            ent,
+            miss5,
+            miss10,
+            raw_top1_arr,
+        )
+
     raw_logit_stats = (
         run_raw_logit_probe(raw_logit_probe, weight_path, rows) if raw_logit_probe is not None else None
     )
@@ -596,6 +811,7 @@ def run_oracle_xray(
         "value": global_sub["value"],
         "policy": global_sub["policy"],
         "ply_bands": ply_bands,
+        "diagnostic_slices": diagnostic_slices,
         "raw_logits": raw_logit_stats,
     }
     if return_top1_moves:
@@ -619,16 +835,32 @@ def compute_calibration_vs_reference(
     rec_val_scale = (
         int(max(25, min(400, round(100.0 * cp_r / cp_c)))) if (cp_c and cp_r and cp_c > 0) else None
     )
+    cp90_c = cv.get("cp_p90_abs")
+    cp90_r = rv.get("cp_p90_abs")
+    cp_p90_ratio = (cp90_c / cp90_r) if (cp90_c and cp90_r and cp90_r > 0) else None
 
     c_raw = cand_profile["oracle"].get("raw_logits") or {}
     r_raw = ref_profile["oracle"].get("raw_logits") or {}
     logit_shift = None
     rec_lmr_bias = None
+    gap15_ratio = None
+    rec_policy_affine = None
+    if "gap1_5" in c_raw and "gap1_5" in r_raw:
+        gc, gr = float(c_raw["gap1_5"]), float(r_raw["gap1_5"])
+        if gc > 0.0 and gr > 0.0:
+            gap15_ratio = round(gc / gr, 4)
     if "near_mean" in c_raw and "near_mean" in r_raw:
-        logit_shift = round(float(c_raw["near_mean"]) - float(r_raw["near_mean"]), 4)
+        cnm, rnm = float(c_raw["near_mean"]), float(r_raw["near_mean"])
+        logit_shift = round(cnm - rnm, 4)
         rec_lmr_bias = int(
             max(0, min(600, round(OFFICIAL_POLICY_LMR_BIAS_DEFAULT + OFFICIAL_POLICY_LMR_SCALE_PER_LOGIT * logit_shift)))
         )
+        aff_scale = (float(r_raw["gap1_5"]) / float(c_raw["gap1_5"])) if gap15_ratio is not None else 1.0
+        aff_bias = rnm - aff_scale * cnm
+        rec_policy_affine = {
+            "scale": round(aff_scale, 6),
+            "bias_shift": round(aff_bias, 6),
+        }
 
     agree = None
     if cand_top1_moves is not None and ref_top1_moves is not None and len(cand_top1_moves) == len(ref_top1_moves):
@@ -643,19 +875,32 @@ def compute_calibration_vs_reference(
             f"cp_scale_drift: cand/ref median |cp| ratio={cp_ratio:.2f}x "
             f"(recommend NNUEValueScale={rec_val_scale} for Momoku clock tests)"
         )
+    if cp_p90_ratio is not None and abs(cp_p90_ratio - 1.0) > 0.25:
+        warnings.append(
+            f"cp_tail_drift: cand/ref p90 |cp| ratio={cp_p90_ratio:.2f}x "
+            f"(risk of Momoku pruning/aspiration distortion under default heuristics)"
+        )
     if logit_shift is not None and abs(logit_shift) > 0.50:
         warnings.append(
             f"raw_logit_gauge_drift: near_mean shift={logit_shift:+.3f} "
-            f"(recommend PolicyLmrBias={rec_lmr_bias} for Momoku Policy-LMR)"
+            f"(recommend PolicyLmrBias={rec_lmr_bias} or `model_checkup.py calibrate`)"
+        )
+    if gap15_ratio is not None and abs(gap15_ratio - 1.0) > 0.15:
+        warnings.append(
+            f"raw_logit_scale_drift: cand/ref gap1_5 ratio={gap15_ratio:.2f}x "
+            f"(distorts Policy-LMR slope and policy-vs-history ordering ratio)"
         )
 
     return {
         "ref_label": ref_profile.get("label", ref_profile["weight"]["name"]),
         "ref_sha256": ref_profile["weight"]["sha256"],
         "cp_scale_ratio": round(cp_ratio, 4) if cp_ratio is not None else None,
+        "cp_p90_ratio": round(cp_p90_ratio, 4) if cp_p90_ratio is not None else None,
         "recommended_nnue_value_scale": rec_val_scale,
         "raw_logit_near_mean_shift": logit_shift,
+        "raw_logit_gap1_5_ratio": gap15_ratio,
         "recommended_policy_lmr_bias": rec_lmr_bias,
+        "recommended_policy_affine": rec_policy_affine,
         "policy_top1_agree_with_ref": agree,
         "delta_spearman_v": _round_or_none(
             (cv.get("spearman_v") or 0.0) - (rv.get("spearman_v") or 0.0)
@@ -701,16 +946,19 @@ def build_whitebox_match_command(
     cand_weight: Path,
     openings_path: Path,
     output_dir: Path,
+    mode: str = DEFAULT_ARENA_MODE,
     nodes: int = DEFAULT_ARENA_NODES,
+    tc: str = DEFAULT_ARENA_TC,
+    whitebox: bool = True,
     pairs: int = DEFAULT_ARENA_PAIRS,
     workers: int = 8,
     seed: int = DEFAULT_ARENA_SEED,
     extra_base_opts: list[str] | None = None,
     extra_cand_opts: list[str] | None = None,
 ) -> list[str]:
-    """Construct the exact order-preserving white-box AB match command with resolved paths."""
-    if nodes <= 0:
-        raise ValueError(f"--nodes must be > 0, got {nodes}")
+    """Construct the exact Track 2 AB match command (nodes or clock; white-box or default)."""
+    if mode not in VALID_ARENA_MODES:
+        raise ValueError(f"Unsupported --arena-mode {mode!r} (expected one of {VALID_ARENA_MODES})")
     if pairs <= 0:
         raise ValueError(f"--pairs must be > 0, got {pairs}")
     repo_r = Path(momoku_repo).resolve()
@@ -728,20 +976,29 @@ def build_whitebox_match_command(
         "--preset",
         "stc",
         "--mode",
-        "nodes",
-        "--nodes",
-        str(int(nodes)),
-        "--base",
-        str(eng_r),
-        "--cand",
-        str(eng_r),
-        "--nnue",
-        str(base_r),
-        "--cand-opt",
-        f"NNUEFile={cand_r}",
+        mode,
     ]
-    for opt_k, opt_v in WHITEBOX_UCI_OPTIONS:
-        cmd.extend(["--base-opt", f"{opt_k}={opt_v}", "--cand-opt", f"{opt_k}={opt_v}"])
+    if mode == "nodes":
+        if nodes <= 0:
+            raise ValueError(f"--nodes must be > 0, got {nodes}")
+        cmd.extend(["--nodes", str(int(nodes))])
+    else:
+        cmd.extend(["--tc", _validate_tc(tc)])
+    cmd.extend(
+        [
+            "--base",
+            str(eng_r),
+            "--cand",
+            str(eng_r),
+            "--nnue",
+            str(base_r),
+            "--cand-opt",
+            f"NNUEFile={cand_r}",
+        ]
+    )
+    if whitebox:
+        for opt_k, opt_v in WHITEBOX_UCI_OPTIONS:
+            cmd.extend(["--base-opt", f"{opt_k}={opt_v}", "--cand-opt", f"{opt_k}={opt_v}"])
     for kv in extra_base_opts or []:
         cmd.extend(["--base-opt", kv])
     for kv in extra_cand_opts or []:
@@ -800,6 +1057,7 @@ def parse_arena_directory(match_dir: Path, *, require_whitebox_options: bool = T
     base_opts = report.get("base_options") or {}
     cand_opts = report.get("cand_options") or {}
     observed_wb: dict[str, dict[str, Any]] = {"base": {}, "cand": {}}
+    all_wb_match = True
     for k, expected_v in WHITEBOX_UCI_OPTIONS:
         bv_raw = base_opts.get(k)
         cv_raw = cand_opts.get(k)
@@ -807,11 +1065,13 @@ def parse_arena_directory(match_dir: Path, *, require_whitebox_options: bool = T
         cv = _parse_int_option(cv_raw)
         observed_wb["base"][k] = bv if bv is not None else bv_raw
         observed_wb["cand"][k] = cv if cv is not None else cv_raw
-        if require_whitebox_options and (bv != expected_v or cv != expected_v):
-            raise RuntimeError(
-                f"Arena white-box option mismatch for {k} in {match_dir}: "
-                f"expected={expected_v}, base={bv_raw!r}, cand={cv_raw!r}"
-            )
+        if bv != expected_v or cv != expected_v:
+            all_wb_match = False
+            if require_whitebox_options:
+                raise RuntimeError(
+                    f"Arena white-box option mismatch for {k} in {match_dir}: "
+                    f"expected={expected_v}, base={bv_raw!r}, cand={cv_raw!r}"
+                )
 
     cand_depths: list[int] = []
     base_depths: list[int] = []
@@ -875,6 +1135,8 @@ def parse_arena_directory(match_dir: Path, *, require_whitebox_options: bool = T
     return {
         "mode": report.get("mode"),
         "nodes": report.get("nodes"),
+        "tc": report.get("tc"),
+        "whitebox": all_wb_match,
         "pairs": pairs,
         "games": total_games,
         "wins": wins,
@@ -903,13 +1165,16 @@ def run_whitebox_arena(
     cand_weight: Path,
     openings_path: Path,
     output_dir: Path,
+    mode: str = DEFAULT_ARENA_MODE,
     nodes: int = DEFAULT_ARENA_NODES,
+    tc: str = DEFAULT_ARENA_TC,
+    whitebox: bool = True,
     pairs: int = DEFAULT_ARENA_PAIRS,
     workers: int | None = None,
     seed: int = DEFAULT_ARENA_SEED,
     overwrite: bool = False,
 ) -> dict[str, Any]:
-    """Track 2: Run order-preserving white-box AB match (fixed nodes, pruning thresholds off)."""
+    """Track 2: Run order-preserving white-box (or default) AB match in nodes or clock mode."""
     safe_workers = _resolve_safe_workers(workers)
     repo_r = Path(momoku_repo).resolve()
     out_raw = Path(output_dir)
@@ -932,15 +1197,18 @@ def run_whitebox_arena(
         cand_weight=Path(cand_weight).resolve(),
         openings_path=Path(openings_path).resolve(),
         output_dir=output_dir,
+        mode=mode,
         nodes=nodes,
+        tc=tc,
+        whitebox=whitebox,
         pairs=pairs,
         workers=safe_workers,
         seed=seed,
     )
     proc = subprocess.run(cmd, cwd=str(repo_r), check=False)
     if proc.returncode != 0:
-        raise RuntimeError(f"Track 2 white-box arena failed with exit code {proc.returncode}")
-    return parse_arena_directory(output_dir)
+        raise RuntimeError(f"Track 2 arena failed with exit code {proc.returncode}")
+    return parse_arena_directory(output_dir, require_whitebox_options=whitebox)
 
 
 def _lookup_dotted(obj: dict[str, Any], dotted: str) -> Any:
@@ -1049,9 +1317,9 @@ def print_checkup_summary(profiles: list[dict[str, Any]]) -> None:
 
     has_arena = any(p.get("whitebox_arena") for p in profiles)
     if has_arena:
-        print("\n=== TRACK 2: ORDER-PRESERVING WHITE-BOX AB ARENA (FIXED NODES) ===")
+        print("\n=== TRACK 2: AB ARENA (WHITE-BOX / CLOCK) ===")
         ahdr = (
-            f"{'model':<18} | {'nodes':>6} | {'games':>5} | {'W/D/L':>13} | "
+            f"{'model':<18} | {'budget':>11} | {'games':>5} | {'W/D/L':>13} | "
             f"{'Score%':>6} | {'Elo ± CI95':>15} | {'Depth(c/b)':>11} | {'Pentanomial'}"
         )
         print(ahdr)
@@ -1060,6 +1328,11 @@ def print_checkup_summary(profiles: list[dict[str, Any]]) -> None:
             a = p.get("whitebox_arena")
             if not a:
                 continue
+            wb_tag = "DEF " if a.get("whitebox") is False else ""
+            if a.get("mode") == "clock":
+                budget_s = f"{wb_tag}{a.get('tc') or 'clock'}"
+            else:
+                budget_s = f"{wb_tag}{a.get('nodes', '-')}"
             wdl_s = f"{a['wins']}/{a['draws']}/{a['losses']}"
             elo_s = (
                 f"{a['elo']:+6.1f} ± {a['elo_ci95']:4.1f}"
@@ -1073,7 +1346,7 @@ def print_checkup_summary(profiles: list[dict[str, Any]]) -> None:
             )
             print(
                 f"{str(p.get('label', p['weight']['name']))[:18]:<18} | "
-                f"{str(a.get('nodes', '-')):>6} | "
+                f"{budget_s:>11} | "
                 f"{a.get('games', 0):5d} | "
                 f"{wdl_s:>13} | "
                 f"{_fmt(a.get('score'), '6.2f', 100)} | "
@@ -1094,7 +1367,19 @@ def render_html_report(profiles: list[dict[str, Any]], title: str = "Mix9sVQ NNU
 
     rows_t1: list[str] = []
     rows_ply: list[str] = []
+    rows_diag: list[str] = []
     rows_t2: list[str] = []
+    html_diag_slices = (
+        ("open_5_12", "Open 5-12"),
+        ("mid13_30_bal", "13-30 Bal"),
+        ("mid13_30_vct", "13-30 VCT"),
+        ("bal_lt020", "Bal |v|<0.20"),
+        ("decisive_ge085", "Decisive >=0.85"),
+        ("cheb_le4", "cheb<=4"),
+        ("cheb_ge5", "cheb>=5"),
+        ("mid13_30_cheb_ge5", "13-30 cheb>=5"),
+    )
+    has_diag = any(bool(p["oracle"].get("diagnostic_slices")) for p in profiles)
 
     for p in profiles:
         lbl = str(p.get("label", p["weight"]["name"]))
@@ -1154,8 +1439,31 @@ def render_html_report(profiles: list[dict[str, Any]], title: str = "Mix9sVQ NNU
             ply_cells.append(td(cell))
         rows_ply.append("<tr>" + "".join(ply_cells) + "</tr>")
 
+        if has_diag:
+            ds_map = o.get("diagnostic_slices") or {}
+            d_cells = [td(lbl, "lbl")]
+            for skey, _ in html_diag_slices:
+                sd = ds_map.get(skey) or {}
+                if sd.get("count", 0) == 0:
+                    d_cells.append(td("n/a", "muted"))
+                else:
+                    sp_p = sd.get("policy") or {}
+                    sp_v = sd.get("value") or {}
+                    d_cells.append(
+                        td(
+                            f"T3 {_fmt(sp_p.get('top3_acc'), '.1f', 100, '%')} / "
+                            f"Sp {_fmt(sp_v.get('spearman_v'), '.3f')}"
+                        )
+                    )
+            rows_diag.append("<tr>" + "".join(d_cells) + "</tr>")
+
         a = p.get("whitebox_arena")
         if a:
+            wb_lbl = "Default" if a.get("whitebox") is False else "White-Box"
+            if a.get("mode") == "clock":
+                budget_txt = f"{wb_lbl} {a.get('tc') or 'clock'}"
+            else:
+                budget_txt = f"{wb_lbl} {a.get('nodes', 0):,}n"
             elo_s = (
                 f"{a['elo']:+.1f} ± {a['elo_ci95']:.1f}"
                 if a.get("elo") is not None and a.get("elo_ci95") is not None
@@ -1169,7 +1477,7 @@ def render_html_report(profiles: list[dict[str, Any]], title: str = "Mix9sVQ NNU
             rows_t2.append(
                 "<tr>"
                 + td(lbl, "lbl")
-                + td(f"{a.get('nodes', 0):,}")
+                + td(budget_txt)
                 + td(str(a.get("games", 0)))
                 + td(f"{a['wins']} / {a['draws']} / {a['losses']}")
                 + td(_fmt(a.get("score"), ".2f", 100, "%"))
@@ -1180,14 +1488,29 @@ def render_html_report(profiles: list[dict[str, Any]], title: str = "Mix9sVQ NNU
                 + "</tr>"
             )
 
-    arena_section = ""
-    if rows_t2:
-        arena_section = f"""
-  <h2>Track 2: Order-Preserving White-Box AB Arena (PolicyLmrMax=0, Razor=0, Futility=0, AspMin=16)</h2>
+    diag_section = ""
+    if rows_diag:
+        diag_hdrs = "".join(f"<th>{esc(hdr)}</th>" for _, hdr in html_diag_slices)
+        diag_section = f"""
+  <h2>Track 1C: 3-Gap Diagnostic Slices (Policy Top3 &amp; Value Spearman)</h2>
   <table>
     <thead>
       <tr>
-        <th>Model</th><th>Nodes/Move</th><th>Games</th><th>W / D / L</th>
+        <th>Model</th>{diag_hdrs}
+      </tr>
+    </thead>
+    <tbody>{''.join(rows_diag)}</tbody>
+  </table>
+"""
+
+    arena_section = ""
+    if rows_t2:
+        arena_section = f"""
+  <h2>Track 2: AB Arena (White-Box or Default; Fixed-Nodes or Clock)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Model</th><th>Mode / Budget</th><th>Games</th><th>W / D / L</th>
         <th>Score</th><th>Elo (95% CI)</th><th>Avg Depth (cand vs ref)</th>
         <th>Pentanomial</th><th>Audit</th>
       </tr>
@@ -1244,7 +1567,7 @@ def render_html_report(profiles: list[dict[str, Any]], title: str = "Mix9sVQ NNU
     </thead>
     <tbody>{''.join(rows_ply)}</tbody>
   </table>
-{arena_section}
+{diag_section}{arena_section}
   <script id="checkup-data" type="application/json">{safe_json}</script>
 </body>
 </html>
@@ -1268,7 +1591,10 @@ def run_single_checkup(
     arena_base_weight: Path | None = None,
     openings_path: Path | None = None,
     arena_dir: Path | None = None,
+    arena_mode: str = DEFAULT_ARENA_MODE,
     arena_nodes: int = DEFAULT_ARENA_NODES,
+    arena_tc: str = DEFAULT_ARENA_TC,
+    arena_whitebox: bool = True,
     arena_pairs: int = DEFAULT_ARENA_PAIRS,
     arena_workers: int | None = None,
     arena_seed: int = DEFAULT_ARENA_SEED,
@@ -1309,7 +1635,10 @@ def run_single_checkup(
                 cand_weight=weight_path,
                 openings_path=openings_path,
                 output_dir=arena_dir,
+                mode=arena_mode,
                 nodes=arena_nodes,
+                tc=arena_tc,
+                whitebox=arena_whitebox,
                 pairs=arena_pairs,
                 workers=arena_workers,
                 seed=arena_seed,
@@ -1350,7 +1679,10 @@ def _cmd_checkup(args: argparse.Namespace) -> int:
         arena_base_weight=Path(args.ref_weight) if args.ref_weight else None,
         openings_path=Path(args.openings) if args.openings else None,
         arena_dir=out_dir / "whitebox_arena",
+        arena_mode=args.arena_mode,
         arena_nodes=args.nodes,
+        arena_tc=args.arena_tc,
+        arena_whitebox=not bool(args.arena_no_whitebox),
         arena_pairs=args.pairs,
         arena_workers=args.workers,
         arena_seed=args.seed,
@@ -1435,7 +1767,10 @@ def _cmd_compare(args: argparse.Namespace) -> int:
             arena_base_weight=ref_path,
             openings_path=Path(args.openings) if args.openings else None,
             arena_dir=out_dir / f"arena_{slug}",
+            arena_mode=args.arena_mode,
             arena_nodes=args.nodes,
+            arena_tc=args.arena_tc,
+            arena_whitebox=not bool(args.arena_no_whitebox),
             arena_pairs=args.pairs,
             arena_workers=args.workers,
             arena_seed=args.seed,
@@ -1471,20 +1806,54 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_calibrate(args: argparse.Namespace) -> int:
+    res = calibrate_policy_affine(
+        input_weight=Path(args.input),
+        output_weight=Path(args.output),
+        scale=args.scale,
+        bias_shift=args.bias_shift,
+        from_near_mean=args.from_near_mean,
+        target_near_mean=args.target_near_mean,
+        from_gap15=args.from_gap15,
+        target_gap15=args.target_gap15,
+        overwrite=bool(args.overwrite),
+    )
+    if args.json_out:
+        _atomic_write_text(Path(args.json_out), json.dumps(res, indent=2) + "\n")
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def _safe_slug(name: str) -> str:
     slug = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")
     return slug or "model"
 
 
 def _add_arena_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--with-arena", action="store_true", help="Run Track 2 order-preserving white-box AB arena")
+    p.add_argument("--with-arena", action="store_true", help="Run Track 2 AB arena")
     p.add_argument("--momoku-repo", help="Path to momoku repository containing scripts/momoku_tune.py")
     p.add_argument("--openings", help="Opening book JSON for Track 2 arena (e.g., bench/openings/stc_tune_256.json)")
+    p.add_argument(
+        "--arena-mode",
+        choices=VALID_ARENA_MODES,
+        default=DEFAULT_ARENA_MODE,
+        help=f"Track 2 arena search budget mode (default: {DEFAULT_ARENA_MODE})",
+    )
     p.add_argument(
         "--nodes",
         type=int,
         default=DEFAULT_ARENA_NODES,
-        help=f"Fixed nodes per move for Track 2 white-box arena (default: {DEFAULT_ARENA_NODES})",
+        help=f"Fixed nodes per move when --arena-mode nodes (default: {DEFAULT_ARENA_NODES})",
+    )
+    p.add_argument(
+        "--arena-tc",
+        default=DEFAULT_ARENA_TC,
+        help=f"Game clock BASE+INC seconds when --arena-mode clock (default: {DEFAULT_ARENA_TC})",
+    )
+    p.add_argument(
+        "--arena-no-whitebox",
+        action="store_true",
+        help="Run Track 2 arena with Momoku default search heuristics instead of white-box overrides",
     )
     p.add_argument(
         "--pairs",
@@ -1533,6 +1902,22 @@ def build_parser() -> argparse.ArgumentParser:
     c3.add_argument("--contract", help="Optional YAML checkup contract to evaluate")
     c3.add_argument("--title", default="Mix9sVQ NNUE Model Checkup Report", help="HTML report title")
     c3.set_defaults(func=_cmd_report)
+
+    c4 = sub.add_parser(
+        "calibrate",
+        help="Apply an exact affine transform (z' = scale*z + bias_shift) to Mix9sVQ policy_output (.bin.lz4)",
+    )
+    c4.add_argument("--input", required=True, help="Input Mix9sVQ .bin.lz4 weight path")
+    c4.add_argument("--output", required=True, help="Output calibrated .bin.lz4 weight path")
+    c4.add_argument("--scale", type=float, default=None, help="Explicit multiplicative scale factor (> 0)")
+    c4.add_argument("--bias-shift", type=float, default=None, help="Explicit additive bias shift")
+    c4.add_argument("--from-near-mean", type=float, default=None, help="Measured source raw_logit near_mean")
+    c4.add_argument("--target-near-mean", type=float, default=None, help="Target reference raw_logit near_mean")
+    c4.add_argument("--from-gap15", type=float, default=None, help="Measured source raw_logit gap1_5 (> 0)")
+    c4.add_argument("--target-gap15", type=float, default=None, help="Target reference raw_logit gap1_5 (> 0)")
+    c4.add_argument("--overwrite", action="store_true", help="Overwrite existing output weight file")
+    c4.add_argument("--json-out", help="Optional path to save calibration summary JSON")
+    c4.set_defaults(func=_cmd_calibrate)
     return p
 
 
