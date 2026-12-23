@@ -1285,6 +1285,21 @@ def profile_npz_dataset(
     files = all_files[:max_shards] if max_shards > 0 else all_files
 
     est_total = _estimate_total_npz_rows(files)
+    if not is_partial:
+        audit_p_est = root / "audit.json"
+        if audit_p_est.is_file():
+            try:
+                a_est = json.loads(audit_p_est.read_text(encoding="utf-8"))
+                if (
+                    isinstance(a_est, dict)
+                    and a_est.get("pass") is True
+                    and a_est.get("num_shards") == len(files)
+                    and type(a_est.get("total_rows")) is int
+                    and a_est["total_rows"] >= 0
+                ):
+                    est_total = int(a_est["total_rows"])
+            except Exception:
+                pass
     if est_total == 0:
         d4_keep_prob = 0.0
         d4_mode = "empty"

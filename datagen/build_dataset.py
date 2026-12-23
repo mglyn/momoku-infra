@@ -1381,8 +1381,23 @@ def _phase1_index_teachers(
     }
 
 
+def _fast_head_tail_sha256(path: Path, sample_bytes: int = 65536) -> str:
+    """Hash file size plus head & tail chunks (captures .npz ZIP central-directory CRC32s in O(1) I/O)."""
+    h = hashlib.sha256()
+    size = int(os.stat(path).st_size)
+    h.update(size.to_bytes(8, "little", signed=False))
+    with open(path, "rb") as fh:
+        if size <= sample_bytes * 2:
+            h.update(fh.read())
+        else:
+            h.update(fh.read(sample_bytes))
+            fh.seek(size - sample_bytes)
+            h.update(fh.read(sample_bytes))
+    return h.hexdigest()
+
+
 def _compute_teacher_cache_fingerprint(cfg: DatasetBuildConfig) -> str:
-    """Compute a deterministic SHA-256 fingerprint over all teacher source files, stats, and bucket config."""
+    """Compute a deterministic SHA-256 fingerprint over all teacher source files, stats, head/tail digests, and bucket config."""
     sources_desc: list[dict[str, Any]] = []
     for ts in cfg.teacher_sources:
         pairs = _pair_teacher_files(ts)
@@ -1394,17 +1409,20 @@ def _compute_teacher_cache_fingerprint(cfg: DatasetBuildConfig) -> str:
                 "sf": str(sf_p),
                 "sf_size": int(sf_st.st_size),
                 "sf_mtime_ns": int(sf_st.st_mtime_ns),
+                "sf_ht_sha256": _fast_head_tail_sha256(sf_p),
                 "tf": None,
                 "tf_size": None,
                 "tf_mtime_ns": None,
+                "tf_ht_sha256": None,
                 "manifest_meta": manifest_meta,
             }
-            if tf is not None:
+            if tf:
                 tf_p = Path(tf).resolve()
                 tf_st = os.stat(tf_p)
                 entry["tf"] = str(tf_p)
                 entry["tf_size"] = int(tf_st.st_size)
                 entry["tf_mtime_ns"] = int(tf_st.st_mtime_ns)
+                entry["tf_ht_sha256"] = _fast_head_tail_sha256(tf_p)
             files_desc.append(entry)
         sources_desc.append(
             {
@@ -2196,7 +2214,8 @@ def _phase2b_ingest_ab(
         if eff_workers <= 1 or len(tasks) <= 1:
             _run_serial()
         else:
-            pool_workers = min(eff_workers, len(tasks))
+            max_proc = 60 if os.name == "nt" else eff_workers
+            pool_workers = min(eff_workers, len(tasks), max_proc)
             max_in_flight = min(len(tasks), pool_workers * 2)
             try:
                 pool_ctx = ProcessPoolExecutor(

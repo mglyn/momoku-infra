@@ -2197,22 +2197,56 @@ ply_ge55_frac: 0.0
 
                 ab_records = []
                 for gidx in range(6):
-                    seq = _make_strictly_non_terminal_moves(12, seed=2000 + fidx * 100 + gidx)
-                    if fidx == 1 and gidx == 0:
-                        excl_moves.append([f"{x},{y}" for x, y in seq[:6]])
                     is_draw = (gidx % 2 == 0)
-                    ab_records.append(
-                        {
-                            "v": 2,
-                            "op": 3,
-                            "w": "D" if is_draw else "B",
-                            "end": "draw_score" if is_draw else "five",
-                            "mv": [f"{x},{y}" for x, y in seq],
-                            "sc": [0 if is_draw else 150] * (len(seq) - 3),
-                            "dp": [10] * (len(seq) - 3),
-                            "bd": [""] * (len(seq) - 3),
-                        }
-                    )
+                    if is_draw:
+                        seq = _make_strictly_non_terminal_moves(12, seed=2000 + fidx * 100 + gidx)
+                        if fidx == 1 and gidx == 0:
+                            excl_moves.append([f"{x},{y}" for x, y in seq[:6]])
+                        ab_records.append(
+                            {
+                                "v": 2,
+                                "op": 3,
+                                "w": "D",
+                                "end": "draw_score",
+                                "mv": [f"{x},{y}" for x, y in seq],
+                                "sc": [0] * (len(seq) - 3),
+                                "dp": [10] * (len(seq) - 3),
+                                "bd": [""] * (len(seq) - 3),
+                            }
+                        )
+                    else:
+                        # Legal Black 5-in-a-row terminal game on final (11th, 0-indexed 10) move
+                        row_b = 2 + (gidx + fidx * 2) % 10
+                        row_w = (row_b + 3) % 14
+                        col0 = 2 + (fidx + gidx) % 7
+                        seq = [
+                            (col0 + 0, row_b), (col0 + 0, row_w),
+                            (col0 + 1, row_b), (col0 + 1, row_w),
+                            (col0 + 2, row_b), (col0 + 2, row_w),
+                            (col0 + 3, row_b), (col0 + 3, row_w),
+                            (0, (row_b + 6) % 14), (1, (row_w + 6) % 14),
+                            (col0 + 4, row_b),  # Black 5th-in-a-row!
+                        ]
+                        board_chk = [0] * 225
+                        for mi, (mx, my) in enumerate(seq):
+                            col = 1 if (mi % 2 == 0) else 2
+                            board_chk[my * 15 + mx] = col
+                            if mi < len(seq) - 1:
+                                self.assertFalse(check_five(board_chk, mx, my, col))
+                            else:
+                                self.assertTrue(check_five(board_chk, mx, my, col))
+                        ab_records.append(
+                            {
+                                "v": 2,
+                                "op": 3,
+                                "w": "B",
+                                "end": "five",
+                                "mv": [f"{x},{y}" for x, y in seq],
+                                "sc": [150] * (len(seq) - 3),
+                                "dp": [10] * (len(seq) - 3),
+                                "bd": [""] * (len(seq) - 3),
+                            }
+                        )
                     for step in range(3, len(seq)):
                         bn_a, _ = _pack_board_from_moves(seq[:step])
                         pol_a = _valid_pol(seq[:step])
@@ -2370,8 +2404,15 @@ ply_ge55_frac: 0.0
             for b in range(4):
                 self.assertTrue((entry_dir / f"tea_b{b:02d}.bin").is_file())
 
-            # Second build hits cache and matches uncached output bit-for-bit (and keeps Source 1 WLD=0.90!)
-            man_hit = bod.run_build(_cfg("out_hit", True))
+            # Second build hits cache EVEN from a different CWD (P2-01 regression) and matches uncached bit-for-bit!
+            alt_cwd = tdp / "alt_cwd"
+            alt_cwd.mkdir()
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(alt_cwd)
+                man_hit = bod.run_build(_cfg("out_hit", True))
+            finally:
+                os.chdir(old_cwd)
             self.assertTrue(man_hit["phase1_teachers"]["cache_hit"])
             self.assertEqual(man_hit["phase1_teachers"]["cache_fingerprint"], man_miss["phase1_teachers"]["cache_fingerprint"])
             aud_nc = json.loads((tdp / "out_nocache" / bod.AUDIT_FILENAME).read_text(encoding="utf-8"))
@@ -2390,16 +2431,28 @@ ply_ge55_frac: 0.0
             aud_reb = json.loads((tdp / "out_rebuilt" / bod.AUDIT_FILENAME).read_text(encoding="utf-8"))
             self.assertEqual(aud_nc["shard_sha256s"], aud_reb["shard_sha256s"])
 
-            # Mutate Source 1 teacher file (change WLD + size/mtime) -> must miss cache with new fingerprint!
+            # Replace Source 1 teacher file with SAME size and SAME mtime_ns (P2-03 regression: head/tail ZIP CRC32 invalidates!)
+            orig_st = (tea1_dir / "t1.npz").stat()
             t1_new_wlds = [np.array([0.70, 0.20, 0.10], dtype=np.float32) for _ in range(16)]
-            np.savez_compressed(tea1_dir / "t1.npz", binaryInputNCHWPacked=np.stack(bns), teacher_val=np.stack(t1_new_wlds), teacher_pol=np.stack(m_pols))
-            st = (tea1_dir / "t1.npz").stat()
-            os.utime(tea1_dir / "t1.npz", ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+            np.savez(tea1_dir / "t1.npz", binaryInputNCHWPacked=np.stack(bns), teacher_val=np.stack(t1_new_wlds), teacher_pol=np.stack(m_pols))
+            os.utime(tea1_dir / "t1.npz", ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
             man_inv = bod.run_build(_cfg("out_invalidated", True))
             self.assertFalse(man_inv["phase1_teachers"]["cache_hit"])
             self.assertNotEqual(man_inv["phase1_teachers"]["cache_fingerprint"], man_miss["phase1_teachers"]["cache_fingerprint"])
             with np.load(tdp / "out_invalidated" / "mix9_ds_0000.npz") as zi:
                 np.testing.assert_allclose(zi["globalTargetsNC"][:, 16], 0.70, atol=1e-5)
+
+            # Also verify equal-size + equal-mtime uncompressed replacement triggers cache invalidation
+            st_uncomp = (tea1_dir / "t1.npz").stat()
+            t1_same_sz_wlds = [np.array([0.60, 0.30, 0.10], dtype=np.float32) for _ in range(16)]
+            np.savez(tea1_dir / "t1.npz", binaryInputNCHWPacked=np.stack(bns), teacher_val=np.stack(t1_same_sz_wlds), teacher_pol=np.stack(m_pols))
+            os.utime(tea1_dir / "t1.npz", ns=(st_uncomp.st_atime_ns, st_uncomp.st_mtime_ns))
+            self.assertEqual((tea1_dir / "t1.npz").stat().st_size, st_uncomp.st_size)
+            self.assertEqual((tea1_dir / "t1.npz").stat().st_mtime_ns, st_uncomp.st_mtime_ns)
+            man_eqsz = bod.run_build(_cfg("out_eqsz", True))
+            self.assertFalse(man_eqsz["phase1_teachers"]["cache_hit"])
+            with np.load(tdp / "out_eqsz" / "mix9_ds_0000.npz") as ze:
+                np.testing.assert_allclose(ze["globalTargetsNC"][:, 16], 0.60, atol=1e-5)
 
     def test_fast_build_config_and_cli_validation_guards(self) -> None:
         """Fail-closed validation for workers, npz_compress_level, and teacher_cache_dir collisions."""
