@@ -832,30 +832,38 @@ class TestVersionedExperimentSpecsAndRunner(unittest.TestCase):
             real_cfg_p.write_text(yaml.safe_dump(resolved_build_cfg), encoding="utf-8")
             run_build(load_build_config(real_cfg_p))
 
-            # P1-03: Corrupt manifest recipe (ab_bestmove_policy_weight=0.0 vs expected 0.10) -> MUST fail closed
+            # P1-03 & R2-02: Corrupt manifest recipe fields (ab_bestmove_policy_weight, ab_cp_temp,
+            # ab_bd_policy, exclude_json_books, exclude_jsonl_bench) -> ALL MUST fail closed!
             mf_p = ds_dir / "manifest.json"
             orig_mf = json.loads(mf_p.read_text(encoding="utf-8"))
-            bad_mf = json.loads(json.dumps(orig_mf))
-            bad_mf["config"]["ab_bestmove_policy_weight"] = 0.0
-            mf_p.write_text(json.dumps(bad_mf), encoding="utf-8")
-            with self.assertRaises(RuntimeError) as ctx_recipe:
-                run_experiment(
-                    spec_path,
-                    pools_root=root / "pools",
-                    datasets_root=root / "datasets",
-                    runs_root=root / "runs",
-                    assets_root=root / "assets",
-                    engine_path=fake_engine,
-                    python_bin=sys.executable,
-                    accelerate_bin="accelerate",
-                    use_canhazgpu=False,
-                    stages=["build"],
-                    allow_dirty=True,
-                    reuse_dataset=False,
-                    momoku_samples=10,
-                    dry_run=False,
-                )
-            self.assertIn("recipe mismatch", str(ctx_recipe.exception))
+            for field_name, bad_val in (
+                ("ab_bestmove_policy_weight", 0.0),
+                ("ab_cp_temp", 160.0),
+                ("ab_bd_policy", "include_fallback_e"),
+                ("exclude_json_books", ["extra_book.json"]),
+                ("exclude_jsonl_bench", ["extra_bench.jsonl"]),
+            ):
+                bad_mf = json.loads(json.dumps(orig_mf))
+                bad_mf["config"][field_name] = bad_val
+                mf_p.write_text(json.dumps(bad_mf), encoding="utf-8")
+                with self.assertRaises(RuntimeError, msg=f"Expected recipe mismatch on {field_name}") as ctx_recipe:
+                    run_experiment(
+                        spec_path,
+                        pools_root=root / "pools",
+                        datasets_root=root / "datasets",
+                        runs_root=root / "runs",
+                        assets_root=root / "assets",
+                        engine_path=fake_engine,
+                        python_bin=sys.executable,
+                        accelerate_bin="accelerate",
+                        use_canhazgpu=False,
+                        stages=["build"],
+                        allow_dirty=True,
+                        reuse_dataset=False,
+                        momoku_samples=10,
+                        dry_run=False,
+                    )
+                self.assertIn("recipe mismatch", str(ctx_recipe.exception))
             mf_p.write_text(json.dumps(orig_mf), encoding="utf-8")
 
             # P1-01 + P1-02 + P1-03 + P2-04: Full mocked build(reuse)->train->checkup->archive
@@ -969,6 +977,99 @@ class TestVersionedExperimentSpecsAndRunner(unittest.TestCase):
                     resume=True,
                 )
             self.assertTrue(rec_res["stages"]["train"]["resumed"])
+
+            # R2-01: dataset_mode=build with FULL default stages + --resume MUST reuse existing dataset
+            # (NEVER invoke build_dataset.py or overwrite build_id) and succeed cleanly!
+            build_mode_spec = spec_dir / "experiment_build_mode.yaml"
+            build_mode_spec.write_text(
+                yaml.safe_dump(
+                    {
+                        "schema_version": 1,
+                        "experiment_id": "exp_mock_reuse",
+                        "hypothesis": "R2-01 resume with dataset_mode=build and full stages",
+                        "dataset_mode": "build",
+                        "dataset_config": "dataset.yaml",
+                        "stage1_config": "stage1.yaml",
+                        "stage2_config": "stage2.yaml",
+                        "pool_validations": [],
+                    },
+                    sort_keys=False,
+                ),
+                encoding="utf-8",
+            )
+            resume_cmds: list[list[str]] = []
+
+            def _fake_run_cmd_track(cmd: list[str], *, cwd: Path, env: dict[str, str] | None = None, log_path: Path | None = None) -> None:
+                resume_cmds.append(list(cmd))
+                _fake_run_cmd(cmd, cwd=cwd, env=env, log_path=log_path)
+
+            # Without --resume, full stages on existing checkpoints MUST fail BEFORE build_dataset.py runs!
+            with mock.patch("scripts.run_experiment._run_cmd", side_effect=_fake_run_cmd_track):
+                with self.assertRaises(RuntimeError) as ctx_pre:
+                    run_experiment(
+                        build_mode_spec,
+                        pools_root=root / "pools",
+                        datasets_root=root / "datasets",
+                        runs_root=root / "runs",
+                        assets_root=root / "assets",
+                        engine_path=fake_engine,
+                        python_bin=sys.executable,
+                        accelerate_bin="accelerate",
+                        use_canhazgpu=False,
+                        stages=["validate", "build", "train", "checkup", "archive"],
+                        allow_dirty=True,
+                        reuse_dataset=False,
+                        momoku_samples=10,
+                        dry_run=False,
+                        resume=False,
+                    )
+            self.assertIn("silently auto-resume", str(ctx_pre.exception))
+            self.assertEqual(resume_cmds, [])  # Failed pre-flight before running any command!
+
+            # With --resume, full stages on dataset_mode=build MUST reuse existing dataset & complete!
+            with mock.patch("scripts.run_experiment._run_cmd", side_effect=_fake_run_cmd_track):
+                rec_full_res = run_experiment(
+                    build_mode_spec,
+                    pools_root=root / "pools",
+                    datasets_root=root / "datasets",
+                    runs_root=root / "runs",
+                    assets_root=root / "assets",
+                    engine_path=fake_engine,
+                    python_bin=sys.executable,
+                    accelerate_bin="accelerate",
+                    use_canhazgpu=False,
+                    stages=["validate", "build", "train", "checkup", "archive"],
+                    allow_dirty=True,
+                    reuse_dataset=False,
+                    momoku_samples=10,
+                    dry_run=False,
+                    resume=True,
+                )
+            self.assertEqual(rec_full_res["status"], "COMPLETED")
+            self.assertEqual(rec_full_res["stages"]["build"]["status"], "REUSED_VERIFIED")
+            self.assertTrue(rec_full_res["stages"]["train"]["resumed"])
+            self.assertFalse(any("build_dataset.py" in str(tok) for c in resume_cmds for tok in c))
+
+            # R2-03: Standalone --stages train and --stages checkup MUST succeed even when raw POOLS_ROOT is absent!
+            with mock.patch("scripts.run_experiment._run_cmd", side_effect=_fake_run_cmd):
+                rec_no_pools = run_experiment(
+                    build_mode_spec,
+                    pools_root=root / "nonexistent_pools_dir",
+                    datasets_root=root / "datasets",
+                    runs_root=root / "runs",
+                    assets_root=root / "assets",
+                    engine_path=fake_engine,
+                    python_bin=sys.executable,
+                    accelerate_bin="accelerate",
+                    use_canhazgpu=False,
+                    stages=["train", "checkup", "archive"],
+                    allow_dirty=True,
+                    reuse_dataset=False,
+                    momoku_samples=10,
+                    dry_run=False,
+                    resume=True,
+                )
+            self.assertEqual(rec_no_pools["status"], "COMPLETED")
 
             # P1-05: Explicit --resume MUST fail closed if Stage 1 ckpt provenance changes!
             s2_stamp_p = root / "runs" / "exp_mock_reuse" / "mix9svq" / "resume_stamp.json"
