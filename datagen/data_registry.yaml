@@ -318,6 +318,22 @@ pools:
     notes: "Verified b24 8-sym vcf=1 streaming teacher cache for AB-v4-wide-50k (1,536 shards, 122.3M evals)."
     defect_reason: ""
 
+  TEACHER-ab-v4-400v-s350:
+    kind: teacher
+    status: active
+    mainline: true
+    created_date: "2026-12-25"
+    logical_dir: "teacher_b24/ab_v4_400v_s350"
+    generator: "KataGomo-opt b24 analysis (400v noise-free pure MCTS, --pure-mcts-teacher --group-by-game)"
+    model_sha256: "e53c8a5a24655b654a3d29b4fe2471475d228b65e731e3371d80dedb34bf5f7e"
+    nodes_or_visits: "400v noise-free pure MCTS"
+    opening_book: "paired with AB-v4-wide-50k IID shards [0, 350)"
+    draw_policy: "drop_draw_cap, ply in [3, 95], late_keep_prob=1.0"
+    format_version: 1
+    rows_raw: 0
+    notes: "Pure 400v noise-free KataGomo b24 MCTS teacher cache (mode: pure_b24_npz, zero AB value double-blending, zero policy pre-sharpening) for AB-v4-wide-50k IID shards [0, 350). Exact rows_raw and measured_stats populated after relabeling archive."
+    defect_reason: ""
+
   TEACHER-dsv9-orphan:
     kind: teacher
     status: deprecated

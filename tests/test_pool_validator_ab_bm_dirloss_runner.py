@@ -676,6 +676,7 @@ class TestVersionedExperimentSpecsAndRunner(unittest.TestCase):
             "pools/teacher_b24/mcts_v5_tight/w2",
             "pools/teacher_b24/mcts_v5_tight/w3",
             "pools/teacher_b24/ab_v4_wide_50k",
+            "pools/teacher_b24/ab_v4_400v_s350",
             "pools/mcts_v3_gold",
             "pools/mcts_v5_tight/w1",
             "pools/mcts_v5_tight/w2",
