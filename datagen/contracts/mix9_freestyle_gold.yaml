@@ -55,9 +55,9 @@ rules:
   # --- Global Value & Sharpness Balance ---
   - metric: global.mean_d
     min: 0.260
-    max: 0.340
+    max: 0.350
     severity: error
-    description: Keep global draw probability inside the sharp Mix9sVQ sweet spot (avoid dead-draw softening).
+    description: Keep global draw probability inside the sharp 0-handicap Mix9sVQ sweet spot (recalibrated from legacy 0.340 which was artificially lowered by ~16% illegal 2-stone handicap near-mate rows; all midgame/endgame band caps and soft_draw_frac <= 0.215 remain unchanged).
   - metric: global.mean_abs_v
     min: 0.525
     severity: error
