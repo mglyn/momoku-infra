@@ -267,12 +267,18 @@ def _verify_reusable_dataset(
         mf_cfg = mf.get("config")
         if not isinstance(mf_cfg, dict):
             raise RuntimeError(f"Dataset {dataset_dir} manifest.json is missing 'config' mapping")
+        # Additive zero-default fields introduced after legacy audited datasets (e.g. ds_exp14b)
+        # remain reuse-compatible when absent from an older manifest and disabled in expected_cfg.
+        legacy_zero_defaults: dict[str, Any] = {
+            "mcts_td0_weight": 0.0,
+            "ab_td0_weight": 0.0,
+        }
         mismatches: list[str] = []
         # Compare every semantic DatasetBuildConfig field (auto-covers ab_cp_temp, ab_bd_policy, ply bounds, etc.)
         for key, exp_v in expected_cfg.items():
             if key in _RECIPE_RUNTIME_ONLY_KEYS or key in _RECIPE_STRUCTURED_KEYS:
                 continue
-            got_v = mf_cfg.get(key)
+            got_v = mf_cfg[key] if key in mf_cfg else legacy_zero_defaults.get(key)
             if not _values_equal(got_v, exp_v):
                 mismatches.append(f"{key}: manifest={got_v!r} != expected={exp_v!r}")
         # Portable structured comparisons for sources, holdout exclusions, and distribution contract

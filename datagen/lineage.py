@@ -575,6 +575,7 @@ def build_model_lineage(
                 "ab_policy_temp": cfg.get("ab_policy_temp"),
                 "ab_bd_policy": cfg.get("ab_bd_policy"),
                 "ab_draw_cap_policy": cfg.get("ab_draw_cap_policy"),
+                "mcts_draw_keep_prob": cfg.get("mcts_draw_keep_prob"),
                 "ab_draw_keep_prob": cfg.get("ab_draw_keep_prob"),
                 "mcts_parity_policy": cfg.get("mcts_parity_policy"),
                 "ply_ge55_frac": cfg.get("ply_ge55_frac"),
