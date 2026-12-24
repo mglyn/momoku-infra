@@ -19,7 +19,7 @@ model_args:
 data_pipelines: {}
 dataset_type: gpu_katago_tensor
 train_datas:
-  - "${DATASETS_ROOT}/ds_exp14a_clean16m_parity_base"
+  - "${DATASETS_ROOT}/ds_exp14b_clean15m_parity_abbm10"
 dataset_args:
   rules:
     - freestyle
@@ -28,7 +28,7 @@ dataset_args:
   apply_symmetry: true
   value_td_level: 4
   # Leave vram_budget_gib unset so gpu_katago_tensor auto-selects gpu_vram (Full-Step CUDA Graph)
-  # when free_vram - 10 GiB >= dataset size (16M ~= 7.8 GiB fits on 24 GiB 5090 D v2), and
+  # when free_vram - 10 GiB >= dataset size (15M ~= 7.3 GiB fits on 24 GiB 5090 D v2), and
   # transparently falls back to pinned_ram if VRAM headroom is tighter.
 val_datas:
   - "${POOLS_ROOT}/vdata/vdata_mcts"

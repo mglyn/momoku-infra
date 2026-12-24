@@ -1,12 +1,12 @@
 schema_version: 1
-experiment_id: exp15_clean16m_parity_abbm10_dirloss10
+experiment_id: exp15_clean15m_parity_abbm10_dirloss10
 hypothesis: >
-  Single-variable Astra Exp 2 reusing the exact audited exp14b dataset:
+  Single-variable Astra Exp 2 reusing the exact audited exp14b 15M dataset:
   add weighted WLD win-vs-loss directional Bernoulli KL auxiliary loss
   (value_direction_lambda=0.10, value_direction_min_decisive=0.25) so balanced
   high-draw targets no longer suppress Win-vs-Loss ranking gradients.
 dataset_mode: reuse_only
-dataset_config: ../exp14b_clean16m_parity_abbm10/dataset.yaml
+dataset_config: ../exp14b_clean15m_parity_abbm10/dataset.yaml
 stage1_config: stage1.yaml
 stage2_config: stage2.yaml
 pool_validations: []

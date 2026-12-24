@@ -1,9 +1,10 @@
 schema_version: 1
-experiment_id: exp14a_clean16m_parity_base
+experiment_id: exp14a_clean15m_parity_base
 hypothesis: >
-  Clean 16M mainline baseline (8M parity-filtered MCTS-v3-gold/v5-tight + 8M AB-v4-wide-50k)
-  removing 100% of KataGomo PL[W] illegal 2-stone handicap rows (mcts_parity_policy=drop_invalid)
-  and restoring balanced AB draw retention (ab_draw_keep_prob=0.78, ab_draw_cap_policy=drop_all),
+  Clean 15M mainline baseline (7.5M parity-filtered MCTS-v3-gold/v5-tight + 7.5M AB-v4-wide-50k)
+  removing 100% of KataGomo PL[W] illegal 2-stone handicap rows (mcts_parity_policy=drop_invalid),
+  trimming dead-draw ply>95 tails on both MCTS and AB (mcts_max_ply=95, ab_max_ply=95),
+  and keeping balanced AB draw retention (ab_draw_keep_prob=0.62, ab_draw_cap_policy=drop_all),
   with ab_bestmove_policy_weight=0.0 and value_direction_lambda=0.0 as the strict control baseline.
 dataset_config: dataset.yaml
 stage1_config: stage1.yaml

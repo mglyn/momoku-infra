@@ -47,6 +47,10 @@ rules:
     max: 0.035
     severity: error
     description: Cap ultra-late dead-draw tail (ply >= 80) so it does not crowd out ply 55-79.
+  - metric: ply_summary.ply_ge95_frac
+    max: 0.015
+    severity: error
+    description: Block ply >= 95 dead-draw garbage tails (e.g. ply 111+ 95% soft-draw rows).
 
   # --- Global Value & Sharpness Balance ---
   - metric: global.mean_d
@@ -55,17 +59,17 @@ rules:
     severity: error
     description: Keep global draw probability inside the sharp Mix9sVQ sweet spot (avoid dead-draw softening).
   - metric: global.mean_abs_v
-    min: 0.540
+    min: 0.525
     severity: error
-    description: Minimum global value amplitude |W-L| so search retains decisive midgame cp separation.
+    description: Minimum global value amplitude |W-L| on 0-handicap legal Freestyle data (recalibrated from legacy 0.540 which was inflated by 16% illegal 2-stone handicap near-mate rows).
   - metric: global.soft_draw_frac
     max: 0.215
     severity: error
     description: Cap dead-draw concentration (D >= 0.60 and |W-L| < 0.20).
   - metric: global.near_mate_frac
-    min: 0.235
+    min: 0.205
     severity: error
-    description: Preserve sufficient tactical/forcing positions (|W-L| >= 0.985).
+    description: Preserve sufficient tactical/forcing positions (|W-L| >= 0.985) on 0-handicap legal Freestyle data (recalibrated from legacy 0.235 which was inflated by 16% illegal 2-stone handicap rows).
 
   # --- Critical Midgame & Early-Endgame Fine Ply Bands (Where -45 Elo Regression Occurred) ---
   - metric: ply_bands.36-45.mean_d
