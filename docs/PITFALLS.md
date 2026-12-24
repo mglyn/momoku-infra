@@ -147,6 +147,10 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
 - **Never mix `momoku` binary `git_rev` across comparisons**: Running a local checkup binary pinned at `f4a3f21` (~150 commits behind `b7e8cc5`, pre-fused AVX2 and pre-clock-TM fixes) distorted `P9_raw` Default Clock by `-23.1 Elo` (`-103.73` vs true `b7e8cc5` `-80.63`) and `P10a` WB Clock by `+23.0 Elo` (`-76.25` vs true `b7e8cc5` `-99.20`). Always inspect and record `report.json["git_rev"]` and keep all compared runs on the exact same commit.
 - Never use `pkill -f <pattern>` when `<pattern>` appears in the caller's own command line.
 
+- **Over-aggressive `ab_draw_keep_prob` and `tanh(0.98/0.012)` value capping on clean AB data (`P11` / `P12`, 2026-12-24)**:
+  - On clean `AB-v4-wide-50k` (`78.2%` decisive `50k`-node `v2` games), dropping `ab_draw_keep_prob` to `0.35` over-sharpened `mean_d` from `0.3457 → 0.2878` (`|cp|m = 125.0`), pulling Default Clock `-6.8 Elo` below `WB6`; keep `ab_draw_keep_prob` gentle (`~0.75–0.85`, targeting `mean_d ≈ 0.32–0.33`).
+  - Applying `P10a`'s `tanh(0.98/0.012)` value tail cap (`P12_clean17m_valcap`, `33.3%` rows capped) regressed **`-32.5 Elo` in True `WB6`** (`-99.20 → -131.74`) and **`-33.0 Elo` in Default** (`-106.01 → -138.99`), collapsed `unVQ` `-37.7%` (`12,025 → 7,495`), and spiked `WB6` `eval_cliff` `7×` (`2 → 14`). Do not apply `0.98` value capping to clean modern `v2` AB data.
+
 ### 4.3 Cloud Spot-Instance Concurrency Cap (`<= physical_cores`)
 - **Symptom**: Saturating all `64` vCPUs (32 physical Zen 4 cores with AVX-512) triggered repeated spot-instance preemption within 15–57 minutes and degraded SMT NPS stability.
 - **Solution**: Cap sustained CPU concurrency at **`<= physical_cores` (`<= vCPU / 2`, e.g., `--workers 32` on 64-vCPU hosts, `--workers 12` on 24-CPU hosts)** and sync output shards periodically.
