@@ -58,7 +58,7 @@ pools:
     draw_policy: "maxMovesPerGame=110, earlyDrawThreshold=0.85, earlyDrawConsecTurns=4, earlyDrawProbSelfplay=0.92"
     format_version: 1
     rows_raw: 7822582
-    notes: "Primary mainline MCTS pool with wide 100k Gold Superset openings and tight draw control. NOTE: Full-pool parity audit (7,830,622 NPZ rows) shows 15.82% (1,238,862) have illegal 2-stone handicap parity (own-opp not in {0,-1}, D=0.0238, |v|=0.9699) because KataGomo ignored PL[W] on AB/AW startPoses; build_dataset.py MUST filter via mcts_parity_policy=drop_invalid and mcts_max_ply=95. The remaining 84.18% (6,591,760) legal rows carry high draw density (D=0.5386, |v|=0.4220, mean_ply=40.8)."
+    notes: "Primary mainline MCTS pool with wide 100k Gold Superset openings and tight draw control (rows_raw=7,822,582 is the historical registered teacher-paired count; full on-disk NPZ scan covers 7,830,622 raw rows). NOTE: Full-pool parity audit (7,830,622 NPZ rows) shows 15.82% (1,238,862) have illegal 2-stone handicap parity (own-opp not in {0,-1}, D=0.0238, |v|=0.9699) because KataGomo ignored PL[W] on AB/AW startPoses; build_dataset.py MUST filter via mcts_parity_policy=drop_invalid and mcts_max_ply=95. The remaining 84.18% (6,591,760) legal rows carry high draw density (D=0.5386, |v|=0.4220, mean_ply=40.8)."
     defect_reason: ""
 
   MCTS-v4-loose:

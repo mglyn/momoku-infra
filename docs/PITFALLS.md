@@ -137,7 +137,7 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
 - **Solution**:
   1. Always enforce `mcts_parity_policy: drop_invalid` (or `reject` on newly generated 0-handicap pools) and `mcts_max_ply: 95` / `ab_max_ply: 95`, and run `datagen/validate_pool.py` (including Momoku official cross-check) before every build.
   2. Never pick `ab_draw_keep_prob` blindly — compute it against the **post-parity-filter** MCTS draw rate (targeting `mean_d ≈ 0.29–0.31` when pairing with `MCTS-v3-gold`), and generate fresh 0-handicap MCTS pools with higher tactical decisiveness rather than relying on `MCTS-v3-gold` alone.
-  3. Always keep `ab_bestmove_policy_weight >= 0.10` (`+20.15 Elo` True `WB6` in `exp14b` vs `exp14a`), and do not enable full-strength global `value_direction_lambda = 0.10` (`+39.16 Elo` Default but `-27.63 Elo` True `WB6` in `exp15`).
+  3. Keep `ab_bestmove_policy_weight = 0.10` as the candidate baseline for the next round (`+20.15 Elo` True `WB6` point estimate in `exp14b` vs `exp14a`; confirm via direct H2H / `0.15–0.20` sweep before permanently locking), and do not enable full-strength global `value_direction_lambda = 0.10` (`+39.16 Elo` Default but `-27.63 Elo` True `WB6` in `exp15`).
 
 ---
 
