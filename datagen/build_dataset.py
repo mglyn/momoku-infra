@@ -453,6 +453,36 @@ class RawAbSourceSpec:
     # Legacy v1 AB shards omit `v` and `bd`; default to v1 unless record specifies `v`.
     default_version: int = 1
     pool_id: str = ""
+    shard_start: int = 0
+    shard_end: int | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.shard_start) is not int or self.shard_start < 0:
+            raise ValueError(
+                f"AB source {self.name!r}: shard_start must be a non-negative integer, got {self.shard_start!r}"
+            )
+        if self.shard_end is not None:
+            if type(self.shard_end) is not int or self.shard_end <= self.shard_start:
+                raise ValueError(
+                    f"AB source {self.name!r}: shard_end must be an integer > shard_start ({self.shard_start}), "
+                    f"got {self.shard_end!r}"
+                )
+
+
+def _select_ab_source_files(ab: RawAbSourceSpec) -> list[str]:
+    """Return the deterministically sorted (and optionally sliced) `.jsonl.gz` shard list for an AB source."""
+    files = _list_files_literal(ab.src_dir, ".jsonl.gz")
+    if not files:
+        raise DatasetAuditError(f"AB source {ab.name!r} has 0 .jsonl.gz files in {ab.src_dir}")
+    if ab.shard_start >= len(files):
+        raise DatasetAuditError(
+            f"AB source {ab.name!r}: shard_start={ab.shard_start} >= available shard count {len(files)} in {ab.src_dir}"
+        )
+    if ab.shard_end is not None and ab.shard_end > len(files):
+        raise DatasetAuditError(
+            f"AB source {ab.name!r}: shard_end={ab.shard_end} > available shard count {len(files)} in {ab.src_dir}"
+        )
+    return files[ab.shard_start : ab.shard_end]
 
 
 @dataclass
@@ -1145,8 +1175,7 @@ def _preflight_inputs(cfg: DatasetBuildConfig) -> None:
                 raise DatasetAuditError(f"MCTS source {ms.name!r} has 0 train .npz files under {ms.src_dir}")
     if cfg.ab_rows > 0:
         for ab in cfg.raw_ab_sources:
-            if not _list_files_literal(ab.src_dir, ".jsonl.gz"):
-                raise DatasetAuditError(f"AB source {ab.name!r} has 0 .jsonl.gz files in {ab.src_dir}")
+            _select_ab_source_files(ab)
 
 
 def _preflight_inputs_and_output_dir(cfg: DatasetBuildConfig, out_dir: Path) -> None:
@@ -2291,9 +2320,7 @@ def _phase2b_ingest_ab(
 
     tasks: list[tuple[str, int, str, int]] = []
     for src_id, ab in enumerate(cfg.raw_ab_sources):
-        files = _list_files_literal(ab.src_dir, ".jsonl.gz")
-        if not files:
-            raise DatasetAuditError(f"AB source {ab.name!r} has 0 .jsonl.gz files in {ab.src_dir}")
+        files = _select_ab_source_files(ab)
         for sf in files:
             tasks.append((sf, src_id, ab.name, int(ab.default_version)))
 

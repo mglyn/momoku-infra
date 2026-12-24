@@ -297,11 +297,11 @@ def _verify_reusable_dataset(
         if got_mcts != exp_mcts:
             mismatches.append(f"raw_mcts_sources: manifest={got_mcts!r} != expected={exp_mcts!r}")
         exp_ab = [
-            (str(s.get("name")), s.get("default_version"))
+            (str(s.get("name")), s.get("default_version"), s.get("shard_start", 0), s.get("shard_end"))
             for s in (expected_cfg.get("raw_ab_sources") or [])
         ]
         got_ab = [
-            (str(s.get("name")), s.get("default_version"))
+            (str(s.get("name")), s.get("default_version"), s.get("shard_start", 0), s.get("shard_end"))
             for s in (mf_cfg.get("raw_ab_sources") or [])
         ]
         if got_ab != exp_ab:
