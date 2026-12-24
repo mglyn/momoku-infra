@@ -1522,41 +1522,74 @@ class TestDrawRateTrackingAndGates(unittest.TestCase):
         self.assertIn("global.mean_d", failed_warns)
 
     def test_mcts_and_ab_td0_weight_exact_blend_and_shaping_parity(self) -> None:
+        """PR #42: verify per-row STM orientation (B-win/W-win/draw), invalid TD0 fallback, shaping drop parity, dry-run parity, and lineage."""
+        import gzip
+        import yaml
+        from datagen.build_dataset import (
+            BOARD_SIZE,
+            HW,
+            PACKED_BYTES,
+            _build_d4_tables,
+            _canonical_keys_58_from_packed,
+            load_build_config,
+            run_build,
+            validate_build_config,
+        )
+        from datagen.dataset_profile import extract_manifest_provenance
+        from datagen.lineage import build_model_lineage
+        from datagen.validate_pool import _has_five_single
+
+        _, inv_perms = _build_d4_tables()
+
+        def _row_key(own_c: list[int], opp_c: list[int]) -> bytes:
+            bn1 = np.zeros((1, 3, PACKED_BYTES), dtype=np.uint8)
+            bn1[0] = _pack_board(own_c, opp_c)
+            return _canonical_keys_58_from_packed(bn1, inv_perms)[0].tobytes()
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            mcts_dir = root / "mcts"
-            ab_dir = root / "ab"
+            mcts_all_dir = root / "mcts_all"
+            mcts_nodraw_dir = root / "mcts_nodraw"
+            ab_all_dir = root / "ab_all"
+            ab_nodraw_dir = root / "ab_nodraw"
             tea_dir = root / "tea"
-            out_dir = root / "out_td0"
-            for d in (mcts_dir, ab_dir, tea_dir):
+            for d in (mcts_all_dir, mcts_nodraw_dir, ab_all_dir, ab_nodraw_dir, tea_dir):
                 d.mkdir()
 
-            # 4 legal MCTS boards with distinct td0=[1,0,0] vs td4=[0.2,0.2,0.6]
-            # (using mcts_draw_keep_prob=0.50 exercises the shaping_deferred path too!)
-            mcts_boards = [
-                ([112, 113], [97, 98]),
-                ([112, 114], [97, 98]),
-                ([112, 115], [97, 98]),
-                ([112, 116], [97, 98]),
+            # 6 interleaved MCTS positions: win, draw (dropped under keep=0), loss, draw (dropped), invalid NaN td0, invalid 0-sum td0
+            mcts_specs = [
+                ([112, 113], [97, 98], (1.0, 0.0, 0.0), (0.2, 0.2, 0.6), False),
+                ([112, 114], [97, 98], (0.0, 0.0, 1.0), (0.1, 0.1, 0.8), True),
+                ([112, 115], [97, 98], (0.0, 1.0, 0.0), (0.2, 0.2, 0.6), False),
+                ([112, 116], [97, 98], (0.0, 0.0, 1.0), (0.1, 0.1, 0.8), True),
+                ([112, 117], [97, 98], (float("nan"), 0.0, 0.0), (0.6, 0.2, 0.2), False),
+                ([112, 118], [97, 98], (0.0, 0.0, 0.0), (0.2, 0.6, 0.2), False),
             ]
-            bn = np.zeros((4, 22, PACKED_BYTES), dtype=np.uint8)
-            gt = np.zeros((4, 39), dtype=np.float32)
-            pt = np.zeros((4, 2, HW + 1), dtype=np.float32)
-            for i, (oc, pc) in enumerate(mcts_boards):
-                bn[i, :3, :] = _pack_board(oc, pc)
-                gt[i, 0:3] = (1.0, 0.0, 0.0)      # td0: STM win (non-draw -> always kept!)
-                gt[i, 16:19] = (0.2, 0.2, 0.6)    # td4: soft search
-                gt[i, 25:27] = 1.0
-                pt[i, 0, 120 + i] = 1.0
-            np.savez(mcts_dir / "m0.npz", binaryInputNCHWPacked=bn, globalTargetsNC=gt, policyTargetsNCMove=pt)
 
-            # 1 non-five legal AB Black-win game (op=3, 4 searched plies: B, W, B, W -> outcomes: L, W, L, W? Wait:
-            # ply 3 is odd (White to move -> loss [0,1,0]), ply 4 is even (Black to move -> win [1,0,0]),
-            # ply 5 odd (White -> loss), ply 6 even (Black -> win). Mean outcome across 4 plies = [0.5, 0.5, 0.0]!)
-            ab_game = {
+            def _write_mcts_npz(
+                dst: Path,
+                rows: list[tuple[list[int], list[int], tuple[float, float, float], tuple[float, float, float], bool]],
+            ) -> None:
+                bn = np.zeros((len(rows), 22, PACKED_BYTES), dtype=np.uint8)
+                gt = np.zeros((len(rows), 39), dtype=np.float32)
+                pt = np.zeros((len(rows), 2, HW + 1), dtype=np.float32)
+                for i, (oc, pc, td0, td4, _) in enumerate(rows):
+                    bn[i, :3, :] = _pack_board(oc, pc)
+                    gt[i, 0:3] = td0
+                    gt[i, 16:19] = td4
+                    gt[i, 25:27] = 1.0
+                    pt[i, 0, 150 + i] = 1.0
+                np.savez(dst, binaryInputNCHWPacked=bn, globalTargetsNC=gt, policyTargetsNCMove=pt)
+
+            _write_mcts_npz(mcts_all_dir / "m0.npz", mcts_specs)
+            _write_mcts_npz(mcts_nodraw_dir / "m0.npz", [r for r in mcts_specs if not r[4]])
+
+            # 3 legal AB games:
+            # 1) Black wins with genuine 5-in-a-row ONLY on final move (index 8: 6,2 completing (2..6,2))
+            ab_bwin = {
                 "v": 2,
-                "mv": ["0,0", "0,2", "2,0", "2,2", "4,0", "4,2", "6,0"],
-                "op": 3,
+                "mv": ["2,2", "2,5", "3,2", "3,5", "4,2", "4,5", "5,2", "5,5", "6,2"],
+                "op": 5,
                 "sc": [0, 0, 0, 0],
                 "dp": [12] * 4,
                 "bd": [""] * 4,
@@ -1564,20 +1597,92 @@ class TestDrawRateTrackingAndGates(unittest.TestCase):
                 "w": "B",
                 "end": "five",
             }
-            with gzip.open(ab_dir / "a0.jsonl.gz", "wt", encoding="utf-8") as fh:
-                fh.write(json.dumps(ab_game) + "\n")
+            # 2) White wins with genuine 5-in-a-row ONLY on final move (index 9: 6,10 completing (2..6,10))
+            ab_wwin = {
+                "v": 2,
+                "mv": ["2,8", "2,10", "3,8", "3,10", "4,8", "4,10", "6,8", "5,10", "7,8", "6,10"],
+                "op": 6,
+                "sc": [0, 0, 0, 0],
+                "dp": [12] * 4,
+                "bd": [""] * 4,
+                "pt": [0] * 4,
+                "w": "W",
+                "end": "five",
+            }
+            # 3) Legal draw_score game (no five at any ply)
+            ab_draw = {
+                "v": 2,
+                "mv": ["10,1", "10,3", "12,1", "12,3", "14,1", "14,3"],
+                "op": 4,
+                "sc": [0, 0],
+                "dp": [12, 12],
+                "bd": ["", ""],
+                "pt": [0, 0],
+                "w": "D",
+                "end": "draw_score",
+            }
+
+            # Verify fixtures obey real Gomoku terminal legality (no premature five; terminal five on final move for five games)
+            for g in (ab_bwin, ab_wwin, ab_draw):
+                occ_b: list[int] = []
+                occ_w: list[int] = []
+                for idx, sq in enumerate(g["mv"]):
+                    x, y = (int(t) for t in sq.split(","))
+                    cell = y * BOARD_SIZE + x
+                    (occ_b if (idx & 1) == 0 else occ_w).append(cell)
+                    has_five = _has_five_single(occ_b) or _has_five_single(occ_w)
+                    if idx < len(g["mv"]) - 1:
+                        self.assertFalse(has_five, f"Premature five at ply {idx} in fixture {g['w']}")
+                    else:
+                        self.assertEqual(has_five, g["end"] == "five")
+
+            with gzip.open(ab_all_dir / "a0.jsonl.gz", "wt", encoding="utf-8") as fh:
+                for g in (ab_bwin, ab_wwin, ab_draw):
+                    fh.write(json.dumps(g) + "\n")
+            with gzip.open(ab_nodraw_dir / "a0.jsonl.gz", "wt", encoding="utf-8") as fh:
+                for g in (ab_bwin, ab_wwin):
+                    fh.write(json.dumps(g) + "\n")
 
             ab_boards: list[tuple[list[int], list[int]]] = []
-            b_cells: list[int] = []
-            w_cells: list[int] = []
-            for p_idx, sq in enumerate(ab_game["mv"]):
-                x, y = (int(t) for t in sq.split(","))
-                if p_idx >= ab_game["op"]:
-                    ab_boards.append((list(b_cells), list(w_cells)) if (p_idx & 1) == 0 else (list(w_cells), list(b_cells)))
-                (b_cells if (p_idx & 1) == 0 else w_cells).append(y * BOARD_SIZE + x)
+            ab_expected_wld_by_key: dict[bytes, tuple[float, float, float]] = {}
+            tea_wld = (0.4, 0.4, 0.2)
+            for g in (ab_bwin, ab_wwin, ab_draw):
+                b_cells: list[int] = []
+                w_cells: list[int] = []
+                n_mv = len(g["mv"])
+                op = g["op"]
+                for p_idx, sq in enumerate(g["mv"]):
+                    x, y = (int(t) for t in sq.split(","))
+                    if p_idx >= op:
+                        is_black_stm = (p_idx & 1) == 0
+                        oc, pc = (list(b_cells), list(w_cells)) if is_black_stm else (list(w_cells), list(b_cells))
+                        ab_boards.append((oc, pc))
+                        if g["w"] == "D":
+                            ow = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                        elif (g["w"] == "B" and is_black_stm) or (g["w"] == "W" and not is_black_stm):
+                            ow = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+                        else:
+                            ow = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+                        t_prog = (p_idx - op) / max(1, n_mv - op - 1)
+                        lam = 0.75 * (1.0 - t_prog)
+                        ew = np.array([0.5, 0.5, 0.0], dtype=np.float64)
+                        aw = (1.0 - lam) * ow + lam * ew
+                        wld_s = 0.75 * np.array(tea_wld, dtype=np.float64) + 0.25 * aw
+                        wld_b = 0.80 * wld_s + 0.20 * ow
+                        ab_expected_wld_by_key[_row_key(oc, pc)] = tuple(float(v) for v in wld_b)
+                    (b_cells if (p_idx & 1) == 0 else w_cells).append(y * BOARD_SIZE + x)
 
-            all_boards = mcts_boards + ab_boards
-            tea_wlds = [(0.4, 0.4, 0.2)] * len(mcts_boards) + [(0.4, 0.4, 0.2)] * len(ab_boards)
+            mcts_expected_wld_by_key: dict[bytes, tuple[float, float, float]] = {}
+            for oc, pc, td0, td4, _ in mcts_specs:
+                td0_arr = np.array(td0, dtype=np.float64)
+                td4_arr = np.array(td4, dtype=np.float64)
+                td0_eff = td0_arr if (np.isfinite(td0_arr).all() and td0_arr.sum() > 0.5) else td4_arr
+                wld_s = 0.75 * np.array(tea_wld, dtype=np.float64) + 0.25 * td4_arr
+                wld_b = 0.80 * wld_s + 0.20 * td0_eff
+                mcts_expected_wld_by_key[_row_key(oc, pc)] = tuple(float(v) for v in wld_b)
+
+            all_boards = [(r[0], r[1]) for r in mcts_specs] + ab_boards
+            tea_wlds = [tea_wld] * len(all_boards)
             tea_pols = []
             for own_c, opp_c in all_boards:
                 p = np.zeros(HW, dtype=np.float32)
@@ -1589,68 +1694,180 @@ class TestDrawRateTrackingAndGates(unittest.TestCase):
                 tea_pols.append(p)
             _write_teacher_shard(tea_dir / "t0.npz", all_boards, tea_wlds, tea_pols)
 
-            cfg_p = root / "build_td0.yaml"
-            cfg_p.write_text(
-                yaml.safe_dump(
+            def _make_cfg(name: str, m_dir: Path, a_dir: Path, m_rows: int, a_rows: int, m_dk: float, a_dk: float) -> Path:
+                p = root / f"{name}.yaml"
+                p.write_text(
+                    yaml.safe_dump(
+                        {
+                            "output_dir": str(root / f"out_{name}"),
+                            "shard_prefix": name,
+                            "shard_size": 100,
+                            "num_buckets": 2,
+                            "seed": 42,
+                            "total_rows": m_rows + a_rows,
+                            "mcts_rows": m_rows,
+                            "ab_rows": a_rows,
+                            "ply_lt55_frac": 1.0,
+                            "ply_ge55_frac": 0.0,
+                            "kd_alpha": 0.75,
+                            "mcts_draw_keep_prob": m_dk,
+                            "ab_draw_keep_prob": a_dk,
+                            "mcts_td0_weight": 0.20,
+                            "ab_td0_weight": 0.20,
+                            "ab_bd_policy": "strict_empty",
+                            "ab_draw_cap_policy": "drop_all",
+                            "mcts_parity_policy": "drop_invalid",
+                            "min_ab_record_version": 2,
+                            "auto_profile": False,
+                            "workers": 1,
+                            "overwrite": True,
+                            "teacher_sources": [{"name": "t0", "src_dir": str(tea_dir), "mode": "evalraw_npz"}],
+                            "raw_mcts_sources": [{"name": "m0", "src_dir": str(m_dir)}],
+                            "raw_ab_sources": [{"name": "a0", "src_dir": str(a_dir), "default_version": 2}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return p
+
+            def _read_emitted_wld_by_key(out_dir: Path) -> dict[bytes, tuple[float, float, float]]:
+                out_map: dict[bytes, tuple[float, float, float]] = {}
+                for npz_p in sorted(out_dir.glob("*.npz")):
+                    with np.load(npz_p) as z:
+                        bn = z["binaryInputNCHWPacked"][:, :3, :]
+                        gt = z["globalTargetsNC"][:, 16:19]
+                        keys = _canonical_keys_58_from_packed(bn, inv_perms)
+                        for i in range(len(keys)):
+                            out_map[keys[i].tobytes()] = tuple(float(v) for v in gt[i])
+                return out_map
+
+            # 1) Full build keeping all 6 MCTS + all 10 AB rows (B-win, W-win, Draw) -> verify EVERY row's exact WLD
+            cfg_all_p = _make_cfg("all_keep", mcts_all_dir, ab_all_dir, 6, 10, 1.0, 1.0)
+            cfg_all = load_build_config(cfg_all_p)
+            dry_all = run_build(cfg_all, dry_run=True)
+            real_all = run_build(cfg_all, dry_run=False)
+            self.assertEqual(dry_all["mcts"]["blended_mean_wld"], real_all["mcts"]["blended_mean_wld"])
+            self.assertEqual(dry_all["ab"]["blended_mean_wld"], real_all["ab"]["blended_mean_wld"])
+            emitted_all = _read_emitted_wld_by_key(root / "out_all_keep")
+            self.assertEqual(len(emitted_all), 16)
+            expected_all = {**mcts_expected_wld_by_key, **ab_expected_wld_by_key}
+            for k, exp_wld in expected_all.items():
+                self.assertIn(k, emitted_all)
+                for c in range(3):
+                    self.assertAlmostEqual(emitted_all[k][c], exp_wld[c], places=4)
+
+            # 2) Deferred shaping drop (keep_prob=0.0 on 6 MCTS + 10 AB) vs Fast path (keep_prob=1.0 on 4 MCTS + 8 AB)
+            cfg_defer_p = _make_cfg("defer_drop", mcts_all_dir, ab_all_dir, 4, 8, 0.0, 0.0)
+            cfg_fast_p = _make_cfg("fast_nodraw", mcts_nodraw_dir, ab_nodraw_dir, 4, 8, 1.0, 1.0)
+            mf_defer = run_build(load_build_config(cfg_defer_p), dry_run=False)
+            mf_fast = run_build(load_build_config(cfg_fast_p), dry_run=False)
+            self.assertEqual(mf_defer["phase2a_mcts"]["dropped_draw_shaping_rows"], 2)
+            self.assertEqual(mf_defer["phase2b_ab"]["dropped_draw_shaping_rows"], 2)
+            self.assertEqual(mf_defer["mcts"]["blended_mean_wld"], mf_fast["mcts"]["blended_mean_wld"])
+            self.assertEqual(mf_defer["ab"]["blended_mean_wld"], mf_fast["ab"]["blended_mean_wld"])
+            emitted_defer = _read_emitted_wld_by_key(root / "out_defer_drop")
+            emitted_fast = _read_emitted_wld_by_key(root / "out_fast_nodraw")
+            self.assertEqual(set(emitted_defer.keys()), set(emitted_fast.keys()))
+            self.assertEqual(len(emitted_defer), 12)
+            for k in emitted_fast:
+                for c in range(3):
+                    self.assertAlmostEqual(emitted_defer[k][c], emitted_fast[k][c], places=6)
+
+            # 3) Verify BOTH dataset_profile provenance AND real build_model_lineage() forward new fields
+            prov = extract_manifest_provenance(mf_defer)
+            self.assertAlmostEqual(prov["mcts_td0_weight"], 0.20, places=6)
+            self.assertAlmostEqual(prov["ab_td0_weight"], 0.20, places=6)
+            dummy_model = root / "dummy.bin.lz4"
+            dummy_model.write_bytes(b"fake-weight")
+            lineage = build_model_lineage(
+                model_path=dummy_model,
+                dataset_dir=root / "out_defer_drop",
+                model_label="td0_test",
+            )
+            tr = lineage["dataset"]["transforms"]
+            self.assertAlmostEqual(tr["mcts_td0_weight"], 0.20, places=6)
+            self.assertAlmostEqual(tr["ab_td0_weight"], 0.20, places=6)
+            self.assertAlmostEqual(tr["mcts_draw_keep_prob"], 0.0, places=6)
+            self.assertAlmostEqual(tr["ab_draw_keep_prob"], 0.0, places=6)
+
+            # 4) Invalid weights must fail closed
+            for bad_field, bad_val in (("mcts_td0_weight", 1.5), ("ab_td0_weight", -0.1), ("mcts_td0_weight", True)):
+                bad_cfg = load_build_config(cfg_all_p)
+                setattr(bad_cfg, bad_field, bad_val)
+                with self.assertRaises(ValueError):
+                    validate_build_config(bad_cfg)
+
+    def test_reusable_dataset_legacy_manifest_td0_defaults_compat(self) -> None:
+        """PR #42 P1-01 regression: legacy manifests lacking td0 keys reuse cleanly when expected=0.0, fail when expected>0 or manifest=None."""
+        from dataclasses import asdict
+        from datagen.build_dataset import DatasetBuildConfig
+        from scripts.run_experiment import _verify_reusable_dataset
+
+        with tempfile.TemporaryDirectory() as td:
+            ds_dir = Path(td) / "ds_legacy"
+            ds_dir.mkdir()
+            dummy_shard = ds_dir / "legacy_0000.npz"
+            dummy_shard.write_bytes(b"dummy-shard")
+            base_cfg = asdict(
+                DatasetBuildConfig(
+                    output_dir=str(ds_dir),
+                    teacher_sources=[],
+                    raw_mcts_sources=[],
+                    raw_ab_sources=[],
+                )
+            )
+            legacy_cfg = dict(base_cfg)
+            legacy_cfg.pop("mcts_td0_weight", None)
+            legacy_cfg.pop("ab_td0_weight", None)
+            (ds_dir / "manifest.json").write_text(
+                json.dumps(
                     {
-                        "output_dir": str(out_dir),
-                        "shard_prefix": "td0test",
-                        "shard_size": 100,
-                        "num_buckets": 2,
-                        "seed": 42,
-                        "total_rows": 8,
-                        "mcts_rows": 4,
-                        "ab_rows": 4,
-                        "ply_lt55_frac": 1.0,
-                        "ply_ge55_frac": 0.0,
-                        "kd_alpha": 0.75,
-                        "mcts_draw_keep_prob": 0.50,
-                        "ab_draw_keep_prob": 0.50,
-                        "mcts_td0_weight": 0.20,
-                        "ab_td0_weight": 0.20,
-                        "ab_bd_policy": "strict_empty",
-                        "ab_draw_cap_policy": "drop_all",
-                        "mcts_parity_policy": "drop_invalid",
-                        "min_ab_record_version": 2,
-                        "auto_profile": False,
-                        "workers": 1,
-                        "overwrite": True,
-                        "teacher_sources": [{"name": "t0", "src_dir": str(tea_dir), "mode": "evalraw_npz"}],
-                        "raw_mcts_sources": [{"name": "m0", "src_dir": str(mcts_dir)}],
-                        "raw_ab_sources": [{"name": "a0", "src_dir": str(ab_dir), "default_version": 2}],
+                        "build_id": "legacy_bid_1",
+                        "total_written": 100,
+                        "audit_pass": True,
+                        "config": legacy_cfg,
                     }
                 ),
                 encoding="utf-8",
             )
-            cfg = load_build_config(cfg_p)
-            manifest = run_build(cfg)
-            # MCTS: wld_search = 0.75*[0.4,0.4,0.2] + 0.25*[0.2,0.2,0.6] = [0.35,0.35,0.30]
-            # with mcts_td0_weight=0.20 and td0=[1,0,0]:
-            # blended = 0.80*[0.35,0.35,0.30] + 0.20*[1,0,0] = [0.48, 0.28, 0.24]
-            self.assertAlmostEqual(manifest["mcts"]["blended_mean_wld"][0], 0.48, places=4)
-            self.assertAlmostEqual(manifest["mcts"]["blended_mean_wld"][1], 0.28, places=4)
-            self.assertAlmostEqual(manifest["mcts"]["blended_mean_wld"][2], 0.24, places=4)
-            # AB: sc=0 -> WinrateModel=[0.5,0.5,0.0]; ab_value_to_wld uses t=(ply-op)/(n_mv-op-1) in {0, 1/3, 2/3, 1}
-            # with lam = 0.75*(1-t) in {0.75, 0.50, 0.25, 0.00} on alternating [L, W, L, W]:
-            # aw_w = [0.375, 0.75, 0.125, 1.0] -> mean aw = [0.5625, 0.4375, 0.0],
-            # wld_search = 0.75*[0.4,0.4,0.2] + 0.25*[0.5625,0.4375,0.0] = [0.440625, 0.409375, 0.15]
-            # with ab_td0_weight=0.20 and mean outcome=[0.5,0.5,0.0]:
-            # blended = 0.80*[0.440625,0.409375,0.15] + 0.20*[0.5,0.5,0.0] = [0.4525, 0.4275, 0.12]
-            self.assertAlmostEqual(manifest["ab"]["blended_mean_wld"][0], 0.4525, places=4)
-            self.assertAlmostEqual(manifest["ab"]["blended_mean_wld"][1], 0.4275, places=4)
-            self.assertAlmostEqual(manifest["ab"]["blended_mean_wld"][2], 0.12, places=4)
-            # Also verify lineage & profile provenance forward both td0 weights
-            from datagen.dataset_profile import extract_manifest_provenance
-            prov = extract_manifest_provenance(manifest)
-            self.assertAlmostEqual(prov["mcts_td0_weight"], 0.20, places=6)
-            self.assertAlmostEqual(prov["ab_td0_weight"], 0.20, places=6)
+            (ds_dir / "audit.json").write_text(
+                json.dumps(
+                    {
+                        "build_id": "legacy_bid_1",
+                        "total_rows": 100,
+                        "pass": True,
+                        "shard_sha256s": {"legacy_0000.npz": "0" * 64},
+                        "invariants": {"non_standard_parity_rows": 0},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # 1) Reuse succeeds when expected config has default 0.0 TD0 weights
+            _verify_reusable_dataset(ds_dir, expected_cfg=base_cfg, verify_hashes=False)
 
-            # Invalid weights must fail closed
-            for bad_field, bad_val in (("mcts_td0_weight", 1.5), ("ab_td0_weight", -0.1), ("mcts_td0_weight", True)):
-                bad_cfg = load_build_config(cfg_p)
-                setattr(bad_cfg, bad_field, bad_val)
-                with self.assertRaises(ValueError):
-                    validate_build_config(bad_cfg)
+            # 2) Reuse MUST fail when expected config requests non-zero TD0 weight
+            for field in ("mcts_td0_weight", "ab_td0_weight"):
+                exp_nonzero = dict(base_cfg)
+                exp_nonzero[field] = 0.20
+                with self.assertRaisesRegex(RuntimeError, field):
+                    _verify_reusable_dataset(ds_dir, expected_cfg=exp_nonzero, verify_hashes=False)
+
+            # 3) Explicit null in manifest must NOT be masked as legacy 0.0
+            null_cfg = dict(base_cfg)
+            null_cfg["mcts_td0_weight"] = None
+            (ds_dir / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "build_id": "legacy_bid_1",
+                        "total_written": 100,
+                        "audit_pass": True,
+                        "config": null_cfg,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "mcts_td0_weight"):
+                _verify_reusable_dataset(ds_dir, expected_cfg=base_cfg, verify_hashes=False)
 
 
 if __name__ == "__main__":
