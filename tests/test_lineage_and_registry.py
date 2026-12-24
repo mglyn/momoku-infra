@@ -349,6 +349,98 @@ class TestDataRegistryAndLineage(unittest.TestCase):
         self.assertEqual(opts.get("FutilityMaxDepth"), 0)
         self.assertEqual(len(mc.WHITEBOX_UCI_OPTIONS), 6)
 
+    def test_measured_stats_validation_and_draw_reporting(self):
+        reg = lineage.load_registry(lineage.DEFAULT_REGISTRY_PATH)
+        for pid in ("MCTS-v3-gold", "MCTS-v5-tight", "AB-v4-wide-50k"):
+            ms = reg["pools"][pid].get("measured_stats")
+            self.assertIsInstance(ms, dict, f"{pid} must carry measured_stats")
+        self.assertAlmostEqual(reg["pools"]["MCTS-v3-gold"]["measured_stats"]["legal_mean_d"], 0.4951, places=4)
+        self.assertAlmostEqual(reg["pools"]["MCTS-v5-tight"]["measured_stats"]["legal_mean_d"], 0.4161, places=4)
+        self.assertAlmostEqual(reg["pools"]["AB-v4-wide-50k"]["measured_stats"]["row_draw_game_frac"], 0.3213, places=4)
+        self.assertIn("D=49.5%", lineage._format_pool_draw_summary(reg["pools"]["MCTS-v3-gold"]))
+        self.assertIn("rD=32.1%", lineage._format_pool_draw_summary(reg["pools"]["AB-v4-wide-50k"]))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_yaml = (
+                "schema_version: 1\n"
+                "pools:\n"
+                "  P1:\n"
+                "    kind: mcts\n"
+                "    status: active\n"
+                "    mainline: true\n"
+                "    created_date: '2026-12-24'\n"
+                "    generator: katago\n"
+                "    nodes_or_visits: 400v\n"
+                "    opening_book: gold100k\n"
+                "    draw_policy: cap110\n"
+                "    format_version: 1\n"
+                "    defect_reason: ''\n"
+            )
+            # Out-of-range legal_mean_d > 1.0 must fail closed
+            bad_range = root / "bad_range.yaml"
+            bad_range.write_text(base_yaml + "    measured_stats:\n      legal_mean_d: 1.5\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "measured_stats.legal_mean_d"):
+                lineage.load_registry(bad_range)
+
+            # Unknown measured_stats key must fail closed
+            bad_key = root / "bad_key.yaml"
+            bad_key.write_text(base_yaml + "    measured_stats:\n      bogus_metric: 0.2\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unknown key"):
+                lineage.load_registry(bad_key)
+
+            # Boolean in numeric field must fail closed
+            bad_bool = root / "bad_bool.yaml"
+            bad_bool.write_text(base_yaml + "    measured_stats:\n      legal_mean_d: true\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "measured_stats.legal_mean_d"):
+                lineage.load_registry(bad_bool)
+
+            # Half-level WLD breakdown propagates into model_lineage.json and format_lineage_trace
+            ds_dir = root / "ds_half"
+            ds_dir.mkdir()
+            (ds_dir / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "build_id": "20261224T090000Z_abc12345",
+                        "total_written": 1000,
+                        "mean_wld": [0.35, 0.31, 0.34],
+                        "mcts": {
+                            "unique_boards": 450,
+                            "per_source_kept": {"gold": 500},
+                            "raw_mean_wld": [0.25, 0.25, 0.50],
+                            "blended_mean_wld": [0.30, 0.28, 0.42],
+                        },
+                        "ab": {
+                            "unique_boards": 480,
+                            "per_source_kept": {"ab4": 500},
+                            "raw_mean_wld": [0.45, 0.35, 0.20],
+                            "blended_mean_wld": [0.40, 0.34, 0.26],
+                        },
+                        "config": {"kd_alpha": 0.75},
+                        "pool_lineage": lineage.validate_sources_against_registry(
+                            mcts_sources=[{"name": "gold", "pool_id": "MCTS-v3-gold"}],
+                            ab_sources=[{"name": "ab4", "pool_id": "AB-v4-wide-50k"}],
+                            registry=reg,
+                        ),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (ds_dir / "audit.json").write_text(
+                json.dumps({"build_id": "20261224T090000Z_abc12345", "pass": True, "total_rows": 1000}),
+                encoding="utf-8",
+            )
+            model_p = root / "m.bin.lz4"
+            model_p.write_bytes(b"fake")
+            card = lineage.build_model_lineage(model_path=model_p, dataset_dir=ds_dir, model_label="half_test")
+            self.assertEqual(card["dataset"]["mcts_raw_mean_wld"], [0.25, 0.25, 0.5])
+            self.assertEqual(card["dataset"]["mcts_blended_mean_wld"], [0.3, 0.28, 0.42])
+            self.assertEqual(card["dataset"]["ab_blended_mean_wld"], [0.4, 0.34, 0.26])
+            self.assertEqual(card["dataset"]["mcts_sources"][0]["measured_stats"]["legal_mean_d"], 0.4951)
+            trace = lineage.format_lineage_trace(card)
+            self.assertIn("half_wld:", trace)
+            self.assertIn("mcts_blend=[0.3, 0.28, 0.42]", trace)
+
 
 if __name__ == "__main__":
     unittest.main()

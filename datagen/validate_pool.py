@@ -48,6 +48,12 @@ PACKED_BYTES = (HW + 7) // 8
 WLD_BOUNDS_EPS = 1e-4
 WLD_SUM_TOL = 2e-3
 VALID_KINDS = ("mcts", "teacher", "dataset", "ab")
+_PLY_BANDS = (
+    ("0-15", 0, 15),
+    ("16-35", 16, 35),
+    ("36-54", 36, 54),
+    ("55+", 55, HW),
+)
 
 _EVAL_RE = re.compile(r"^info eval cp (-?\d+) wdl (\d+) (\d+) (\d+) nnue (\d+)")
 _UCI_ERR_RE = re.compile(r"(duplicate|illegal|invalid|unknown move|failed|error)", re.IGNORECASE)
@@ -263,6 +269,7 @@ def _run_momoku_crosscheck(
         pol_top1_agree = None
         pol_top5_overlap = None
 
+    pool_d_vals = [s["d"] for s in samples if s.get("d") is not None]
     return {
         "samples": n,
         "nnue_active_frac": round(min(eval_nnue_ok, pol_nnue_ok) / n, 6),
@@ -274,6 +281,7 @@ def _run_momoku_crosscheck(
         "policy_top1_in_momoku_top5": round(pol_top5_overlap, 5) if pol_top5_overlap is not None else None,
         "pool_mean_abs_v": round(float(np.abs(pool_v).mean()), 5),
         "momoku_mean_abs_v": round(float(np.abs(mv_arr).mean()), 5),
+        "pool_mean_d": round(float(np.mean(pool_d_vals)), 5) if pool_d_vals else None,
         "momoku_mean_d": round(float(np.mean(mom_d)), 5),
     }
 
@@ -307,6 +315,25 @@ def _validate_npz_pool(
     early_invalid_parity_rows = 0
     parity_diff_hist: dict[int, int] = {}
 
+    # Draw & sharpness telemetry split by legal-parity vs dropped-parity rows
+    legal_val_rows = 0
+    legal_wld_sum = np.zeros(3, dtype=np.float64)
+    legal_abs_v_sum = 0.0
+    legal_soft_draw_rows = 0
+    legal_near_mate_rows = 0
+    legal_ply_sum = 0
+    legal_td0_rows = 0
+    legal_td0_d_sum = 0.0
+    legal_band_rows = {b[0]: 0 for b in _PLY_BANDS}
+    legal_band_d_sum = {b[0]: 0.0 for b in _PLY_BANDS}
+    legal_band_abs_v_sum = {b[0]: 0.0 for b in _PLY_BANDS}
+    legal_band_soft_d = {b[0]: 0 for b in _PLY_BANDS}
+    dropped_val_rows = 0
+    dropped_d_sum = 0.0
+    dropped_abs_v_sum = 0.0
+    dropped_ply_sum = 0
+    wld_source = "teacher" if kind == "teacher" else "td0"
+
     reservoir: list[dict[str, Any]] = []
     eligible_seen = 0
 
@@ -334,7 +361,14 @@ def _validate_npz_pool(
                 gt = z["globalTargetsNC"].astype(np.float32, copy=False)
                 if gt.ndim != 2 or gt.shape[0] != n or gt.shape[1] < 3:
                     raise ValueError(f"Shard {fp} globalTargetsNC shape {gt.shape} incompatible with N={n}")
-                wld = gt[:, 16:19] if gt.shape[1] >= 19 else gt[:, 0:3]
+                has_td4 = gt.shape[1] >= 19
+                if has_td4:
+                    wld = gt[:, 16:19]
+                    td0_wld = gt[:, 0:3]
+                    wld_source = "td4"
+                else:
+                    wld = gt[:, 0:3]
+                    td0_wld = None
                 pt_raw = z["policyTargetsNCMove"]
                 if pt_raw.ndim != 3 or pt_raw.shape[0] != n or pt_raw.shape[1] < 1 or pt_raw.shape[2] < HW:
                     raise ValueError(f"Shard {fp} policyTargetsNCMove shape {pt_raw.shape} incompatible with N={n}")
@@ -349,6 +383,7 @@ def _validate_npz_pool(
                 if wld_k not in keys or "teacher_pol" not in keys:
                     raise ValueError(f"Teacher shard {fp} missing {wld_k} or teacher_pol")
                 wld = z[wld_k].astype(np.float32, copy=False)
+                td0_wld = None
                 pt_raw = z["teacher_pol"]
                 if wld.ndim != 2 or wld.shape != (n, 3):
                     raise ValueError(f"Teacher shard {fp} {wld_k} shape {wld.shape} != ({n}, 3)")
@@ -405,10 +440,56 @@ def _validate_npz_pool(
                 top1_on_occ_rows += int(occ[pol_ok][np.arange(int(pol_ok.sum())), t1].sum())
 
             v = wld[:, 0] - wld[:, 1]
+            abs_v = np.abs(v)
+            d_col = wld[:, 2]
             early_m = (ply >= 1) & (ply <= 6)
             early_rows += int(early_m.sum())
             early_invalid_parity_rows += int((early_m & bad_par).sum())
-            early_near_mate_rows += int((early_m & wld_ok & (np.abs(v) > 0.95)).sum())
+            early_near_mate_rows += int((early_m & wld_ok & (abs_v > 0.95)).sum())
+
+            legal_val_m = (~bad_par) & (~ov) & wld_ok
+            n_lv = int(legal_val_m.sum())
+            if n_lv > 0:
+                lv_wld = wld[legal_val_m].astype(np.float64, copy=False)
+                lv_abs_v = abs_v[legal_val_m].astype(np.float64, copy=False)
+                lv_d = d_col[legal_val_m].astype(np.float64, copy=False)
+                lv_ply = ply[legal_val_m]
+                lv_soft = (lv_d >= 0.60) & (lv_abs_v < 0.20)
+                legal_val_rows += n_lv
+                legal_wld_sum += lv_wld.sum(axis=0)
+                legal_abs_v_sum += float(lv_abs_v.sum())
+                legal_soft_draw_rows += int(lv_soft.sum())
+                legal_near_mate_rows += int((lv_abs_v >= 0.985).sum())
+                legal_ply_sum += int(lv_ply.sum())
+                if td0_wld is not None:
+                    td0_sub = td0_wld[legal_val_m]
+                    td0_ok = (
+                        np.isfinite(td0_sub).all(axis=1)
+                        & (td0_sub.min(axis=1) >= -WLD_BOUNDS_EPS)
+                        & (td0_sub.max(axis=1) <= 1.0 + WLD_BOUNDS_EPS)
+                        & (np.abs(td0_sub.sum(axis=1) - 1.0) <= WLD_SUM_TOL)
+                    )
+                    n_td0 = int(td0_ok.sum())
+                    if n_td0 > 0:
+                        legal_td0_rows += n_td0
+                        legal_td0_d_sum += float(td0_sub[td0_ok, 2].astype(np.float64, copy=False).sum())
+                for b_name, lo, hi in _PLY_BANDS:
+                    bm = (lv_ply >= lo) & (lv_ply <= hi)
+                    bc = int(bm.sum())
+                    if bc > 0:
+                        legal_band_rows[b_name] += bc
+                        legal_band_d_sum[b_name] += float(lv_d[bm].sum())
+                        legal_band_abs_v_sum[b_name] += float(lv_abs_v[bm].sum())
+                        legal_band_soft_d[b_name] += int(lv_soft[bm].sum())
+
+            dropped_val_m = bad_par & (~ov) & wld_ok
+            n_dv = int(dropped_val_m.sum())
+            if n_dv > 0:
+                dropped_val_rows += n_dv
+                dropped_d_sum += float(d_col[dropped_val_m].astype(np.float64, copy=False).sum())
+                dropped_abs_v_sum += float(abs_v[dropped_val_m].astype(np.float64, copy=False).sum())
+                dropped_ply_sum += int(ply[dropped_val_m].sum())
+
             total_rows += n
 
             if momoku_samples > 0:
@@ -431,15 +512,53 @@ def _validate_npz_pool(
                     reservoir[slot] = {
                         "moves": moves,
                         "v": float(v[ci]),
+                        "d": float(d_col[ci]),
                         "top1_mv": f"{tx},{ty}",
                     }
 
     samples = [s for s in reservoir if s]
+    legal_ply_bands: dict[str, dict[str, Any]] = {}
+    for b_name, _, _ in _PLY_BANDS:
+        bc = legal_band_rows[b_name]
+        if bc > 0:
+            legal_ply_bands[b_name] = {
+                "rows": bc,
+                "frac": round(bc / max(legal_val_rows, 1), 5),
+                "mean_d": round(legal_band_d_sum[b_name] / bc, 5),
+                "mean_abs_v": round(legal_band_abs_v_sum[b_name] / bc, 5),
+                "soft_draw_frac": round(legal_band_soft_d[b_name] / bc, 5),
+            }
+        else:
+            legal_ply_bands[b_name] = {
+                "rows": 0,
+                "frac": 0.0,
+                "mean_d": None,
+                "mean_abs_v": None,
+                "soft_draw_frac": None,
+            }
+
     stats = {
         "kind": kind,
+        "wld_source": wld_source,
         "shards_discovered": len(files),
         "shards_scanned": len(selected),
         "total_rows": total_rows,
+        "legal_rows": legal_val_rows,
+        "legal_frac": round(legal_val_rows / max(total_rows, 1), 6),
+        "legal_mean_wld": (
+            [round(float(x / legal_val_rows), 5) for x in legal_wld_sum] if legal_val_rows > 0 else None
+        ),
+        "legal_mean_d": round(float(legal_wld_sum[2] / legal_val_rows), 5) if legal_val_rows > 0 else None,
+        "legal_td0_mean_d": round(legal_td0_d_sum / legal_td0_rows, 5) if legal_td0_rows > 0 else None,
+        "legal_mean_abs_v": round(legal_abs_v_sum / legal_val_rows, 5) if legal_val_rows > 0 else None,
+        "legal_soft_draw_frac": round(legal_soft_draw_rows / legal_val_rows, 5) if legal_val_rows > 0 else None,
+        "legal_near_mate_frac": round(legal_near_mate_rows / legal_val_rows, 5) if legal_val_rows > 0 else None,
+        "legal_mean_ply": round(legal_ply_sum / legal_val_rows, 2) if legal_val_rows > 0 else None,
+        "legal_ply_bands": legal_ply_bands,
+        "dropped_parity_val_rows": dropped_val_rows,
+        "dropped_parity_mean_d": round(dropped_d_sum / dropped_val_rows, 5) if dropped_val_rows > 0 else None,
+        "dropped_parity_mean_abs_v": round(dropped_abs_v_sum / dropped_val_rows, 5) if dropped_val_rows > 0 else None,
+        "dropped_parity_mean_ply": round(dropped_ply_sum / dropped_val_rows, 2) if dropped_val_rows > 0 else None,
         "invalid_stone_parity_rows": invalid_parity_rows,
         "invalid_stone_parity_frac": round(invalid_parity_rows / max(total_rows, 1), 6),
         "odd_stone_rows": odd_rows,
@@ -474,6 +593,7 @@ def _validate_ab_pool(
     rng = np.random.default_rng(seed)
 
     total_games = 0
+    valid_games = 0
     total_rows = 0
     bad_schema_games = 0
     bad_version_games = 0
@@ -481,6 +601,12 @@ def _validate_ab_pool(
     terminal_five_rows = 0
     early_rows = 0
     early_near_mate_rows = 0
+    draw_games = 0
+    row_draw_game_rows = 0
+    ply_sum = 0
+    end_reason_hist: dict[str, int] = {"five": 0, "draw_score": 0, "draw_cap": 0, "full": 0, "other": 0}
+    ab_band_rows = {b[0]: 0 for b in _PLY_BANDS}
+    ab_band_draw_rows = {b[0]: 0 for b in _PLY_BANDS}
     reservoir: list[dict[str, Any]] = []
     eligible_seen = 0
 
@@ -563,12 +689,31 @@ def _validate_ab_pool(
                     if _has_five_single(target_set):
                         already_terminal = True
 
+                valid_games += 1
+                is_draw_game = (w == "D")
+                if is_draw_game:
+                    draw_games += 1
+                end_str = str(g.get("end") or "")
+                if end_str in end_reason_hist:
+                    end_reason_hist[end_str] += 1
+                else:
+                    end_reason_hist["other"] += 1
+
                 total_rows += len(scs)
+                if is_draw_game:
+                    row_draw_game_rows += len(scs)
                 bds = g.get("bd") or [""] * len(scs)
                 pts = g.get("pt") or [0] * len(scs)
                 dps = g.get("dp") or [0] * len(scs)
                 for step, sc in enumerate(scs):
                     ply = op + step
+                    ply_sum += ply
+                    for b_name, lo, hi in _PLY_BANDS:
+                        if lo <= ply <= hi:
+                            ab_band_rows[b_name] += 1
+                            if is_draw_game:
+                                ab_band_draw_rows[b_name] += 1
+                            break
                     if step > 0:
                         prev = ply - 1
                         prev_set = b_set if (prev & 1) == 0 else w_set
@@ -607,12 +752,26 @@ def _validate_ab_pool(
                         }
 
     samples = [s for s in reservoir if s]
+    ab_ply_bands: dict[str, dict[str, Any]] = {}
+    for b_name, _, _ in _PLY_BANDS:
+        bc = ab_band_rows[b_name]
+        ab_ply_bands[b_name] = {
+            "rows": bc,
+            "frac": round(bc / max(total_rows, 1), 5) if total_rows > 0 else 0.0,
+            "row_draw_game_frac": round(ab_band_draw_rows[b_name] / bc, 5) if bc > 0 else None,
+        }
     stats = {
         "kind": "ab",
         "shards_discovered": len(files),
         "shards_scanned": len(selected),
         "total_games": total_games,
+        "valid_games": valid_games,
         "total_rows": total_rows,
+        "end_reason_hist": end_reason_hist,
+        "game_draw_frac": round(draw_games / valid_games, 5) if valid_games > 0 else None,
+        "row_draw_game_frac": round(row_draw_game_rows / total_rows, 5) if total_rows > 0 else None,
+        "legal_mean_ply": round(ply_sum / total_rows, 2) if total_rows > 0 else None,
+        "legal_ply_bands": ab_ply_bands,
         "bad_schema_games": bad_schema_games,
         "bad_version_games": bad_version_games,
         "overlap_rows": overlap_games,
@@ -635,6 +794,8 @@ def validate_pool(
     max_shards: int = 0,
     max_invalid_parity_frac: float = 0.0,
     max_early_near_mate_frac: float = 0.25,
+    max_legal_mean_d: float | None = None,
+    max_legal_soft_draw_frac: float | None = None,
     allow_terminal_five: bool = False,
     min_ab_record_version: int = 2,
     engine_path: str | Path | None = None,
@@ -647,6 +808,15 @@ def validate_pool(
 ) -> dict[str, Any]:
     if kind not in VALID_KINDS:
         raise ValueError(f"Unsupported pool kind {kind!r}; expected one of {VALID_KINDS}")
+    for opt_name, opt_val in (
+        ("max_legal_mean_d", max_legal_mean_d),
+        ("max_legal_soft_draw_frac", max_legal_soft_draw_frac),
+    ):
+        if opt_val is not None:
+            if isinstance(opt_val, bool) or not isinstance(opt_val, (int, float)) or not math.isfinite(float(opt_val)):
+                raise ValueError(f"{opt_name} must be a finite number in [0, 1], got {opt_val!r}")
+            if not (0.0 <= float(opt_val) <= 1.0):
+                raise ValueError(f"{opt_name} must be in [0, 1], got {opt_val!r}")
     t0 = time.time()
     root = Path(pool_dir).resolve()
     use_momoku = bool(engine_path and weight_path)
@@ -713,6 +883,29 @@ def validate_pool(
             f"(n={stats['early_ply_1_6_rows']}; likely unbalanced/handicap opening corruption)"
         )
 
+    if max_legal_mean_d is not None:
+        if kind == "ab":
+            ab_rd = stats.get("row_draw_game_frac")
+            if ab_rd is not None and float(ab_rd) > float(max_legal_mean_d):
+                violations.append(
+                    f"AB row_draw_game_frac {float(ab_rd):.2%} exceeds max_legal_mean_d {float(max_legal_mean_d):.2%}"
+                )
+        else:
+            leg_d = stats.get("legal_mean_d")
+            if leg_d is not None and float(leg_d) > float(max_legal_mean_d):
+                violations.append(
+                    f"Legal-parity mean draw rate ({stats.get('wld_source', 'wld')}) {float(leg_d):.2%} "
+                    f"exceeds max_legal_mean_d {float(max_legal_mean_d):.2%}"
+                )
+
+    if max_legal_soft_draw_frac is not None and kind != "ab":
+        leg_sd = stats.get("legal_soft_draw_frac")
+        if leg_sd is not None and float(leg_sd) > float(max_legal_soft_draw_frac):
+            violations.append(
+                f"Legal-parity soft_draw_frac {float(leg_sd):.2%} exceeds max_legal_soft_draw_frac "
+                f"{float(max_legal_soft_draw_frac):.2%}"
+            )
+
     momoku_res: dict[str, Any] | None = None
     if use_momoku:
         assert engine_path is not None and weight_path is not None
@@ -770,6 +963,18 @@ def main(argv: list[str] | None = None) -> int:
         default=0.25,
         help="Maximum tolerated ply 1-6 near-mate (|W-L|>0.95) fraction (default 0.25)",
     )
+    ap.add_argument(
+        "--max-legal-mean-d",
+        type=float,
+        default=None,
+        help="Optional fail-closed cap on legal-parity mean_d (NPZ) or row_draw_game_frac (AB)",
+    )
+    ap.add_argument(
+        "--max-legal-soft-draw-frac",
+        type=float,
+        default=None,
+        help="Optional fail-closed cap on legal-parity soft_draw_frac (D>=0.60 & |W-L|<0.20, NPZ only)",
+    )
     ap.add_argument("--allow-terminal-five", action="store_true", default=False)
     ap.add_argument("--min-ab-record-version", type=int, default=2)
     ap.add_argument("--engine", default=None, help="Optional Momoku binary for official-NNUE cross-check")
@@ -788,6 +993,8 @@ def main(argv: list[str] | None = None) -> int:
         max_shards=args.max_shards,
         max_invalid_parity_frac=args.max_invalid_parity_frac,
         max_early_near_mate_frac=args.max_early_near_mate,
+        max_legal_mean_d=args.max_legal_mean_d,
+        max_legal_soft_draw_frac=args.max_legal_soft_draw_frac,
         allow_terminal_five=args.allow_terminal_five,
         min_ab_record_version=args.min_ab_record_version,
         engine_path=args.engine,

@@ -58,7 +58,21 @@ pools:
     draw_policy: "maxMovesPerGame=110, earlyDrawThreshold=0.85, earlyDrawConsecTurns=4, earlyDrawProbSelfplay=0.92"
     format_version: 1
     rows_raw: 7822582
-    notes: "Primary mainline MCTS pool with wide 100k Gold Superset openings and tight draw control (rows_raw=7,822,582 is the historical registered teacher-paired count; full on-disk NPZ scan covers 7,830,622 raw rows). NOTE: Full-pool parity audit (7,830,622 NPZ rows) shows 15.82% (1,238,862) have illegal 2-stone handicap parity (own-opp not in {0,-1}, D=0.0238, |v|=0.9699) because KataGomo ignored PL[W] on AB/AW startPoses; build_dataset.py MUST filter via mcts_parity_policy=drop_invalid and mcts_max_ply=95. The remaining 84.18% (6,591,760) legal rows carry high draw density (D=0.5386, |v|=0.4220, mean_ply=40.8)."
+    measured_stats:
+      wld_source: "td4"
+      audit_scope: "full_pool_td0_and_25pct_td4_scan"
+      legal_frac: 0.84179
+      legal_mean_d: 0.4951
+      legal_td0_mean_d: 0.5386
+      legal_mean_abs_v: 0.3791
+      legal_soft_draw_frac: 0.3718
+      legal_mean_ply: 40.8
+      ply_bands_mean_d:
+        "0-15": 0.3524
+        "16-35": 0.4178
+        "36-54": 0.5176
+        "55+": 0.7288
+    notes: "Primary mainline MCTS pool with wide 100k Gold Superset openings and tight draw control (rows_raw=7,822,582 is the historical registered teacher-paired count; full on-disk NPZ scan covers 7,830,622 raw rows). NOTE: Full-pool parity audit (7,830,622 NPZ rows) shows 15.82% (1,238,862) have illegal 2-stone handicap parity (own-opp not in {0,-1}, D=0.0238, |v|=0.9699) because KataGomo ignored PL[W] on AB/AW startPoses; build_dataset.py MUST filter via mcts_parity_policy=drop_invalid and mcts_max_ply=95. The remaining 84.18% (6,591,760) legal rows carry high draw density (td4 D=0.4951 / td0 D=0.5386, ply 55+ td4 D=0.7288, mean_ply=40.8)."
     defect_reason: ""
 
   MCTS-v4-loose:
@@ -90,7 +104,21 @@ pools:
     draw_policy: "maxMovesPerGame=110, earlyDrawThreshold=0.85, earlyDrawConsecTurns=4, earlyDrawProbSelfplay=0.92"
     format_version: 1
     rows_raw: 2241537
-    notes: "Three shifts (w1 986k, w2 981k, w3 274k) with bit-identical config parameters to MCTS-v3-gold. NOTE: Full-pool parity audit (2,241,537 NPZ rows) shows 18.46% (413,782) have illegal 2-stone handicap parity (D=0.0107, |v|=0.9824); build_dataset.py MUST filter via mcts_parity_policy=drop_invalid (retaining 1,827,755 legal rows with D=0.4189, |v|=0.4971, mean_ply=30.9)."
+    measured_stats:
+      wld_source: "td4"
+      audit_scope: "full_pool_td0_and_25pct_td4_scan"
+      legal_frac: 0.8154
+      legal_mean_d: 0.4161
+      legal_td0_mean_d: 0.4189
+      legal_mean_abs_v: 0.4405
+      legal_soft_draw_frac: 0.2648
+      legal_mean_ply: 30.9
+      ply_bands_mean_d:
+        "0-15": 0.3502
+        "16-35": 0.4095
+        "36-54": 0.4535
+        "55+": 0.5020
+    notes: "Three shifts (w1 986k, w2 981k, w3 274k) with bit-identical config parameters to MCTS-v3-gold. NOTE: Full-pool parity audit (2,241,537 NPZ rows) shows 18.46% (413,782) have illegal 2-stone handicap parity (D=0.0107, |v|=0.9824); build_dataset.py MUST filter via mcts_parity_policy=drop_invalid (retaining 1,827,755 legal rows with td4 D=0.4161 / td0 D=0.4189, mean_ply=30.9)."
     defect_reason: ""
 
   # ==================== Alpha-Beta Raw Pools (Momoku) ====================
@@ -211,6 +239,16 @@ pools:
     draw_policy: "draw_min_ply=65, draw_consec=6, draw_max_cp=25, draw_max_ply=95"
     format_version: 2
     rows_raw: 15291874
+    measured_stats:
+      wld_source: "ab_game"
+      audit_scope: "sampled_96_of_1536_shards"
+      legal_frac: 1.0
+      game_five_frac: 0.7819
+      game_draw_score_frac: 0.1634
+      game_draw_cap_frac: 0.0546
+      game_draw_frac: 0.2180
+      row_draw_game_frac: 0.3213
+      legal_mean_ply: 36.5
     notes: "Clean wide-opening modern AB mainline (290,737 games, 1,536 shards, 0 errors; 78.19% five, 16.34% draw_score, 5.46% draw_cap, 0.00% bd='?', ply<=15 geometry 49.7% center / 33.5% mid / 16.8% edge)."
     defect_reason: ""
 

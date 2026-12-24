@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import subprocess
 import sys
 from datetime import date, datetime, timezone
@@ -47,6 +48,88 @@ REQUIRED_TEXT_FIELDS = (
     "opening_book",
     "draw_policy",
 )
+_MEASURED_STATS_UNIT_FIELDS = frozenset(
+    {
+        "legal_frac",
+        "legal_mean_d",
+        "legal_td0_mean_d",
+        "legal_mean_abs_v",
+        "legal_soft_draw_frac",
+        "game_draw_frac",
+        "row_draw_game_frac",
+        "game_five_frac",
+        "game_draw_score_frac",
+        "game_draw_cap_frac",
+    }
+)
+_MEASURED_STATS_NONNEG_FIELDS = frozenset({"legal_mean_ply"})
+_MEASURED_STATS_STR_FIELDS = frozenset({"wld_source", "audit_scope"})
+_MEASURED_STATS_ALLOWED_KEYS = (
+    _MEASURED_STATS_UNIT_FIELDS
+    | _MEASURED_STATS_NONNEG_FIELDS
+    | _MEASURED_STATS_STR_FIELDS
+    | frozenset({"ply_bands_mean_d"})
+)
+
+
+def _validate_measured_stats(pool_id: str, raw_ms: Any) -> dict[str, Any]:
+    if not isinstance(raw_ms, Mapping):
+        raise ValueError(f"Registry entry {pool_id!r} field 'measured_stats' must be a mapping, got {raw_ms!r}")
+    extra = set(raw_ms.keys()) - _MEASURED_STATS_ALLOWED_KEYS
+    if extra:
+        raise ValueError(f"Registry entry {pool_id!r} measured_stats has unknown key(s): {sorted(extra)}")
+    out: dict[str, Any] = {}
+    for k, v in raw_ms.items():
+        if k in _MEASURED_STATS_UNIT_FIELDS:
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                raise ValueError(f"Registry entry {pool_id!r} measured_stats.{k} must be a finite float in [0, 1], got {v!r}")
+            fv = float(v)
+            if not (0.0 <= fv <= 1.0):
+                raise ValueError(f"Registry entry {pool_id!r} measured_stats.{k} must be in [0, 1], got {v!r}")
+            out[k] = round(fv, 5)
+        elif k in _MEASURED_STATS_NONNEG_FIELDS:
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) < 0.0:
+                raise ValueError(f"Registry entry {pool_id!r} measured_stats.{k} must be a finite number >= 0, got {v!r}")
+            out[k] = round(float(v), 2)
+        elif k in _MEASURED_STATS_STR_FIELDS:
+            if not isinstance(v, str) or not v.strip():
+                raise ValueError(f"Registry entry {pool_id!r} measured_stats.{k} must be a non-empty string, got {v!r}")
+            out[k] = v.strip()
+        elif k == "ply_bands_mean_d":
+            if not isinstance(v, Mapping) or not v:
+                raise ValueError(f"Registry entry {pool_id!r} measured_stats.ply_bands_mean_d must be a non-empty mapping")
+            bands_out: dict[str, float] = {}
+            for bk, bv in v.items():
+                if not isinstance(bk, str) or not bk.strip():
+                    raise ValueError(f"Registry entry {pool_id!r} measured_stats.ply_bands_mean_d has invalid band key {bk!r}")
+                if isinstance(bv, bool) or not isinstance(bv, (int, float)) or not math.isfinite(float(bv)):
+                    raise ValueError(
+                        f"Registry entry {pool_id!r} measured_stats.ply_bands_mean_d[{bk!r}] must be finite in [0, 1], got {bv!r}"
+                    )
+                fbv = float(bv)
+                if not (0.0 <= fbv <= 1.0):
+                    raise ValueError(
+                        f"Registry entry {pool_id!r} measured_stats.ply_bands_mean_d[{bk!r}] must be in [0, 1], got {bv!r}"
+                    )
+                bands_out[bk.strip()] = round(fbv, 5)
+            out[k] = bands_out
+    return out
+
+
+def _format_pool_draw_summary(entry: Mapping[str, Any]) -> str:
+    ms = entry.get("measured_stats")
+    if not isinstance(ms, Mapping) or not ms:
+        return "n/a"
+    parts: list[str] = []
+    if "legal_mean_d" in ms:
+        parts.append(f"D={float(ms['legal_mean_d']) * 100:.1f}%")
+    if "legal_td0_mean_d" in ms:
+        parts.append(f"td0D={float(ms['legal_td0_mean_d']) * 100:.1f}%")
+    if "row_draw_game_frac" in ms:
+        parts.append(f"rD={float(ms['row_draw_game_frac']) * 100:.1f}%")
+    if "game_draw_frac" in ms:
+        parts.append(f"gD={float(ms['game_draw_frac']) * 100:.1f}%")
+    return " ".join(parts) if parts else "n/a"
 
 
 def sha256_file(path: str | Path) -> str:
@@ -141,6 +224,8 @@ def load_registry(path: str | Path = DEFAULT_REGISTRY_PATH) -> dict[str, Any]:
         if "rows_raw" in entry and entry["rows_raw"] is not None:
             if type(entry["rows_raw"]) is not int or entry["rows_raw"] < 0:
                 raise ValueError(f"Registry entry {pool_id!r} rows_raw must be a non-negative integer, got {entry['rows_raw']!r}")
+        if "measured_stats" in entry and entry["measured_stats"] is not None:
+            norm["measured_stats"] = _validate_measured_stats(pool_id, entry["measured_stats"])
         # Fail fast if any extra field contains a non-JSON-serializable YAML object (e.g., raw date/datetime/bytes)
         try:
             json.dumps(norm)
@@ -249,6 +334,7 @@ def validate_sources_against_registry(
                 "draw_policy": entry["draw_policy"],
                 "format_version": int(entry["format_version"]),
                 "defect_reason": entry.get("defect_reason", ""),
+                "measured_stats": entry.get("measured_stats"),
             }
 
     _check_group(mcts_sources, "mcts", resolved_mcts)
@@ -414,6 +500,7 @@ def build_model_lineage(
                     "opening_book": pm.get("opening_book", ""),
                     "draw_policy": pm.get("draw_policy", ""),
                     "format_version": pm.get("format_version"),
+                    "measured_stats": pm.get("measured_stats"),
                 }
             )
         return rows_out
@@ -466,6 +553,10 @@ def build_model_lineage(
             "mcts_unique": manifest.get("mcts", {}).get("unique_boards"),
             "ab_unique": manifest.get("ab", {}).get("unique_boards"),
             "mean_wld": manifest.get("mean_wld") or (audit or {}).get("mean_wld"),
+            "mcts_raw_mean_wld": manifest.get("mcts", {}).get("raw_mean_wld"),
+            "mcts_blended_mean_wld": manifest.get("mcts", {}).get("blended_mean_wld"),
+            "ab_raw_mean_wld": manifest.get("ab", {}).get("raw_mean_wld"),
+            "ab_blended_mean_wld": manifest.get("ab", {}).get("blended_mean_wld"),
             "transforms": {
                 "kd_alpha": cfg.get("kd_alpha"),
                 "mcts_val_kd_alpha": cfg.get("mcts_val_kd_alpha"),
@@ -594,6 +685,12 @@ def format_lineage_trace(payload: Mapping[str, Any]) -> str:
             f"audit_verified={ds.get('audit_verified')}, audit_pass={ds.get('audit_pass')}, "
             f"mcts_uniq={ds.get('mcts_unique')}, ab_uniq={ds.get('ab_unique')})"
         )
+        if ds.get("mcts_blended_mean_wld") or ds.get("ab_blended_mean_wld"):
+            lines.append(
+                f"  half_wld: global={ds.get('mean_wld')} | "
+                f"mcts_raw={ds.get('mcts_raw_mean_wld')} mcts_blend={ds.get('mcts_blended_mean_wld')} | "
+                f"ab_raw={ds.get('ab_raw_mean_wld')} ab_blend={ds.get('ab_blended_mean_wld')}"
+            )
         tf = ds.get("transforms", {})
         lines.append(
             f"  transforms: kd={tf.get('kd_alpha')} mcts_T={tf.get('mcts_pol_late_temp')} "
@@ -669,9 +766,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         reg = load_registry(args.registry)
         for pid, e in reg["pools"].items():
             ml = " [MAINLINE]" if e.get("mainline") else ""
+            draw_s = _format_pool_draw_summary(e)
             print(
                 f"{pid:24s} | {e['kind']:7s} | {e['status']:11s}{ml:11s} | v{e['format_version']} | "
-                f"{e['created_date']} | {e.get('rows_raw', 0):>10,} | {e['opening_book']}"
+                f"{e['created_date']} | {e.get('rows_raw', 0):>10,} | {draw_s:21s} | {e['opening_book']}"
             )
         return 0
 

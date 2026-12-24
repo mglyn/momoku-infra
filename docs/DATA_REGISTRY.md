@@ -11,13 +11,13 @@ Every raw MCTS / Alpha-Beta selfplay batch and teacher cache MUST be registered 
 
 ### 1.1 MCTS Raw Pools (`KataGomo b24c256h8tflrs`, `400v` full / `100v` cheap 75%)
 
-| `pool_id` | Status | Mainline | Date | Raw Rows | Opening Book | Draw Policy | Notes |
-|---|---|---:|---|---:|---|---|---|
-| **`MCTS-v3-gold`** | **`active`** | **Yes** | `2026-12-15` | `7,822,582` | `startposes_gold_superset_100k` (50%) + native (50%) | `maxMoves=110, earlyDraw=0.85/4t/0.92` | Primary mainline MCTS pool (`gold.cfg`; `rows_raw=7,822,582` is the historical registered teacher-paired count, while a full on-disk NPZ scan covers `7,830,622` raw rows). Full-pool parity audit (`7,830,622` NPZ rows): `15.82%` (`1,238,862`) illegal 2-stone handicap (`D=0.0238, abs(v)=0.9699`) MUST be dropped via `mcts_parity_policy=drop_invalid`; remaining `84.18%` (`6,591,760`) legal rows are draw-heavy (`D=0.5386, abs(v)=0.4220, mean_ply=40.8`) and include `~341k` `ply>=111` rows (`mcts_max_ply=95` required). |
-| **`MCTS-v5-tight`** | **`active`** | **Yes** | `2026-12-21` | `2,241,537` | `startposes_gold_superset_100k` (50%) + native (50%) | `maxMoves=110, earlyDraw=0.85/4t/0.92` | Exact parameter parity with `MCTS-v3-gold` (`w1..w3`). Full-pool parity audit: `18.46%` (`413,782`) illegal 2-stone handicap (`D=0.0107, abs(v)=0.9824`) dropped via `drop_invalid`; remaining `81.54%` (`1,827,755`) legal rows have `D=0.4189, abs(v)=0.4971, mean_ply=30.9`. |
-| `MCTS-v1-400v` | `active` | No | `2026-12-13` | `798,564` | Native policy-init | `maxMoves=225` | Initial 400v batch; different opening/draw spec from mainline. |
-| `MCTS-v2-swap1` | `active` | No | `2026-12-14` | `1,915,190` | `startposes_swap1_30k` | `maxMoves=225` | Swap1 30k batch; different opening/draw spec from mainline. |
-| `MCTS-v4-loose` | `quarantined` | No | `2026-12-20` | `4,153,027` | `startposes_gold_superset_100k` (50%) + native (50%) | `maxMoves=225, earlyDraw=0.95/8t/0.75` | Looser early-draw cutoff than mainline `gold.cfg`. |
+| `pool_id` | Status | Mainline | Date | Raw Rows | Measured Draw | Opening Book | Draw Policy | Notes |
+|---|---|---:|---|---:|---|---|---|---|
+| **`MCTS-v3-gold`** | **`active`** | **Yes** | `2026-12-15` | `7,822,582` | `td4 D=49.5%` / `td0 D=53.9%` (`55+ D=72.9%`) | `startposes_gold_superset_100k` (50%) + native (50%) | `maxMoves=110, earlyDraw=0.85/4t/0.92` | Primary mainline MCTS pool (`gold.cfg`; `rows_raw=7,822,582` is the historical registered teacher-paired count, while a full on-disk NPZ scan covers `7,830,622` raw rows). Full-pool parity audit (`7,830,622` NPZ rows): `15.82%` (`1,238,862`) illegal 2-stone handicap (`D=0.0238, abs(v)=0.9699`) MUST be dropped via `mcts_parity_policy=drop_invalid`; remaining `84.18%` (`6,591,760`) legal rows are draw-heavy (`td4 D=0.4951 / td0 D=0.5386, mean_ply=40.8`) and include `~341k` `ply>=111` rows (`mcts_max_ply=95` required). |
+| **`MCTS-v5-tight`** | **`active`** | **Yes** | `2026-12-21` | `2,241,537` | `td4 D=41.6%` / `td0 D=41.9%` (`55+ D=50.2%`) | `startposes_gold_superset_100k` (50%) + native (50%) | `maxMoves=110, earlyDraw=0.85/4t/0.92` | Exact parameter parity with `MCTS-v3-gold` (`w1..w3`). Full-pool parity audit: `18.46%` (`413,782`) illegal 2-stone handicap (`D=0.0107, abs(v)=0.9824`) dropped via `drop_invalid`; remaining `81.54%` (`1,827,755`) legal rows have `td4 D=0.4161 / td0 D=0.4189, mean_ply=30.9`. |
+| `MCTS-v1-400v` | `active` | No | `2026-12-13` | `798,564` | `n/a` | Native policy-init | `maxMoves=225` | Initial 400v batch; different opening/draw spec from mainline. |
+| `MCTS-v2-swap1` | `active` | No | `2026-12-14` | `1,915,190` | `n/a` | `startposes_swap1_30k` | `maxMoves=225` | Swap1 30k batch; different opening/draw spec from mainline. |
+| `MCTS-v4-loose` | `quarantined` | No | `2026-12-20` | `4,153,027` | `n/a` | `startposes_gold_superset_100k` (50%) + native (50%) | `maxMoves=225, earlyDraw=0.95/8t/0.75` | Looser early-draw cutoff than mainline `gold.cfg`. |
 
 ### 1.2 Alpha-Beta Raw Pools (`Momoku`)
 
@@ -54,11 +54,13 @@ Every raw MCTS / Alpha-Beta selfplay batch and teacher cache MUST be registered 
    ```
    Every entry in `raw_mcts_sources` and `raw_ab_sources` declares its registered `pool_id`. `datagen/build_dataset.py` refuses unregistered, `deprecated`, `deleted`, or `planned` pools fail-closed and writes resolved `pool_lineage` into `manifest.json`.
 
-2. **Pre-check any build YAML before launching**:
+2. **Pre-check any raw pool or build YAML before launching**:
    ```bash
+   python3 datagen/validate_pool.py --pool-dir /path/to/mcts_pool --kind mcts --max-legal-mean-d 0.48 --max-legal-soft-draw-frac 0.35
    python3 datagen/lineage.py list-pools
    python3 datagen/lineage.py check-config --config build_clean.yaml --no-quarantined --min-ab-version 2
    ```
+   Every registered raw pool with `measured_stats` displays its verified draw rate directly in `list-pools`, and `build_dataset.py` records separate `raw_mean_wld`, `teacher_mean_wld`, `blended_mean_wld`, and `blended_soft_draw_frac` for the MCTS half and AB half inside `manifest.json`.
 
 3. **Bind full lineage to every exported model (`.bin.lz4` → training → dataset → raw pools)**:
    ```bash

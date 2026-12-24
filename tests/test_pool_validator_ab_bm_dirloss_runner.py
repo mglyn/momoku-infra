@@ -1165,5 +1165,304 @@ class TestVersionedExperimentSpecsAndRunner(unittest.TestCase):
             self.assertIn("Dataset audit verification failed", str(ctx_shard.exception))
 
 
+class TestDrawRateTrackingAndGates(unittest.TestCase):
+    def test_validate_pool_mcts_splits_legal_vs_handicap_draw_and_enforces_caps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mcts_dir = root / "mcts_mixed"
+            mcts_dir.mkdir()
+            # 20 legal ply=4 rows (td4 D=0.70, td0 D=0.80 -> soft_draw=1.0)
+            # + 10 illegal 2-stone handicap ply=4 rows (own-opp=+2, td4 D=0.02, |v|=0.96)
+            # + 10 legal ply=18 rows (td4 D=0.30, |v|=0.50 -> soft_draw=0.0)
+            n = 40
+            bn = np.zeros((n, 22, PACKED_BYTES), dtype=np.uint8)
+            gt = np.zeros((n, 39), dtype=np.float32)
+            pt = np.zeros((n, 2, HW + 1), dtype=np.float32)
+            for i in range(20):
+                bn[i, :3, :] = _pack_board([112, 113], [97, 98])
+                gt[i, 0:3] = (0.10, 0.10, 0.80)
+                gt[i, 16:19] = (0.15, 0.15, 0.70)
+                gt[i, 25:27] = 1.0
+                pt[i, 0, 114] = 1.0
+            for i in range(20, 30):
+                # 2-stone handicap: own=3, opp=1 -> diff=+2 (illegal parity)
+                bn[i, :3, :] = _pack_board([112, 113, 127], [97])
+                gt[i, 0:3] = (0.98, 0.00, 0.02)
+                gt[i, 16:19] = (0.98, 0.00, 0.02)
+                gt[i, 25:27] = 1.0
+                pt[i, 0, 114] = 1.0
+            # ply=18 non-five legal boards: 9 own + 9 opp spread without 5-in-a-row
+            own18 = [0, 2, 4, 6, 8, 30, 32, 34, 36]
+            opp18 = [1, 3, 5, 7, 9, 31, 33, 35, 37]
+            for i in range(30, 40):
+                bn[i, :3, :] = _pack_board(own18, opp18)
+                gt[i, 0:3] = (0.60, 0.10, 0.30)
+                gt[i, 16:19] = (0.60, 0.10, 0.30)
+                gt[i, 25:27] = 1.0
+                pt[i, 0, 114] = 1.0
+            np.savez(mcts_dir / "s0.npz", binaryInputNCHWPacked=bn, globalTargetsNC=gt, policyTargetsNCMove=pt)
+
+            res = validate_pool(
+                mcts_dir,
+                kind="mcts",
+                max_invalid_parity_frac=0.30,
+                max_early_near_mate_frac=0.50,
+            )
+            self.assertTrue(res["pass"], res["violations"])
+            st = res["stats"]
+            self.assertEqual(st["wld_source"], "td4")
+            self.assertEqual(st["legal_rows"], 30)
+            self.assertAlmostEqual(st["legal_frac"], 0.75, places=4)
+            # Legal td4 mean_d = (20*0.70 + 10*0.30) / 30 = 17/30 = 0.56667
+            self.assertAlmostEqual(st["legal_mean_d"], 17.0 / 30.0, places=4)
+            # Legal td0 mean_d = (20*0.80 + 10*0.30) / 30 = 19/30 = 0.63333
+            self.assertAlmostEqual(st["legal_td0_mean_d"], 19.0 / 30.0, places=4)
+            # Legal soft_draw_frac = 20 / 30
+            self.assertAlmostEqual(st["legal_soft_draw_frac"], 20.0 / 30.0, places=4)
+            # Dropped handicap mean_d = 0.02
+            self.assertEqual(st["dropped_parity_val_rows"], 10)
+            self.assertAlmostEqual(st["dropped_parity_mean_d"], 0.02, places=4)
+            # Ply band breakdown
+            self.assertEqual(st["legal_ply_bands"]["0-15"]["rows"], 20)
+            self.assertAlmostEqual(st["legal_ply_bands"]["0-15"]["mean_d"], 0.70, places=4)
+            self.assertEqual(st["legal_ply_bands"]["16-35"]["rows"], 10)
+            self.assertAlmostEqual(st["legal_ply_bands"]["16-35"]["mean_d"], 0.30, places=4)
+
+            # Fail-closed draw caps
+            res_cap_d = validate_pool(
+                mcts_dir,
+                kind="mcts",
+                max_invalid_parity_frac=0.30,
+                max_early_near_mate_frac=0.50,
+                max_legal_mean_d=0.50,
+            )
+            self.assertFalse(res_cap_d["pass"])
+            self.assertTrue(any("max_legal_mean_d" in v for v in res_cap_d["violations"]))
+
+            res_cap_sd = validate_pool(
+                mcts_dir,
+                kind="mcts",
+                max_invalid_parity_frac=0.30,
+                max_early_near_mate_frac=0.50,
+                max_legal_soft_draw_frac=0.50,
+            )
+            self.assertFalse(res_cap_sd["pass"])
+            self.assertTrue(any("max_legal_soft_draw_frac" in v for v in res_cap_sd["violations"]))
+
+            with self.assertRaises(ValueError):
+                validate_pool(mcts_dir, kind="mcts", max_legal_mean_d=1.2)
+
+    def test_validate_pool_ab_tracks_draw_rates_and_enforces_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ab_dir = root / "ab_pool"
+            ab_dir.mkdir()
+            g_five = {
+                "v": 2,
+                "mv": ["7,7", "7,8", "8,7", "8,8", "9,7", "9,8", "10,7", "10,8", "11,7"],
+                "op": 3,
+                "sc": [20, 40, 60, 120, 200, 20000],
+                "dp": [12] * 6,
+                "bd": [""] * 6,
+                "pt": [0] * 6,
+                "w": "B",
+                "end": "five",
+            }
+            g_draw = {
+                "v": 2,
+                "mv": ["0,0", "0,1", "2,0", "2,1", "4,0", "4,1", "6,0", "6,1", "8,0", "8,1", "10,0", "10,1"],
+                "op": 3,
+                "sc": [0] * 9,
+                "dp": [12] * 9,
+                "bd": [""] * 9,
+                "pt": [0] * 9,
+                "w": "D",
+                "end": "draw_score",
+            }
+            with gzip.open(ab_dir / "s0.jsonl.gz", "wt", encoding="utf-8") as fh:
+                fh.write(json.dumps(g_five) + "\n")
+                fh.write(json.dumps(g_draw) + "\n")
+
+            res = validate_pool(ab_dir, kind="ab")
+            self.assertTrue(res["pass"], res["violations"])
+            st = res["stats"]
+            self.assertEqual(st["valid_games"], 2)
+            self.assertEqual(st["end_reason_hist"]["five"], 1)
+            self.assertEqual(st["end_reason_hist"]["draw_score"], 1)
+            self.assertAlmostEqual(st["game_draw_frac"], 0.50, places=4)
+            # 9 draw rows out of 15 total rows = 0.60
+            self.assertAlmostEqual(st["row_draw_game_frac"], 0.60, places=4)
+            self.assertEqual(st["legal_ply_bands"]["0-15"]["rows"], 15)
+
+            res_fail = validate_pool(ab_dir, kind="ab", max_legal_mean_d=0.40)
+            self.assertFalse(res_fail["pass"])
+            self.assertTrue(any("row_draw_game_frac" in v for v in res_fail["violations"]))
+
+    def test_build_dataset_emits_per_half_raw_teacher_blended_wld(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mcts_dir = root / "mcts"
+            ab_dir = root / "ab"
+            tea_dir = root / "tea"
+            out_dir = root / "out_ds"
+            for d in (mcts_dir, ab_dir, tea_dir):
+                d.mkdir()
+
+            # Build 4 legal MCTS boards (raw WLD = [0.2, 0.2, 0.6], teacher WLD = [0.4, 0.4, 0.2])
+            # With kd_alpha=0.75: blended = 0.75*[0.4,0.4,0.2] + 0.25*[0.2,0.2,0.6] = [0.35, 0.35, 0.30]
+            mcts_boards = [
+                ([112, 113], [97, 98]),
+                ([112, 114], [97, 98]),
+                ([112, 115], [97, 98]),
+                ([112, 116], [97, 98]),
+            ]
+            _write_mcts_shard(
+                mcts_dir / "m0.npz",
+                mcts_boards,
+                [(0.2, 0.2, 0.6)] * 4,
+                [120, 121, 122, 123],
+            )
+            # 1 legal AB game (op=3, 6 searched plies -> 6 boards)
+            ab_game = {
+                "v": 2,
+                "mv": ["7,7", "7,8", "8,7", "8,8", "9,7", "9,8", "10,7", "10,8", "11,7"],
+                "op": 3,
+                "sc": [0, 0, 0, 0, 0, 0],
+                "dp": [12] * 6,
+                "bd": [""] * 6,
+                "pt": [0] * 6,
+                "w": "D",
+                "end": "draw_score",
+            }
+            with gzip.open(ab_dir / "a0.jsonl.gz", "wt", encoding="utf-8") as fh:
+                fh.write(json.dumps(ab_game) + "\n")
+
+            # Collect AB boards for teacher shard (stm-oriented own/opp)
+            ab_boards: list[tuple[list[int], list[int]]] = []
+            b_cells: list[int] = []
+            w_cells: list[int] = []
+            for p_idx, sq in enumerate(ab_game["mv"]):
+                x, y = (int(t) for t in sq.split(","))
+                if p_idx >= ab_game["op"]:
+                    if (p_idx & 1) == 0:
+                        ab_boards.append((list(b_cells), list(w_cells)))
+                    else:
+                        ab_boards.append((list(w_cells), list(b_cells)))
+                (b_cells if (p_idx & 1) == 0 else w_cells).append(y * BOARD_SIZE + x)
+
+            all_boards = mcts_boards + ab_boards
+            tea_wlds = [(0.4, 0.4, 0.2)] * len(mcts_boards) + [(0.5, 0.4, 0.1)] * len(ab_boards)
+            tea_pols = []
+            for own_c, opp_c in all_boards:
+                p = np.zeros(HW, dtype=np.float32)
+                occ = set(own_c) | set(opp_c)
+                for c in range(HW):
+                    if c not in occ:
+                        p[c] = 1.0
+                        break
+                tea_pols.append(p)
+            _write_teacher_shard(tea_dir / "t0.npz", all_boards, tea_wlds, tea_pols)
+
+            cfg_p = root / "build.yaml"
+            cfg_p.write_text(
+                yaml.safe_dump(
+                    {
+                        "output_dir": str(out_dir),
+                        "shard_prefix": "halfwld",
+                        "shard_size": 100,
+                        "num_buckets": 2,
+                        "seed": 42,
+                        "total_rows": 8,
+                        "mcts_rows": 4,
+                        "ab_rows": 4,
+                        "ply_lt55_frac": 1.0,
+                        "ply_ge55_frac": 0.0,
+                        "kd_alpha": 0.75,
+                        "ab_bd_policy": "strict_empty",
+                        "ab_draw_cap_policy": "drop_all",
+                        "mcts_parity_policy": "drop_invalid",
+                        "min_ab_record_version": 2,
+                        "auto_profile": False,
+                        "workers": 1,
+                        "overwrite": True,
+                        "teacher_sources": [{"name": "t0", "src_dir": str(tea_dir), "mode": "evalraw_npz"}],
+                        "raw_mcts_sources": [{"name": "m0", "src_dir": str(mcts_dir)}],
+                        "raw_ab_sources": [{"name": "a0", "src_dir": str(ab_dir), "default_version": 2}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_build_config(cfg_p)
+            manifest = run_build(cfg)
+            m_st = manifest["mcts"]
+            a_st = manifest["ab"]
+            self.assertEqual(m_st["raw_mean_wld"], [0.2, 0.2, 0.6])
+            self.assertEqual(m_st["teacher_mean_wld"], [0.4, 0.4, 0.2])
+            self.assertEqual(m_st["blended_mean_wld"], [0.35, 0.35, 0.3])
+            self.assertAlmostEqual(m_st["blended_soft_draw_frac"], 0.0, places=5)
+            self.assertEqual(a_st["teacher_mean_wld"], [0.5, 0.4, 0.1])
+            self.assertIsNotNone(a_st["raw_mean_wld"])
+            self.assertIsNotNone(a_st["blended_mean_wld"])
+            # Global mean_d must equal exact 50/50 average of MCTS blended D and AB blended D
+            expected_global_d = 0.5 * (m_st["blended_mean_wld"][2] + a_st["blended_mean_wld"][2])
+            self.assertAlmostEqual(manifest["mean_wld"][2], expected_global_d, places=4)
+
+    def test_gold_contract_enforces_midgame_16_35_draw_and_global_warn(self) -> None:
+        from datagen.dataset_profile import check_profile_contract, load_yaml_strict
+
+        gold_path = REPO_ROOT / "datagen" / "contracts" / "mix9_freestyle_gold.yaml"
+        contract = load_yaml_strict(gold_path.read_text(encoding="utf-8"))
+        metrics = [(r["metric"], r.get("severity", "error")) for r in contract["rules"]]
+        for expected in (
+            ("global.mean_d", "error"),
+            ("global.mean_d", "warn"),
+            ("ply_bands.16-25.mean_d", "error"),
+            ("ply_bands.16-25.mean_abs_v", "error"),
+            ("ply_bands.16-25.soft_draw_frac", "error"),
+            ("ply_bands.26-35.mean_d", "error"),
+            ("ply_bands.26-35.mean_abs_v", "error"),
+            ("ply_bands.26-35.soft_draw_frac", "error"),
+        ):
+            self.assertIn(expected, metrics)
+
+        # Synthetic profile passing hard error bounds (global.mean_d=0.3414) but failing 16-25 draw flood
+        prof = {
+            "is_partial": False,
+            "integrity": {
+                "bad_wld_rows": 0,
+                "zero_pol_rows": 0,
+                "missing_pol_rows": 0,
+                "top1_on_occ_rows": 0,
+                "invalid_stone_parity_rows": 0,
+                "odd_own_gt_opp_frac": 0.0,
+            },
+            "global": {
+                "top1_dist_le2_frac": 0.99,
+                "mean_d": 0.3414,
+                "mean_abs_v": 0.535,
+                "soft_draw_frac": 0.205,
+                "near_mate_frac": 0.218,
+                "only_move_frac": 0.28,
+            },
+            "ply_summary": {"ply_ge55_frac": 0.11, "ply_ge80_frac": 0.018, "ply_ge95_frac": 0.001},
+            "ply_bands": {
+                "16-25": {"mean_d": 0.38, "mean_abs_v": 0.55, "soft_draw_frac": 0.20},
+                "26-35": {"mean_d": 0.33, "mean_abs_v": 0.57, "soft_draw_frac": 0.22},
+                "36-45": {"mean_d": 0.37, "mean_abs_v": 0.55, "soft_draw_frac": 0.27},
+                "46-54": {"mean_d": 0.41, "mean_abs_v": 0.54, "soft_draw_frac": 0.31},
+                "55-69": {"mean_d": 0.46, "mean_abs_v": 0.50},
+                "70-79": {"mean_d": 0.47, "mean_abs_v": 0.51},
+            },
+            "geometry": {"ply_le15_edge_frac": 0.18},
+            "diversity": {"natural_dup_factor": 1.18},
+        }
+        chk = check_profile_contract(prof, contract)
+        self.assertFalse(chk["pass"])
+        failed_errors = [r["metric"] for r in chk["results"] if r["status"] == "FAIL" and r["severity"] == "error"]
+        failed_warns = [r["metric"] for r in chk["results"] if r["status"] == "WARN" and r["severity"] == "warn"]
+        self.assertEqual(failed_errors, ["ply_bands.16-25.mean_d"])
+        self.assertIn("global.mean_d", failed_warns)
+
+
 if __name__ == "__main__":
     unittest.main()
