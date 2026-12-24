@@ -749,23 +749,32 @@ class TestAbShardSliceAndLab5m05Specs(unittest.TestCase):
             np.testing.assert_allclose(mf["mcts"]["teacher_mean_wld"], [0.10, 0.80, 0.10], atol=1e-4)
             np.testing.assert_allclose(mf["ab"]["teacher_mean_wld"], [0.60, 0.20, 0.20], atol=1e-4)
 
-            # Verify emitted policies ALSO received disjoint scoped teachers (MCTS -> 0v cell 1 vs AB -> 400v cell 2)
-            # Notice the 5 emitted MCTS rows have raw pol on cell 0 (25%) + teacher on cell 1 (75%),
-            # while the 5 emitted AB rows have teacher on cell 2 (100% under ab_bestmove_policy_weight=0.0).
-            # After D4 canonicalization, each row's max policy probability is 0.75 (MCTS) vs 1.00 (AB)!
-            max_pols = []
+            # Verify emitted policies ALSO received disjoint scoped teachers on exact D4-canonical cells (R2-01):
+            # Compute expected canonical cell of cell 1 (MCTS 0v teacher) vs cell 2 (AB 400v teacher) for every board.
+            perms, inv_perms = bd._build_d4_tables()
+            _, _, _, syms = bd.canonicalize_boards_and_policies(bn_arr, np.zeros((n, 225), dtype=np.float32), inv_perms)
+            expected_mcts_cells = {int(perms[int(s)][1]) for s in syms}
+            expected_ab_cells = {int(perms[int(s)][2]) for s in syms}
+            self.assertTrue(expected_mcts_cells.isdisjoint(expected_ab_cells))
+
+            mcts_pol_hits = 0
+            ab_pol_hits = 0
             for sp in sorted(out_dir.glob("*.npz")):
                 with np.load(sp) as z:
                     p = z["policyTargetsNCMove"][:, 0, :225].astype(np.float32) / 30000.0
-                    max_pols.extend(p.max(axis=1).tolist())
-            self.assertEqual(len(max_pols), 2 * n)
-            n_mcts_pol = sum(1 for v in max_pols if abs(v - 0.75) < 0.02)
-            n_ab_pol = sum(1 for v in max_pols if abs(v - 1.00) < 0.02)
-            self.assertEqual((n_mcts_pol, n_ab_pol), (n, n))
+                    for row in p:
+                        am = int(np.argmax(row))
+                        mv = float(row[am])
+                        if abs(mv - 0.75) < 0.02 and am in expected_mcts_cells:
+                            mcts_pol_hits += 1
+                        elif abs(mv - 1.00) < 0.02 and am in expected_ab_cells:
+                            ab_pol_hits += 1
+            self.assertEqual((mcts_pol_hits, ab_pol_hits), (n, n))
 
-            # Second run hitting persistent teacher_cache_dir MUST preserve exact scoped separation!
+            # Second run hitting persistent teacher_cache_dir MUST hit cache AND preserve exact scoped separation!
             mf2 = bd.run_build(cfg)
             self.assertTrue(mf2["audit_pass"])
+            self.assertTrue(mf2["phase1_teachers"].get("cache_hit"))
             np.testing.assert_allclose(mf2["mcts"]["teacher_mean_wld"], [0.10, 0.80, 0.10], atol=1e-4)
             np.testing.assert_allclose(mf2["ab"]["teacher_mean_wld"], [0.60, 0.20, 0.20], atol=1e-4)
 
