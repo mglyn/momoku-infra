@@ -89,8 +89,8 @@ pools:
     opening_book: "startposes_gold_superset_100k (50%) + native policy-init (50%)"
     draw_policy: "maxMovesPerGame=110, earlyDrawThreshold=0.85, earlyDrawConsecTurns=4, earlyDrawProbSelfplay=0.92"
     format_version: 1
-    rows_raw: 1965338
-    notes: "Two shifts (w1 0.99M, w2 0.98M) with bit-identical config parameters to MCTS-v3-gold."
+    rows_raw: 2241537
+    notes: "Three shifts (w1 986k, w2 981k, w3 274k) with bit-identical config parameters to MCTS-v3-gold."
     defect_reason: ""
 
   # ==================== Alpha-Beta Raw Pools (Momoku) ====================
@@ -199,19 +199,19 @@ pools:
 
   AB-v4-wide-50k:
     kind: ab
-    status: planned
+    status: active
     mainline: true
     created_date: "2026-12-24"
     logical_dir: "ab_v4_wide_50k"
     generator: "Momoku@b7e8cc5 AB selfplay (v2 record format, strict exact bd)"
-    engine_sha256: "pending"
+    engine_sha256: "26944e7094f1f7d4515d4a0c38ee90d5324d21169ca7142117b9f440faa9a355"
     weights: "Official mix9svqfreestyle_bsmix (sha256: 6bc0d1b0ff8e1d85)"
     nodes_or_visits: "50000 nodes/move"
     opening_book: "startposes_gold_superset_100k (wide geometry cheb>=5 + balanced/mild tilt) + perturb_prob=0.10 (ply<28, topk=4)"
     draw_policy: "draw_min_ply=65, draw_consec=6, draw_max_cp=25, draw_max_ply=95"
     format_version: 2
-    rows_raw: 0
-    notes: "Planned clean wide-opening modern AB mainline pool to permanently replace deprecated AB-v1 and AB-v2."
+    rows_raw: 15291874
+    notes: "Clean wide-opening modern AB mainline (290,737 games, 1,536 shards, 0 errors; 78.19% five, 16.34% draw_score, 5.46% draw_cap, 0.00% bd='?', ply<=15 geometry 49.7% center / 33.5% mid / 16.8% edge)."
     defect_reason: ""
 
   # ==================== Teacher Caches (KataGomo b24 8-sym vcf=1) ====================
@@ -244,8 +244,8 @@ pools:
     opening_book: "paired with MCTS-v5-tight"
     draw_policy: "n/a"
     format_version: 1
-    rows_raw: 1965338
-    notes: "Paired b24 8-sym vcf=1 teacher cache for MCTS-v5-tight."
+    rows_raw: 2241537
+    notes: "Paired b24 8-sym vcf=1 teacher cache for MCTS-v5-tight (w1..w3)."
     defect_reason: ""
 
   TEACHER-ab-bal5-b24:
@@ -266,7 +266,7 @@ pools:
 
   TEACHER-ab-v4-wide-b24:
     kind: teacher
-    status: planned
+    status: active
     mainline: true
     created_date: "2026-12-24"
     logical_dir: "ab_v4_wide_50k_teacher_b24"
@@ -276,8 +276,8 @@ pools:
     opening_book: "paired with AB-v4-wide-50k"
     draw_policy: "n/a"
     format_version: 1
-    rows_raw: 0
-    notes: "Planned b24 8-sym vcf=1 teacher cache for AB-v4-wide-50k."
+    rows_raw: 15289689
+    notes: "Verified b24 8-sym vcf=1 streaming teacher cache for AB-v4-wide-50k (1,536 shards, 122.3M evals)."
     defect_reason: ""
 
   TEACHER-dsv9-orphan:

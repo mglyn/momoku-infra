@@ -14,7 +14,7 @@ Every raw MCTS / Alpha-Beta selfplay batch and teacher cache MUST be registered 
 | `pool_id` | Status | Mainline | Date | Raw Rows | Opening Book | Draw Policy | Notes |
 |---|---|---:|---|---:|---|---|---|
 | **`MCTS-v3-gold`** | **`active`** | **Yes** | `2026-12-15` | `7,822,582` | `startposes_gold_superset_100k` (50%) + native (50%) | `maxMoves=110, earlyDraw=0.85/4t/0.92` | Primary mainline MCTS pool (`gold.cfg`). |
-| **`MCTS-v5-tight`** | **`active`** | **Yes** | `2026-12-21` | `1,965,338` | `startposes_gold_superset_100k` (50%) + native (50%) | `maxMoves=110, earlyDraw=0.85/4t/0.92` | Exact parameter parity with `MCTS-v3-gold`. |
+| **`MCTS-v5-tight`** | **`active`** | **Yes** | `2026-12-21` | `2,241,537` | `startposes_gold_superset_100k` (50%) + native (50%) | `maxMoves=110, earlyDraw=0.85/4t/0.92` | Exact parameter parity with `MCTS-v3-gold` (`w1..w3`). |
 | `MCTS-v1-400v` | `active` | No | `2026-12-13` | `798,564` | Native policy-init | `maxMoves=225` | Initial 400v batch; different opening/draw spec from mainline. |
 | `MCTS-v2-swap1` | `active` | No | `2026-12-14` | `1,915,190` | `startposes_swap1_30k` | `maxMoves=225` | Swap1 30k batch; different opening/draw spec from mainline. |
 | `MCTS-v4-loose` | `quarantined` | No | `2026-12-20` | `4,153,027` | `startposes_gold_superset_100k` (50%) + native (50%) | `maxMoves=225, earlyDraw=0.95/8t/0.75` | Looser early-draw cutoff than mainline `gold.cfg`. |
@@ -23,7 +23,7 @@ Every raw MCTS / Alpha-Beta selfplay batch and teacher cache MUST be registered 
 
 | `pool_id` | Status | Mainline | Date | Raw Rows | Engine · Weights · Nodes · Format | Known Defect / Caveat |
 |---|---|---:|---|---:|---|---|
-| **`AB-v4-wide-50k`** | **`planned`** | **Yes** | `2026-12-24` | `pending` | `Momoku@b7e8cc5` · Official `6bc0d1b0` · `50k` · **`v2`** | Upcoming clean wide-opening (`startposes_gold_superset_100k`) AB mainline pool. |
+| **`AB-v4-wide-50k`** | **`active`** | **Yes** | `2026-12-24` | `15,291,874` | `Momoku@b7e8cc5` (`26944e70`) · Official `6bc0d1b0` · `50k` · **`v2`** | Clean wide-opening (`startposes_gold_superset_100k`, `78.19% five`, `5.46% draw_cap`, `0% bd="?"`, `49.7% center / 33.5% mid / 16.8% edge`). |
 | `AB-v3-bal5` | `quarantined` | No | `2026-12-23` | `8,655,724` *(clean)* | Modern Momoku · Official `6bc0d1b0` · `50k` · `v2` | Clean engine/weight/format, but **narrow 5-ply center openings only** (standalone collapses AB unique boards `-37.5%`). |
 | `AB-v1a-w1` | **`deprecated`** | No | `2026-12-15` | `1,190,415` | Early Momoku · legacy · **`v1` (no `bd`)** | **BLOCKED**: `v1` omits exact/bound `bd` markers (`bd="?"`); early weaker binary. |
 | `AB-v1b-w2` | **`deprecated`** | No | `2026-12-15` | `5,008,286` | Early Momoku · legacy · **`v1` (no `bd`)** | **BLOCKED**: Same `v1` missing-`bd` defect; made up `24.8%` of `P9/P10` AB half. |
@@ -36,8 +36,8 @@ Every raw MCTS / Alpha-Beta selfplay batch and teacher cache MUST be registered 
 | `pool_id` | Status | Date | Rows | Notes / Defect |
 |---|---|---|---:|---|
 | **`TEACHER-mcts-gold-b24`** | **`active`** | `2026-12-16` | `7,822,582` | Paired `b24` 8-sym `vcf=1` teacher cache for `MCTS-v3-gold`. |
-| **`TEACHER-mcts-tight-b24`** | **`active`** | `2026-12-21` | `1,965,338` | Paired `b24` 8-sym `vcf=1` teacher cache for `MCTS-v5-tight`. |
-| **`TEACHER-ab-v4-wide-b24`** | **`planned`** | `2026-12-24` | `pending` | Upcoming paired `b24` 8-sym `vcf=1` teacher cache for `AB-v4-wide-50k`. |
+| **`TEACHER-mcts-tight-b24`** | **`active`** | `2026-12-21` | `2,241,537` | Paired `b24` 8-sym `vcf=1` teacher cache for `MCTS-v5-tight` (`w1..w3`). |
+| **`TEACHER-ab-v4-wide-b24`** | **`active`** | `2026-12-24` | `15,289,689` | Verified paired `b24` 8-sym `vcf=1` teacher cache for `AB-v4-wide-50k` (`1,536` shards). |
 | `TEACHER-ab-bal5-b24` | `quarantined` | `2026-12-23` | `8,655,724` | Paired with quarantined narrow-opening `AB-v3-bal5` pool. |
 | `TEACHER-dsv9-orphan` | **`deprecated`** | `2026-12-19` | `18,247,827` | Orphaned pure-`b24` teacher-only shards (`evalraw_out_dsv9`) without matching raw AB/MCTS source files. |
 
