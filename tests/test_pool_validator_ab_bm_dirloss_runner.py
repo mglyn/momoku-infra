@@ -1521,6 +1521,137 @@ class TestDrawRateTrackingAndGates(unittest.TestCase):
         self.assertEqual(failed_errors, ["ply_bands.16-25.mean_d"])
         self.assertIn("global.mean_d", failed_warns)
 
+    def test_mcts_and_ab_td0_weight_exact_blend_and_shaping_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mcts_dir = root / "mcts"
+            ab_dir = root / "ab"
+            tea_dir = root / "tea"
+            out_dir = root / "out_td0"
+            for d in (mcts_dir, ab_dir, tea_dir):
+                d.mkdir()
+
+            # 4 legal MCTS boards with distinct td0=[1,0,0] vs td4=[0.2,0.2,0.6]
+            # (using mcts_draw_keep_prob=0.50 exercises the shaping_deferred path too!)
+            mcts_boards = [
+                ([112, 113], [97, 98]),
+                ([112, 114], [97, 98]),
+                ([112, 115], [97, 98]),
+                ([112, 116], [97, 98]),
+            ]
+            bn = np.zeros((4, 22, PACKED_BYTES), dtype=np.uint8)
+            gt = np.zeros((4, 39), dtype=np.float32)
+            pt = np.zeros((4, 2, HW + 1), dtype=np.float32)
+            for i, (oc, pc) in enumerate(mcts_boards):
+                bn[i, :3, :] = _pack_board(oc, pc)
+                gt[i, 0:3] = (1.0, 0.0, 0.0)      # td0: STM win (non-draw -> always kept!)
+                gt[i, 16:19] = (0.2, 0.2, 0.6)    # td4: soft search
+                gt[i, 25:27] = 1.0
+                pt[i, 0, 120 + i] = 1.0
+            np.savez(mcts_dir / "m0.npz", binaryInputNCHWPacked=bn, globalTargetsNC=gt, policyTargetsNCMove=pt)
+
+            # 1 non-five legal AB Black-win game (op=3, 4 searched plies: B, W, B, W -> outcomes: L, W, L, W? Wait:
+            # ply 3 is odd (White to move -> loss [0,1,0]), ply 4 is even (Black to move -> win [1,0,0]),
+            # ply 5 odd (White -> loss), ply 6 even (Black -> win). Mean outcome across 4 plies = [0.5, 0.5, 0.0]!)
+            ab_game = {
+                "v": 2,
+                "mv": ["0,0", "0,2", "2,0", "2,2", "4,0", "4,2", "6,0"],
+                "op": 3,
+                "sc": [0, 0, 0, 0],
+                "dp": [12] * 4,
+                "bd": [""] * 4,
+                "pt": [0] * 4,
+                "w": "B",
+                "end": "five",
+            }
+            with gzip.open(ab_dir / "a0.jsonl.gz", "wt", encoding="utf-8") as fh:
+                fh.write(json.dumps(ab_game) + "\n")
+
+            ab_boards: list[tuple[list[int], list[int]]] = []
+            b_cells: list[int] = []
+            w_cells: list[int] = []
+            for p_idx, sq in enumerate(ab_game["mv"]):
+                x, y = (int(t) for t in sq.split(","))
+                if p_idx >= ab_game["op"]:
+                    ab_boards.append((list(b_cells), list(w_cells)) if (p_idx & 1) == 0 else (list(w_cells), list(b_cells)))
+                (b_cells if (p_idx & 1) == 0 else w_cells).append(y * BOARD_SIZE + x)
+
+            all_boards = mcts_boards + ab_boards
+            tea_wlds = [(0.4, 0.4, 0.2)] * len(mcts_boards) + [(0.4, 0.4, 0.2)] * len(ab_boards)
+            tea_pols = []
+            for own_c, opp_c in all_boards:
+                p = np.zeros(HW, dtype=np.float32)
+                occ = set(own_c) | set(opp_c)
+                for c in range(HW):
+                    if c not in occ:
+                        p[c] = 1.0
+                        break
+                tea_pols.append(p)
+            _write_teacher_shard(tea_dir / "t0.npz", all_boards, tea_wlds, tea_pols)
+
+            cfg_p = root / "build_td0.yaml"
+            cfg_p.write_text(
+                yaml.safe_dump(
+                    {
+                        "output_dir": str(out_dir),
+                        "shard_prefix": "td0test",
+                        "shard_size": 100,
+                        "num_buckets": 2,
+                        "seed": 42,
+                        "total_rows": 8,
+                        "mcts_rows": 4,
+                        "ab_rows": 4,
+                        "ply_lt55_frac": 1.0,
+                        "ply_ge55_frac": 0.0,
+                        "kd_alpha": 0.75,
+                        "mcts_draw_keep_prob": 0.50,
+                        "ab_draw_keep_prob": 0.50,
+                        "mcts_td0_weight": 0.20,
+                        "ab_td0_weight": 0.20,
+                        "ab_bd_policy": "strict_empty",
+                        "ab_draw_cap_policy": "drop_all",
+                        "mcts_parity_policy": "drop_invalid",
+                        "min_ab_record_version": 2,
+                        "auto_profile": False,
+                        "workers": 1,
+                        "overwrite": True,
+                        "teacher_sources": [{"name": "t0", "src_dir": str(tea_dir), "mode": "evalraw_npz"}],
+                        "raw_mcts_sources": [{"name": "m0", "src_dir": str(mcts_dir)}],
+                        "raw_ab_sources": [{"name": "a0", "src_dir": str(ab_dir), "default_version": 2}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_build_config(cfg_p)
+            manifest = run_build(cfg)
+            # MCTS: wld_search = 0.75*[0.4,0.4,0.2] + 0.25*[0.2,0.2,0.6] = [0.35,0.35,0.30]
+            # with mcts_td0_weight=0.20 and td0=[1,0,0]:
+            # blended = 0.80*[0.35,0.35,0.30] + 0.20*[1,0,0] = [0.48, 0.28, 0.24]
+            self.assertAlmostEqual(manifest["mcts"]["blended_mean_wld"][0], 0.48, places=4)
+            self.assertAlmostEqual(manifest["mcts"]["blended_mean_wld"][1], 0.28, places=4)
+            self.assertAlmostEqual(manifest["mcts"]["blended_mean_wld"][2], 0.24, places=4)
+            # AB: sc=0 -> WinrateModel=[0.5,0.5,0.0]; ab_value_to_wld uses t=(ply-op)/(n_mv-op-1) in {0, 1/3, 2/3, 1}
+            # with lam = 0.75*(1-t) in {0.75, 0.50, 0.25, 0.00} on alternating [L, W, L, W]:
+            # aw_w = [0.375, 0.75, 0.125, 1.0] -> mean aw = [0.5625, 0.4375, 0.0],
+            # wld_search = 0.75*[0.4,0.4,0.2] + 0.25*[0.5625,0.4375,0.0] = [0.440625, 0.409375, 0.15]
+            # with ab_td0_weight=0.20 and mean outcome=[0.5,0.5,0.0]:
+            # blended = 0.80*[0.440625,0.409375,0.15] + 0.20*[0.5,0.5,0.0] = [0.4525, 0.4275, 0.12]
+            self.assertAlmostEqual(manifest["ab"]["blended_mean_wld"][0], 0.4525, places=4)
+            self.assertAlmostEqual(manifest["ab"]["blended_mean_wld"][1], 0.4275, places=4)
+            self.assertAlmostEqual(manifest["ab"]["blended_mean_wld"][2], 0.12, places=4)
+            # Also verify lineage & profile provenance forward both td0 weights
+            from datagen.dataset_profile import extract_manifest_provenance
+            prov = extract_manifest_provenance(manifest)
+            self.assertAlmostEqual(prov["mcts_td0_weight"], 0.20, places=6)
+            self.assertAlmostEqual(prov["ab_td0_weight"], 0.20, places=6)
+
+            # Invalid weights must fail closed
+            for bad_field, bad_val in (("mcts_td0_weight", 1.5), ("ab_td0_weight", -0.1), ("mcts_td0_weight", True)):
+                bad_cfg = load_build_config(cfg_p)
+                setattr(bad_cfg, bad_field, bad_val)
+                with self.assertRaises(ValueError):
+                    validate_build_config(bad_cfg)
+
 
 if __name__ == "__main__":
     unittest.main()
