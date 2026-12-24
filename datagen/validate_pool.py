@@ -332,7 +332,7 @@ def _validate_npz_pool(
     dropped_d_sum = 0.0
     dropped_abs_v_sum = 0.0
     dropped_ply_sum = 0
-    wld_source = "teacher" if kind == "teacher" else "td0"
+    wld_sources_seen: set[str] = set()
 
     reservoir: list[dict[str, Any]] = []
     eligible_seen = 0
@@ -365,10 +365,11 @@ def _validate_npz_pool(
                 if has_td4:
                     wld = gt[:, 16:19]
                     td0_wld = gt[:, 0:3]
-                    wld_source = "td4"
+                    wld_sources_seen.add("td4")
                 else:
                     wld = gt[:, 0:3]
                     td0_wld = None
+                    wld_sources_seen.add("td0")
                 pt_raw = z["policyTargetsNCMove"]
                 if pt_raw.ndim != 3 or pt_raw.shape[0] != n or pt_raw.shape[1] < 1 or pt_raw.shape[2] < HW:
                     raise ValueError(f"Shard {fp} policyTargetsNCMove shape {pt_raw.shape} incompatible with N={n}")
@@ -384,6 +385,7 @@ def _validate_npz_pool(
                     raise ValueError(f"Teacher shard {fp} missing {wld_k} or teacher_pol")
                 wld = z[wld_k].astype(np.float32, copy=False)
                 td0_wld = None
+                wld_sources_seen.add("teacher")
                 pt_raw = z["teacher_pol"]
                 if wld.ndim != 2 or wld.shape != (n, 3):
                     raise ValueError(f"Teacher shard {fp} {wld_k} shape {wld.shape} != ({n}, 3)")
@@ -537,6 +539,16 @@ def _validate_npz_pool(
                 "soft_draw_frac": None,
             }
 
+    if len(wld_sources_seen) > 1:
+        wld_source = "mixed"
+    elif len(wld_sources_seen) == 1:
+        wld_source = next(iter(wld_sources_seen))
+    else:
+        wld_source = "teacher" if kind == "teacher" else "td0"
+
+    exact_legal_mean_d = float(legal_wld_sum[2] / legal_val_rows) if legal_val_rows > 0 else None
+    exact_legal_soft_draw_frac = float(legal_soft_draw_rows / legal_val_rows) if legal_val_rows > 0 else None
+
     stats = {
         "kind": kind,
         "wld_source": wld_source,
@@ -548,10 +560,10 @@ def _validate_npz_pool(
         "legal_mean_wld": (
             [round(float(x / legal_val_rows), 5) for x in legal_wld_sum] if legal_val_rows > 0 else None
         ),
-        "legal_mean_d": round(float(legal_wld_sum[2] / legal_val_rows), 5) if legal_val_rows > 0 else None,
+        "legal_mean_d": round(exact_legal_mean_d, 5) if exact_legal_mean_d is not None else None,
         "legal_td0_mean_d": round(legal_td0_d_sum / legal_td0_rows, 5) if legal_td0_rows > 0 else None,
         "legal_mean_abs_v": round(legal_abs_v_sum / legal_val_rows, 5) if legal_val_rows > 0 else None,
-        "legal_soft_draw_frac": round(legal_soft_draw_rows / legal_val_rows, 5) if legal_val_rows > 0 else None,
+        "legal_soft_draw_frac": round(exact_legal_soft_draw_frac, 5) if exact_legal_soft_draw_frac is not None else None,
         "legal_near_mate_frac": round(legal_near_mate_rows / legal_val_rows, 5) if legal_val_rows > 0 else None,
         "legal_mean_ply": round(legal_ply_sum / legal_val_rows, 2) if legal_val_rows > 0 else None,
         "legal_ply_bands": legal_ply_bands,
@@ -574,6 +586,10 @@ def _validate_npz_pool(
         "early_ply_1_6_rows": early_rows,
         "early_ply_1_6_invalid_parity_frac": round(early_invalid_parity_rows / max(early_rows, 1), 6) if early_rows else 0.0,
         "early_ply_1_6_near_mate_frac": round(early_near_mate_rows / max(early_rows, 1), 6) if early_rows else 0.0,
+        "_exact_draw_metrics": {
+            "legal_mean_d": exact_legal_mean_d,
+            "legal_soft_draw_frac": exact_legal_soft_draw_frac,
+        },
     }
     return stats, samples
 
@@ -760,6 +776,7 @@ def _validate_ab_pool(
             "frac": round(bc / max(total_rows, 1), 5) if total_rows > 0 else 0.0,
             "row_draw_game_frac": round(ab_band_draw_rows[b_name] / bc, 5) if bc > 0 else None,
         }
+    exact_row_draw_game_frac = float(row_draw_game_rows / total_rows) if total_rows > 0 else None
     stats = {
         "kind": "ab",
         "shards_discovered": len(files),
@@ -769,7 +786,7 @@ def _validate_ab_pool(
         "total_rows": total_rows,
         "end_reason_hist": end_reason_hist,
         "game_draw_frac": round(draw_games / valid_games, 5) if valid_games > 0 else None,
-        "row_draw_game_frac": round(row_draw_game_rows / total_rows, 5) if total_rows > 0 else None,
+        "row_draw_game_frac": round(exact_row_draw_game_frac, 5) if exact_row_draw_game_frac is not None else None,
         "legal_mean_ply": round(ply_sum / total_rows, 2) if total_rows > 0 else None,
         "legal_ply_bands": ab_ply_bands,
         "bad_schema_games": bad_schema_games,
@@ -783,6 +800,9 @@ def _validate_ab_pool(
         "top1_on_occ_rows": 0,
         "early_ply_1_6_rows": early_rows,
         "early_ply_1_6_near_mate_frac": round(early_near_mate_rows / max(early_rows, 1), 6) if early_rows else 0.0,
+        "_exact_draw_metrics": {
+            "row_draw_game_frac": exact_row_draw_game_frac,
+        },
     }
     return stats, samples
 
@@ -883,27 +903,49 @@ def validate_pool(
             f"(n={stats['early_ply_1_6_rows']}; likely unbalanced/handicap opening corruption)"
         )
 
+    exact_draw = stats.pop("_exact_draw_metrics", {})
+
     if max_legal_mean_d is not None:
         if kind == "ab":
-            ab_rd = stats.get("row_draw_game_frac")
-            if ab_rd is not None and float(ab_rd) > float(max_legal_mean_d):
+            ab_rd = exact_draw.get("row_draw_game_frac")
+            if ab_rd is None:
                 violations.append(
-                    f"AB row_draw_game_frac {float(ab_rd):.2%} exceeds max_legal_mean_d {float(max_legal_mean_d):.2%}"
+                    f"AB row_draw_game_frac unavailable (0 valid rows) while max_legal_mean_d={float(max_legal_mean_d):.2%} is enforced"
+                )
+            elif float(ab_rd) > float(max_legal_mean_d):
+                violations.append(
+                    f"AB row_draw_game_frac {float(ab_rd):.6f} exceeds max_legal_mean_d {float(max_legal_mean_d):.6f}"
                 )
         else:
-            leg_d = stats.get("legal_mean_d")
-            if leg_d is not None and float(leg_d) > float(max_legal_mean_d):
+            if stats.get("wld_source") == "mixed":
                 violations.append(
-                    f"Legal-parity mean draw rate ({stats.get('wld_source', 'wld')}) {float(leg_d):.2%} "
-                    f"exceeds max_legal_mean_d {float(max_legal_mean_d):.2%}"
+                    "Mixed TD0-only and TD4 shards cannot be evaluated under max_legal_mean_d (wld_source='mixed')"
+                )
+            leg_d = exact_draw.get("legal_mean_d")
+            if leg_d is None:
+                violations.append(
+                    f"Legal-parity mean draw rate unavailable (0 legal valid rows) while max_legal_mean_d={float(max_legal_mean_d):.2%} is enforced"
+                )
+            elif float(leg_d) > float(max_legal_mean_d):
+                violations.append(
+                    f"Legal-parity mean draw rate ({stats.get('wld_source', 'wld')}) {float(leg_d):.6f} "
+                    f"exceeds max_legal_mean_d {float(max_legal_mean_d):.6f}"
                 )
 
     if max_legal_soft_draw_frac is not None and kind != "ab":
-        leg_sd = stats.get("legal_soft_draw_frac")
-        if leg_sd is not None and float(leg_sd) > float(max_legal_soft_draw_frac):
+        if stats.get("wld_source") == "mixed":
             violations.append(
-                f"Legal-parity soft_draw_frac {float(leg_sd):.2%} exceeds max_legal_soft_draw_frac "
-                f"{float(max_legal_soft_draw_frac):.2%}"
+                "Mixed TD0-only and TD4 shards cannot be evaluated under max_legal_soft_draw_frac (wld_source='mixed')"
+            )
+        leg_sd = exact_draw.get("legal_soft_draw_frac")
+        if leg_sd is None:
+            violations.append(
+                f"Legal-parity soft_draw_frac unavailable (0 legal valid rows) while max_legal_soft_draw_frac={float(max_legal_soft_draw_frac):.2%} is enforced"
+            )
+        elif float(leg_sd) > float(max_legal_soft_draw_frac):
+            violations.append(
+                f"Legal-parity soft_draw_frac {float(leg_sd):.6f} exceeds max_legal_soft_draw_frac "
+                f"{float(max_legal_soft_draw_frac):.6f}"
             )
 
     momoku_res: dict[str, Any] | None = None

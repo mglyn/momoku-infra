@@ -1252,6 +1252,54 @@ class TestDrawRateTrackingAndGates(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_pool(mcts_dir, kind="mcts", max_legal_mean_d=1.2)
 
+            # R1-04: unrounded exact comparison must reject 0.480004 > 0.48
+            edge_dir = root / "mcts_edge"
+            edge_dir.mkdir()
+            _write_mcts_shard(
+                edge_dir / "s0.npz",
+                [([112, 113], [97, 98])],
+                [(0.259998, 0.259998, 0.480004)],
+                [114],
+            )
+            res_edge = validate_pool(edge_dir, kind="mcts", max_legal_mean_d=0.48)
+            self.assertFalse(res_edge["pass"])
+            self.assertTrue(any("max_legal_mean_d" in v for v in res_edge["violations"]))
+
+            # R1-03: 0 legal rows under relaxed parity must still fail closed when draw cap is set
+            all_bad_dir = root / "mcts_all_bad"
+            all_bad_dir.mkdir()
+            _write_mcts_shard(
+                all_bad_dir / "s0.npz",
+                [([112, 113, 127], [97])],
+                [(0.98, 0.0, 0.02)],
+                [114],
+            )
+            res_none = validate_pool(
+                all_bad_dir,
+                kind="mcts",
+                max_invalid_parity_frac=1.0,
+                max_early_near_mate_frac=1.0,
+                max_legal_mean_d=0.50,
+            )
+            self.assertFalse(res_none["pass"])
+            self.assertTrue(any("unavailable" in v for v in res_none["violations"]))
+
+            # R1-01: mixing TD4 and TD0-only shards marks wld_source='mixed' and fails closed under draw cap
+            mix_dir = root / "mcts_mixed_src"
+            mix_dir.mkdir()
+            _write_mcts_shard(mix_dir / "s0_td4.npz", [([112, 113], [97, 98])], [(0.1, 0.1, 0.8)], [114])
+            bn_td0 = np.zeros((1, 22, PACKED_BYTES), dtype=np.uint8)
+            bn_td0[0, :3, :] = _pack_board([112, 114], [97, 98])
+            gt_td0 = np.zeros((1, 3), dtype=np.float32)
+            gt_td0[0] = (0.45, 0.45, 0.10)
+            pt_td0 = np.zeros((1, 2, HW + 1), dtype=np.float32)
+            pt_td0[0, 0, 115] = 1.0
+            np.savez(mix_dir / "s1_td0.npz", binaryInputNCHWPacked=bn_td0, globalTargetsNC=gt_td0, policyTargetsNCMove=pt_td0)
+            res_mix = validate_pool(mix_dir, kind="mcts", max_legal_mean_d=0.50)
+            self.assertEqual(res_mix["stats"]["wld_source"], "mixed")
+            self.assertFalse(res_mix["pass"])
+            self.assertTrue(any("wld_source='mixed'" in v for v in res_mix["violations"]))
+
     def test_validate_pool_ab_tracks_draw_rates_and_enforces_cap(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1322,15 +1370,16 @@ class TestDrawRateTrackingAndGates(unittest.TestCase):
                 [(0.2, 0.2, 0.6)] * 4,
                 [120, 121, 122, 123],
             )
-            # 1 legal AB game (op=3, 6 searched plies -> 6 boards)
+            # 1 genuinely non-five legal AB draw game (op=3, 4 searched plies -> 4 boards;
+            # spread across even columns so zero 5-in-a-row and zero D4 collision with center MCTS boards).
             ab_game = {
                 "v": 2,
-                "mv": ["7,7", "7,8", "8,7", "8,8", "9,7", "9,8", "10,7", "10,8", "11,7"],
+                "mv": ["0,0", "0,2", "2,0", "2,2", "4,0", "4,2", "6,0"],
                 "op": 3,
-                "sc": [0, 0, 0, 0, 0, 0],
-                "dp": [12] * 6,
-                "bd": [""] * 6,
-                "pt": [0] * 6,
+                "sc": [0, 0, 0, 0],
+                "dp": [12] * 4,
+                "bd": [""] * 4,
+                "pt": [0] * 4,
                 "w": "D",
                 "end": "draw_score",
             }
@@ -1400,9 +1449,18 @@ class TestDrawRateTrackingAndGates(unittest.TestCase):
             self.assertEqual(m_st["teacher_mean_wld"], [0.4, 0.4, 0.2])
             self.assertEqual(m_st["blended_mean_wld"], [0.35, 0.35, 0.3])
             self.assertAlmostEqual(m_st["blended_soft_draw_frac"], 0.0, places=5)
+            # For AB draw game with sc=0 on all 4 searched plies (step=[0,1,2,3], t=step/3, lam=0.75*(1-t)):
+            # at sc=0, WinrateModel(0, T=200) -> [0.5, 0.5, 0.0]; outcome w='D' -> [0.0, 0.0, 1.0].
+            # Mean lambda = mean([0.75, 0.50, 0.25, 0.0]) = 0.375 ->
+            # raw AB mean WLD = [0.5*0.375, 0.5*0.375, 1.0 - 0.375] = [0.1875, 0.1875, 0.625]
+            # blended = 0.75*[0.5, 0.4, 0.1] + 0.25*[0.1875, 0.1875, 0.625] = [0.421875, 0.346875, 0.23125]
             self.assertEqual(a_st["teacher_mean_wld"], [0.5, 0.4, 0.1])
-            self.assertIsNotNone(a_st["raw_mean_wld"])
-            self.assertIsNotNone(a_st["blended_mean_wld"])
+            self.assertAlmostEqual(a_st["raw_mean_wld"][0], 0.1875, places=4)
+            self.assertAlmostEqual(a_st["raw_mean_wld"][1], 0.1875, places=4)
+            self.assertAlmostEqual(a_st["raw_mean_wld"][2], 0.625, places=4)
+            self.assertAlmostEqual(a_st["blended_mean_wld"][0], 0.42188, places=4)
+            self.assertAlmostEqual(a_st["blended_mean_wld"][1], 0.34688, places=4)
+            self.assertAlmostEqual(a_st["blended_mean_wld"][2], 0.23125, places=4)
             # Global mean_d must equal exact 50/50 average of MCTS blended D and AB blended D
             expected_global_d = 0.5 * (m_st["blended_mean_wld"][2] + a_st["blended_mean_wld"][2])
             self.assertAlmostEqual(manifest["mean_wld"][2], expected_global_d, places=4)

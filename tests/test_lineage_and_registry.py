@@ -395,6 +395,15 @@ class TestDataRegistryAndLineage(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "measured_stats.legal_mean_d"):
                 lineage.load_registry(bad_bool)
 
+            # Duplicate whitespace-normalized band key must fail closed (R1-05)
+            bad_dup_band = root / "bad_dup_band.yaml"
+            bad_dup_band.write_text(
+                base_yaml + "    measured_stats:\n      ply_bands_mean_d:\n        '16-35': 0.30\n        '16-35 ': 0.50\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "duplicate normalized band key"):
+                lineage.load_registry(bad_dup_band)
+
             # Half-level WLD breakdown propagates into model_lineage.json and format_lineage_trace
             ds_dir = root / "ds_half"
             ds_dir.mkdir()
