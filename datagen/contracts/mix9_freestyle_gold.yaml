@@ -58,6 +58,10 @@ rules:
     max: 0.350
     severity: error
     description: Keep global draw probability inside the sharp 0-handicap Mix9sVQ sweet spot (recalibrated from legacy 0.340 which was artificially lowered by ~16% illegal 2-stone handicap near-mate rows; all midgame/endgame band caps and soft_draw_frac <= 0.215 remain unchanged).
+  - metric: global.mean_d
+    max: 0.325
+    severity: warn
+    description: Warn when global mean_d drifts above the 0.29-0.325 sharp sweet spot (e.g. high-draw legal MCTS + generous ab_draw_keep_prob, as seen in exp14a mean_d=0.3414).
   - metric: global.mean_abs_v
     min: 0.525
     severity: error
@@ -72,6 +76,32 @@ rules:
     description: Preserve sufficient tactical/forcing positions (|W-L| >= 0.985) on 0-handicap legal Freestyle data (recalibrated from legacy 0.235 which was inflated by 16% illegal 2-stone handicap rows).
 
   # --- Critical Midgame & Early-Endgame Fine Ply Bands (Where -45 Elo Regression Occurred) ---
+  - metric: ply_bands.16-25.mean_d
+    max: 0.340
+    severity: error
+    description: Prevent early-midgame 16-25 draw inflation (where >50% of white-box game outcomes are decided).
+  - metric: ply_bands.16-25.mean_abs_v
+    min: 0.500
+    severity: error
+    description: Maintain 16-25 early-midgame value sharpness.
+  - metric: ply_bands.16-25.soft_draw_frac
+    max: 0.220
+    severity: error
+    description: Cap 16-25 dead-draw concentration.
+
+  - metric: ply_bands.26-35.mean_d
+    max: 0.370
+    severity: error
+    description: Prevent core-midgame 26-35 draw inflation.
+  - metric: ply_bands.26-35.mean_abs_v
+    min: 0.520
+    severity: error
+    description: Maintain 26-35 core-midgame value sharpness.
+  - metric: ply_bands.26-35.soft_draw_frac
+    max: 0.265
+    severity: error
+    description: Cap 26-35 dead-draw concentration.
+
   - metric: ply_bands.36-45.mean_d
     max: 0.395
     severity: error

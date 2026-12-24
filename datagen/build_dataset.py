@@ -2518,6 +2518,20 @@ def _phase3_and_4_blend_and_write(
     ab_ge80_draw_cap = 0
     ab_ge80_total = 0
 
+    mcts_raw_wld_sum = np.zeros(3, dtype=np.float64)
+    mcts_tea_wld_sum = np.zeros(3, dtype=np.float64)
+    mcts_blend_wld_sum = np.zeros(3, dtype=np.float64)
+    mcts_raw_abs_v_sum = 0.0
+    mcts_blend_abs_v_sum = 0.0
+    mcts_blend_soft_draw = 0
+
+    ab_raw_wld_sum = np.zeros(3, dtype=np.float64)
+    ab_tea_wld_sum = np.zeros(3, dtype=np.float64)
+    ab_blend_wld_sum = np.zeros(3, dtype=np.float64)
+    ab_raw_abs_v_sum = 0.0
+    ab_blend_abs_v_sum = 0.0
+    ab_blend_soft_draw = 0
+
     stats = {
         "mcts_total_in": 0,
         "mcts_tea_hit": 0,
@@ -2648,6 +2662,16 @@ def _phase3_and_4_blend_and_write(
                         keep = emit_rows(m_arr["board"][sl], m_arr["stm"][sl], m_arr["ply"][sl], 0, m_arr["src_id"][sl], wld, pol)
                         kept_sl = sl[keep]
                         if len(kept_sl) > 0:
+                            mw_k = mw[keep].astype(np.float64, copy=False)
+                            bw_k = bw[keep].astype(np.float64, copy=False)
+                            bl_k = wld[keep].astype(np.float64, copy=False)
+                            mcts_raw_wld_sum += mw_k.sum(axis=0)
+                            mcts_tea_wld_sum += bw_k.sum(axis=0)
+                            mcts_blend_wld_sum += bl_k.sum(axis=0)
+                            mcts_raw_abs_v_sum += float(np.abs(mw_k[:, 0] - mw_k[:, 1]).sum())
+                            bl_abs_v = np.abs(bl_k[:, 0] - bl_k[:, 1])
+                            mcts_blend_abs_v_sum += float(bl_abs_v.sum())
+                            mcts_blend_soft_draw += int(((bl_k[:, 2] >= 0.60) & (bl_abs_v < 0.20)).sum())
                             ply_k = m_arr["ply"][kept_sl]
                             stats["mcts_mid_kept"] += int((ply_k < 55).sum())
                             stats["mcts_end_kept"] += int((ply_k >= 55).sum())
@@ -2708,6 +2732,16 @@ def _phase3_and_4_blend_and_write(
                         keep = emit_rows(a_arr["board"][sl], a_arr["stm"][sl], a_arr["ply"][sl], 1, a_arr["src_id"][sl], wld, pol)
                         kept_sl = sl[keep]
                         if len(kept_sl) > 0:
+                            aw_k = aw[keep].astype(np.float64, copy=False)
+                            bw_k = bw[keep].astype(np.float64, copy=False)
+                            bl_k = wld[keep].astype(np.float64, copy=False)
+                            ab_raw_wld_sum += aw_k.sum(axis=0)
+                            ab_tea_wld_sum += bw_k.sum(axis=0)
+                            ab_blend_wld_sum += bl_k.sum(axis=0)
+                            ab_raw_abs_v_sum += float(np.abs(aw_k[:, 0] - aw_k[:, 1]).sum())
+                            bl_abs_v = np.abs(bl_k[:, 0] - bl_k[:, 1])
+                            ab_blend_abs_v_sum += float(bl_abs_v.sum())
+                            ab_blend_soft_draw += int(((bl_k[:, 2] >= 0.60) & (bl_abs_v < 0.20)).sum())
                             ply_k = a_arr["ply"][kept_sl]
                             stats["ab_mid_kept"] += int((ply_k < 55).sum())
                             stats["ab_end_kept"] += int((ply_k >= 55).sum())
@@ -2826,6 +2860,12 @@ def _phase3_and_4_blend_and_write(
             "total_kept": mcts_total_kept,
             "unique_boards": stats["mcts_unique_boards"],
             "natural_dup_factor": round(mcts_total_kept / max(stats["mcts_unique_boards"], 1), 4),
+            "raw_mean_wld": [round(float(x / mcts_total_kept), 5) for x in mcts_raw_wld_sum] if mcts_total_kept > 0 else None,
+            "teacher_mean_wld": [round(float(x / mcts_total_kept), 5) for x in mcts_tea_wld_sum] if mcts_total_kept > 0 else None,
+            "blended_mean_wld": [round(float(x / mcts_total_kept), 5) for x in mcts_blend_wld_sum] if mcts_total_kept > 0 else None,
+            "raw_mean_abs_v": round(mcts_raw_abs_v_sum / mcts_total_kept, 5) if mcts_total_kept > 0 else None,
+            "blended_mean_abs_v": round(mcts_blend_abs_v_sum / mcts_total_kept, 5) if mcts_total_kept > 0 else None,
+            "blended_soft_draw_frac": round(mcts_blend_soft_draw / mcts_total_kept, 5) if mcts_total_kept > 0 else None,
             "per_source_kept": {ms.name: int(mcts_src_counts[i]) for i, ms in enumerate(cfg.raw_mcts_sources)},
         },
         "ab_stats": {
@@ -2837,6 +2877,12 @@ def _phase3_and_4_blend_and_write(
             "total_kept": ab_total_kept,
             "unique_boards": stats["ab_unique_boards"],
             "natural_dup_factor": round(ab_total_kept / max(stats["ab_unique_boards"], 1), 4),
+            "raw_mean_wld": [round(float(x / ab_total_kept), 5) for x in ab_raw_wld_sum] if ab_total_kept > 0 else None,
+            "teacher_mean_wld": [round(float(x / ab_total_kept), 5) for x in ab_tea_wld_sum] if ab_total_kept > 0 else None,
+            "blended_mean_wld": [round(float(x / ab_total_kept), 5) for x in ab_blend_wld_sum] if ab_total_kept > 0 else None,
+            "raw_mean_abs_v": round(ab_raw_abs_v_sum / ab_total_kept, 5) if ab_total_kept > 0 else None,
+            "blended_mean_abs_v": round(ab_blend_abs_v_sum / ab_total_kept, 5) if ab_total_kept > 0 else None,
+            "blended_soft_draw_frac": round(ab_blend_soft_draw / ab_total_kept, 5) if ab_total_kept > 0 else None,
             "per_source_kept": {ab.name: int(ab_src_counts[i]) for i, ab in enumerate(cfg.raw_ab_sources)},
             "bd_hist": {_CODE_TO_BD[i]: int(ab_bd_counts[i]) for i in range(6)},
             "end_reason_hist": {_CODE_TO_END[i]: int(ab_end_counts[i]) for i in range(5)},
