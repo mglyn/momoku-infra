@@ -131,6 +131,14 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
   1. `eval/model_checkup.py` `WHITEBOX_UCI_OPTIONS` now includes **`("PolicyPruneMaxDepth", 0)`** (`WB6`). Never compare legacy `WB5` scores with `WB6`.
   2. All raw pools are now registered in [`datagen/data_registry.yaml`](../datagen/data_registry.yaml) and documented in [`docs/DATA_REGISTRY.md`](DATA_REGISTRY.md). Production dataset builds MUST set `registry_path: datagen/data_registry.yaml`, `allow_deprecated_pools: false`, and `min_ab_record_version: 2` so `build_dataset.py` rejects deprecated pools and `v1` missing-`bd` AB records fail-closed and writes complete `pool_lineage` into `manifest.json`.
 
+### 3.12 KataGomo `PL[W]` 2-Stone Handicap Leakage & High-Draw Legal MCTS Exposure (`MCTS-v3-gold`, `exp14a`)
+- **Symptom**: Pre-PR #36 KataGomo MCTS pools (`MCTS-v3-gold`, `MCTS-v5-tight`) contained `15.82%` / `18.46%` (`1,652,644` raw rows) illegal 2-stone Freestyle handicap states (`own - opp not in {0, -1}`, `D = 0.01–0.02`, `|v| = 0.97–0.98`, `mean_ply = 12–14`) because KataGomo ignored `PL[W]` on `AB/AW` startPoses. Filtering them via `mcts_parity_policy: drop_invalid` in `exp14a` cleanly repaired opening and balanced slices (`open_5_12 Top-1: 49.88% → 51.33%`, `bal_lt020 Sp: 0.0885 → 0.1170`), **yet** `exp14a` (`15M`, `12.70M` unique) trailed `P11_clean17m` (`17M`, `14.64M` unique) by `-46.3 Elo` in True `WB6` (`-145.54` vs `-99.20`).
+- **Root cause**: Full-pool audit (`10,072,159` rows) showed that once the `15.82%` blowout handicap rows are removed from `MCTS-v3-gold`, its remaining `84.18%` (`6,591,760`) legal rows carry a **`53.86%` draw rate** (`|v| = 0.4220, mean_ply = 40.8`; vs `MCTS-v5-tight` legal `D = 0.4189, |v| = 0.4971, mean_ply = 30.9`). Stacking `-13.2%` fewer unique boards with `ab_draw_keep_prob: 0.35 → 0.62` pushed dataset `mean_d` from `0.2878 → 0.3414` (Oracle `mid13_30_bal D = 0.5068` vs `OFFICIAL 0.4254`) and depressed `ply 13-30` Value (`Sp 13-30: 0.5726 → 0.5439`).
+- **Solution**:
+  1. Always enforce `mcts_parity_policy: drop_invalid` (or `reject` on newly generated 0-handicap pools) and `mcts_max_ply: 95` / `ab_max_ply: 95`, and run `datagen/validate_pool.py` (including Momoku official cross-check) before every build.
+  2. Never pick `ab_draw_keep_prob` blindly — compute it against the **post-parity-filter** MCTS draw rate (targeting `mean_d ≈ 0.29–0.31` when pairing with `MCTS-v3-gold`), and generate fresh 0-handicap MCTS pools with higher tactical decisiveness rather than relying on `MCTS-v3-gold` alone.
+  3. Always keep `ab_bestmove_policy_weight >= 0.10` (`+20.15 Elo` True `WB6` in `exp14b` vs `exp14a`), and do not enable full-strength global `value_direction_lambda = 0.10` (`+39.16 Elo` Default but `-27.63 Elo` True `WB6` in `exp15`).
+
 ---
 
 ## 4. Infrastructure & Ops Pitfalls
