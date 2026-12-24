@@ -315,6 +315,8 @@ def _validate_npz_pool(
             if "binaryInputNCHWPacked" not in keys:
                 raise ValueError(f"Shard {fp} missing binaryInputNCHWPacked")
             bn = z["binaryInputNCHWPacked"]
+            if bn.ndim != 3 or bn.shape[2] != PACKED_BYTES:
+                raise ValueError(f"Unexpected binaryInputNCHWPacked shape {bn.shape} in {fp}")
             n = int(bn.shape[0])
             if n == 0:
                 continue
@@ -326,13 +328,27 @@ def _validate_npz_pool(
                 raise ValueError(f"Unexpected binaryInputNCHWPacked shape {bn.shape} in {fp}")
 
             if kind in ("mcts", "dataset"):
+                if "globalTargetsNC" not in keys or "policyTargetsNCMove" not in keys:
+                    raise ValueError(f"Shard {fp} missing globalTargetsNC or policyTargetsNCMove for kind={kind!r}")
                 gt = z["globalTargetsNC"].astype(np.float32, copy=False)
+                if gt.ndim != 2 or gt.shape[0] != n or gt.shape[1] < 3:
+                    raise ValueError(f"Shard {fp} globalTargetsNC shape {gt.shape} incompatible with N={n}")
                 wld = gt[:, 16:19] if gt.shape[1] >= 19 else gt[:, 0:3]
-                pol = z["policyTargetsNCMove"][:, 0, :HW].astype(np.float32, copy=False)
+                pt_raw = z["policyTargetsNCMove"]
+                if pt_raw.ndim != 3 or pt_raw.shape[0] != n or pt_raw.shape[1] < 1 or pt_raw.shape[2] < HW:
+                    raise ValueError(f"Shard {fp} policyTargetsNCMove shape {pt_raw.shape} incompatible with N={n}")
+                pol = pt_raw[:, 0, :HW].astype(np.float32, copy=False)
             else:
                 wld_k = "teacher_wld" if "teacher_wld" in keys else "teacher_val"
+                if wld_k not in keys or "teacher_pol" not in keys:
+                    raise ValueError(f"Teacher shard {fp} missing {wld_k} or teacher_pol")
                 wld = z[wld_k].astype(np.float32, copy=False)
-                pol = z["teacher_pol"][:, :HW].astype(np.float32, copy=False)
+                pt_raw = z["teacher_pol"]
+                if wld.ndim != 2 or wld.shape != (n, 3):
+                    raise ValueError(f"Teacher shard {fp} {wld_k} shape {wld.shape} != ({n}, 3)")
+                if pt_raw.ndim != 2 or pt_raw.shape[0] != n or pt_raw.shape[1] < HW:
+                    raise ValueError(f"Teacher shard {fp} teacher_pol shape {pt_raw.shape} incompatible with N={n}")
+                pol = pt_raw[:, :HW].astype(np.float32, copy=False)
 
             own = np.unpackbits(own_p, axis=1, bitorder="big")[:, :HW]
             opp = np.unpackbits(opp_p, axis=1, bitorder="big")[:, :HW]
@@ -446,6 +462,7 @@ def _validate_ab_pool(
     bad_schema_games = 0
     bad_version_games = 0
     overlap_games = 0
+    terminal_five_rows = 0
     early_rows = 0
     early_near_mate_rows = 0
     reservoir: list[dict[str, Any]] = []
@@ -468,6 +485,8 @@ def _validate_ab_pool(
                     or not isinstance(scs, list)
                     or type(op) is not int
                     or op < 0
+                    or not mvs
+                    or not scs
                     or len(mvs) != op + len(scs)
                     or w not in ("B", "W", "D")
                 ):
@@ -482,20 +501,78 @@ def _validate_ab_pool(
                     if not isinstance(bds, list) or len(bds) != len(scs):
                         bad_schema_games += 1
                         continue
-                if len(set(mvs)) != len(mvs):
+
+                # Parse exact board coordinates, reject out-of-range / malformed / duplicate cells
+                cells: list[int] = []
+                seen_cells: set[int] = set()
+                coord_ok = True
+                dup_found = False
+                for sq in mvs:
+                    if not isinstance(sq, str):
+                        coord_ok = False
+                        break
+                    parts = sq.split(",")
+                    if len(parts) != 2:
+                        coord_ok = False
+                        break
+                    try:
+                        x, y = int(parts[0]), int(parts[1])
+                    except ValueError:
+                        coord_ok = False
+                        break
+                    if not (0 <= x < BOARD_SIZE and 0 <= y < BOARD_SIZE):
+                        coord_ok = False
+                        break
+                    c = y * BOARD_SIZE + x
+                    if c in seen_cells:
+                        dup_found = True
+                        break
+                    seen_cells.add(c)
+                    cells.append(c)
+                if not coord_ok:
+                    bad_schema_games += 1
+                    continue
+                if dup_found:
                     overlap_games += 1
                     continue
+
+                # Replay stones step by step: allow a legal 5-in-a-row ONLY on the final move of the game;
+                # any earlier 5-in-a-row means subsequent training plies are post-terminal illegal boards.
+                b_set: set[int] = set()
+                w_set: set[int] = set()
+                already_terminal = False
+                for p_idx in range(op):
+                    target_set = b_set if (p_idx & 1) == 0 else w_set
+                    target_set.add(cells[p_idx])
+                    if _has_five_single(target_set):
+                        already_terminal = True
+
                 total_rows += len(scs)
                 bds = g.get("bd") or [""] * len(scs)
                 pts = g.get("pt") or [0] * len(scs)
                 dps = g.get("dp") or [0] * len(scs)
                 for step, sc in enumerate(scs):
                     ply = op + step
+                    if step > 0:
+                        prev = ply - 1
+                        prev_set = b_set if (prev & 1) == 0 else w_set
+                        prev_set.add(cells[prev])
+                        if _has_five_single(prev_set):
+                            already_terminal = True
+                    if already_terminal:
+                        terminal_five_rows += 1
                     if 1 <= ply <= 6:
                         early_rows += 1
                         if abs(int(sc)) >= 20000:
                             early_near_mate_rows += 1
-                    if momoku_samples > 0 and ply >= 1 and str(bds[step]) == "" and int(pts[step]) == 0 and int(dps[step]) > 0:
+                    if (
+                        momoku_samples > 0
+                        and not already_terminal
+                        and ply >= 1
+                        and str(bds[step]) == ""
+                        and int(pts[step]) == 0
+                        and int(dps[step]) > 0
+                    ):
                         eligible_seen += 1
                         if len(reservoir) < momoku_samples:
                             slot = len(reservoir)
@@ -525,7 +602,7 @@ def _validate_ab_pool(
         "overlap_rows": overlap_games,
         "invalid_stone_parity_rows": 0,
         "invalid_stone_parity_frac": 0.0,
-        "terminal_five_rows": 0,
+        "terminal_five_rows": terminal_five_rows,
         "bad_wld_rows": 0,
         "bad_pol_rows": 0,
         "top1_on_occ_rows": 0,

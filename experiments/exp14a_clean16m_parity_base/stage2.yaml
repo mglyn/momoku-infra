@@ -27,7 +27,9 @@ dataset_args:
   boardsizes: 15
   apply_symmetry: true
   value_td_level: 4
-  vram_budget_gib: 0.0
+  # Leave vram_budget_gib unset so gpu_katago_tensor auto-selects gpu_vram (Full-Step CUDA Graph)
+  # when free_vram - 10 GiB >= dataset size (16M ~= 7.8 GiB fits on 24 GiB 5090 D v2), and
+  # transparently falls back to pinned_ram if VRAM headroom is tighter.
 val_datas:
   - "${POOLS_ROOT}/vdata/vdata_mcts"
   - "${POOLS_ROOT}/vdata/vdata_ab"

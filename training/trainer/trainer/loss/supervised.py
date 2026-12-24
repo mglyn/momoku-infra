@@ -4,6 +4,8 @@ Each loss function handles only its specific computation — no branching on los
 All functions are pure (no closures capturing outer scope).
 """
 
+import math
+
 import torch
 import torch.nn.functional as F
 
@@ -48,8 +50,8 @@ def value_direction_loss(value, value_target, min_decisive=0.25, reduction="mean
             f"got value={tuple(value.shape)} target={tuple(value_target.shape)}"
         )
     min_dec = float(min_decisive)
-    if not (min_dec > 0.0):
-        raise ValueError(f"value_direction_min_decisive must be > 0, got {min_decisive!r}")
+    if not (math.isfinite(min_dec) and min_dec > 0.0):
+        raise ValueError(f"value_direction_min_decisive must be finite and > 0, got {min_decisive!r}")
 
     dz = (value[:, 0] - value[:, 1]).float()
     qw = torch.clamp(value_target[:, 0].float(), min=0.0)
@@ -78,13 +80,17 @@ def value_direction_loss(value, value_target, min_decisive=0.25, reduction="mean
 
 def _parse_value_direction_args(extra_args):
     raw_lam = extra_args.get("value_direction_lambda", 0.0)
+    if isinstance(raw_lam, bool):
+        raise ValueError(f"value_direction_lambda must be a real number, got bool {raw_lam!r}")
     dir_lambda = float(raw_lam) if raw_lam is not None else 0.0
-    if dir_lambda < 0.0:
-        raise ValueError(f"value_direction_lambda must be >= 0, got {raw_lam!r}")
+    if not (math.isfinite(dir_lambda) and dir_lambda >= 0.0):
+        raise ValueError(f"value_direction_lambda must be finite and >= 0, got {raw_lam!r}")
     raw_min_dec = extra_args.get("value_direction_min_decisive", 0.25)
+    if isinstance(raw_min_dec, bool):
+        raise ValueError(f"value_direction_min_decisive must be a real number, got bool {raw_min_dec!r}")
     min_dec = float(raw_min_dec) if raw_min_dec is not None else 0.25
-    if not (min_dec > 0.0):
-        raise ValueError(f"value_direction_min_decisive must be > 0, got {raw_min_dec!r}")
+    if not (math.isfinite(min_dec) and min_dec > 0.0):
+        raise ValueError(f"value_direction_min_decisive must be finite and > 0, got {raw_min_dec!r}")
     return dir_lambda, min_dec
 
 
