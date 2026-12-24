@@ -223,7 +223,21 @@ _FINE_PLY_BAND_MAP: dict[str, tuple[int, int]] = {lbl: (lo, hi) for lbl, lo, hi 
 VALID_TEACHER_MODES = ("paired_teacher", "pure_b24_npz", "evalraw_npz")
 VALID_AB_BD_POLICIES = ("strict_empty", "include_fallback_e")
 VALID_AB_DRAW_CAP_POLICIES = ("keep", "drop_endgame", "drop_all")
+VALID_MCTS_PARITY_POLICIES = ("drop_invalid", "reject", "allow_legacy")
 _SHARD_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_POPCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.int32)
+
+
+def valid_stone_parity_mask(bn: np.ndarray) -> np.ndarray:
+    """Return bool mask (N,) where Freestyle stone parity is legal: own - opp in {0, -1}."""
+    own_b = bn[:, 1, :].copy()
+    opp_b = bn[:, 2, :].copy()
+    own_b[:, PACKED_BYTES - 1] &= np.uint8(0x80)
+    opp_b[:, PACKED_BYTES - 1] &= np.uint8(0x80)
+    own_cnt = _POPCOUNT_LUT[own_b].sum(axis=1)
+    opp_cnt = _POPCOUNT_LUT[opp_b].sum(axis=1)
+    diff = own_cnt - opp_cnt
+    return (diff == 0) | (diff == -1)
 
 TEA_DTYPE = np.dtype(
     [
@@ -250,6 +264,7 @@ RAW_AB_DTYPE = np.dtype(
         ("stm", np.int8),
         ("ply", np.uint8),
         ("win_mate_cell", np.uint8),  # 255 if none
+        ("best_move_cell", np.uint8),  # 255 if none (credible non-mate AB bestmove)
         ("src_id", np.uint16),
         ("bd_code", np.uint8),  # 0="", 1="E", 2="L", 3="U", 4="P", 5="?"
         ("end_code", np.uint8),  # 0="five", 1="draw_score", 2="draw_cap", 3="full", 4="other"
@@ -463,6 +478,7 @@ class DatasetBuildConfig:
     mcts_pol_late_temp: float = 1.0
     ab_val_kd_alpha: float | None = None
     ab_wm_kd_alpha: float | None = None
+    ab_bestmove_policy_weight: float = 0.0
     ab_policy_temp: float = 1.0
     ab_cp_temp: float = 200.0
     ab_mate_thresh: int = 20000
@@ -472,6 +488,7 @@ class DatasetBuildConfig:
     ab_max_ply: int = HW - 1
     mcts_min_ply: int = 0
     mcts_max_ply: int = HW - 1
+    mcts_parity_policy: str = "allow_legacy"
     mcts_draw_keep_prob: float = 1.0
     mcts_draw_keep_by_ply_band: dict[str, float] = field(default_factory=dict)
     ab_draw_keep_prob: float = 1.0
@@ -929,6 +946,9 @@ def validate_build_config(cfg: DatasetBuildConfig) -> None:
             )
     cfg.ab_val_kd_alpha = _strict_optional_real("ab_val_kd_alpha", cfg.ab_val_kd_alpha, lo=0.0, hi=1.0)
     cfg.ab_wm_kd_alpha = _strict_optional_real("ab_wm_kd_alpha", cfg.ab_wm_kd_alpha, lo=0.0, hi=1.0)
+    cfg.ab_bestmove_policy_weight = _strict_real_value(
+        "ab_bestmove_policy_weight", cfg.ab_bestmove_policy_weight, lo=0.0, hi=1.0
+    )
     cfg.ab_policy_temp = _strict_real_value(
         "ab_policy_temp", cfg.ab_policy_temp, lo=0.0, hi=float("inf"), strict_lo=True, strict_hi=True
     )
@@ -941,6 +961,10 @@ def validate_build_config(cfg: DatasetBuildConfig) -> None:
     if cfg.ab_draw_cap_policy not in VALID_AB_DRAW_CAP_POLICIES:
         raise ValueError(
             f"ab_draw_cap_policy must be one of {VALID_AB_DRAW_CAP_POLICIES}, got {cfg.ab_draw_cap_policy!r}"
+        )
+    if cfg.mcts_parity_policy not in VALID_MCTS_PARITY_POLICIES:
+        raise ValueError(
+            f"mcts_parity_policy must be one of {VALID_MCTS_PARITY_POLICIES}, got {cfg.mcts_parity_policy!r}"
         )
     if type(cfg.ab_min_ply) is not int or type(cfg.ab_max_ply) is not int:
         raise ValueError(
@@ -1647,6 +1671,7 @@ def _process_one_mcts_file(
     src_id: int,
     mcts_min_ply: int,
     mcts_max_ply: int,
+    mcts_parity_policy: str,
     excl: set[bytes],
     inv_perms: np.ndarray,
     num_buckets: int,
@@ -1670,12 +1695,25 @@ def _process_one_mcts_file(
     )
     pol_ok = np.isfinite(pol).all(axis=1) & (pol >= 0.0).all(axis=1) & (pol.sum(axis=1) > 0.0)
     valid = valid_board_mask(bn) & no_overlap & valid_wld_mask(wld) & wt_ok & pol_ok
+    n_parity_drop = 0
+    if mcts_parity_policy != "allow_legacy":
+        parity_ok = valid_stone_parity_mask(bn)
+        bad_parity_mask = valid & (~parity_ok)
+        n_bad_parity = int(bad_parity_mask.sum())
+        if n_bad_parity > 0:
+            if mcts_parity_policy == "reject":
+                raise DatasetAuditError(
+                    f"MCTS shard {sf} contains {n_bad_parity:,d}/{n_raw:,d} rows with illegal Freestyle stone parity "
+                    f"(own - opp not in {{0, -1}}) under mcts_parity_policy='reject'."
+                )
+            n_parity_drop = n_bad_parity
+            valid = valid & parity_ok
     if not np.all(valid):
         bn_chk, wld, td0, pol = bn[valid].copy(), wld[valid], td0[valid], pol[valid]
     else:
         bn_chk = bn.copy()
     if len(bn_chk) == 0:
-        return {"n_raw": n_raw, "n_ex": 0, "n_ply_drop": 0, "empty": True}
+        return {"n_raw": n_raw, "n_ex": 0, "n_ply_drop": 0, "n_parity_drop": n_parity_drop, "empty": True}
 
     cb, cp, stones, _ = canonicalize_boards_and_policies(bn_chk, pol, inv_perms)
     raw_bytes = np.ascontiguousarray(cb).reshape(len(cb), BOARD_KEY_BYTES).tobytes()
@@ -1689,7 +1727,7 @@ def _process_one_mcts_file(
     if n_ex:
         cb, cp, stones, wld, td0 = cb[keep], cp[keep], stones[keep], wld[keep], td0[keep]
     if len(cb) == 0:
-        return {"n_raw": n_raw, "n_ex": n_ex, "n_ply_drop": 0, "empty": True}
+        return {"n_raw": n_raw, "n_ex": n_ex, "n_ply_drop": 0, "n_parity_drop": n_parity_drop, "empty": True}
 
     n_ply_drop = 0
     if mcts_min_ply > 0 or mcts_max_ply < HW - 1:
@@ -1698,7 +1736,7 @@ def _process_one_mcts_file(
         if n_ply_drop:
             cb, cp, stones, wld, td0 = cb[ply_ok], cp[ply_ok], stones[ply_ok], wld[ply_ok], td0[ply_ok]
         if len(cb) == 0:
-            return {"n_raw": n_raw, "n_ex": n_ex, "n_ply_drop": n_ply_drop, "empty": True}
+            return {"n_raw": n_raw, "n_ex": n_ex, "n_ply_drop": n_ply_drop, "n_parity_drop": n_parity_drop, "empty": True}
 
     if shaping_active:
         # Defer draw-shaping RNG to main thread for 100% bit-exact serial parity
@@ -1706,6 +1744,7 @@ def _process_one_mcts_file(
             "n_raw": n_raw,
             "n_ex": n_ex,
             "n_ply_drop": n_ply_drop,
+            "n_parity_drop": n_parity_drop,
             "empty": False,
             "shaping_deferred": True,
             "src_id": src_id,
@@ -1739,6 +1778,7 @@ def _process_one_mcts_file(
         "n_raw": n_raw,
         "n_ex": n_ex,
         "n_ply_drop": n_ply_drop,
+        "n_parity_drop": n_parity_drop,
         "empty": False,
         "shaping_deferred": False,
         "kept": len(cb),
@@ -1756,6 +1796,7 @@ def _phase2a_ingest_mcts(
     total_kept = 0
     total_excl = 0
     dropped_ply_bounds = 0
+    dropped_invalid_parity = 0
     dropped_draw_shaping = 0
     raw_td0_draw_rows = 0
     per_source_in: dict[str, int] = {ms.name: 0 for ms in cfg.raw_mcts_sources}
@@ -1772,10 +1813,11 @@ def _phase2a_ingest_mcts(
             tasks.append((sf, src_id, ms.name))
 
     def _consume_mcts(ms_name: str, res: dict[str, Any]) -> None:
-        nonlocal total_raw, total_kept, total_excl, dropped_ply_bounds, dropped_draw_shaping, raw_td0_draw_rows
+        nonlocal total_raw, total_kept, total_excl, dropped_ply_bounds, dropped_invalid_parity, dropped_draw_shaping, raw_td0_draw_rows
         total_raw += int(res["n_raw"])
         total_excl += int(res["n_ex"])
         dropped_ply_bounds += int(res["n_ply_drop"])
+        dropped_invalid_parity += int(res.get("n_parity_drop", 0))
         if res["empty"]:
             return
         if not res["shaping_deferred"]:
@@ -1833,7 +1875,15 @@ def _phase2a_ingest_mcts(
                 _consume_mcts(
                     ms_name,
                     _process_one_mcts_file(
-                        sf, src_id, cfg.mcts_min_ply, cfg.mcts_max_ply, excl, inv_perms, cfg.num_buckets, mcts_shaping_active
+                        sf,
+                        src_id,
+                        cfg.mcts_min_ply,
+                        cfg.mcts_max_ply,
+                        cfg.mcts_parity_policy,
+                        excl,
+                        inv_perms,
+                        cfg.num_buckets,
+                        mcts_shaping_active,
                     ),
                 )
         else:
@@ -1848,6 +1898,7 @@ def _phase2a_ingest_mcts(
                             tasks[i][1],
                             cfg.mcts_min_ply,
                             cfg.mcts_max_ply,
+                            cfg.mcts_parity_policy,
                             excl,
                             inv_perms,
                             cfg.num_buckets,
@@ -1870,6 +1921,7 @@ def _phase2a_ingest_mcts(
                                     tasks[next_idx][1],
                                     cfg.mcts_min_ply,
                                     cfg.mcts_max_ply,
+                                    cfg.mcts_parity_policy,
                                     excl,
                                     inv_perms,
                                     cfg.num_buckets,
@@ -1887,6 +1939,7 @@ def _phase2a_ingest_mcts(
         "kept_rows": total_kept,
         "leak_excluded": total_excl,
         "dropped_ply_bounds_rows": dropped_ply_bounds,
+        "dropped_invalid_parity_rows": dropped_invalid_parity,
         "dropped_draw_shaping_rows": dropped_draw_shaping,
         "raw_td0_draw_rows": raw_td0_draw_rows if mcts_shaping_active else None,
         "per_source_in": per_source_in,
@@ -1934,6 +1987,7 @@ def _process_one_ab_file_worker(
     buf_stm = np.empty(chunk, dtype=np.int8)
     buf_ply = np.empty(chunk, dtype=np.uint8)
     buf_wmc = np.empty(chunk, dtype=np.int16)
+    buf_bm = np.empty(chunk, dtype=np.int16)
     buf_bd = np.empty(chunk, dtype=np.uint8)
     buf_end = np.empty(chunk, dtype=np.uint8)
     buf_wld = np.empty((chunk, 3), dtype=np.float32)
@@ -1957,6 +2011,7 @@ def _process_one_ab_file_worker(
         own_c = np.empty_like(own)
         opp_c = np.empty_like(opp)
         wmc_c = np.full(cur, 255, dtype=np.uint8)
+        bm_c = np.full(cur, 255, dtype=np.uint8)
         for s in range(8):
             m = syms == s
             if not np.any(m):
@@ -1967,6 +2022,9 @@ def _process_one_ab_file_worker(
             wm = m & (buf_wmc[:cur] >= 0)
             if np.any(wm):
                 wmc_c[wm] = perms[s][buf_wmc[:cur][wm]].astype(np.uint8)
+            bm = m & (buf_bm[:cur] >= 0)
+            if np.any(bm):
+                bm_c[bm] = perms[s][buf_bm[:cur][bm]].astype(np.uint8)
         cb = np.stack([np.packbits(own_c, axis=1, bitorder="big"), np.packbits(opp_c, axis=1, bitorder="big")], axis=1)
         raw_bytes = np.ascontiguousarray(cb).reshape(cur, BOARD_KEY_BYTES).tobytes()
         step_b = BOARD_KEY_BYTES
@@ -1981,6 +2039,7 @@ def _process_one_ab_file_worker(
         rec["stm"] = buf_stm[:cur]
         rec["ply"] = buf_ply[:cur]
         rec["win_mate_cell"] = wmc_c
+        rec["best_move_cell"] = bm_c
         rec["src_id"] = src_id
         rec["bd_code"] = buf_bd[:cur]
         rec["end_code"] = buf_end[:cur]
@@ -2133,11 +2192,14 @@ def _process_one_ab_file_worker(
                     ab_mate_thresh=ab_mate_thresh,
                     ab_bd_policy=ab_bd_policy,
                 )
+                bd_ok = (bd == "") if ab_bd_policy == "strict_empty" else (bd in ("", "E"))
+                bm_cell = idxs[ply] if (ver >= 2 and bd_ok and dp > 0 and pt == 0 and abs(sc) < ab_mate_thresh) else -1
                 buf_planes[cur, 1, own_l] = 1
                 buf_planes[cur, 2, opp_l] = 1
                 buf_stm[cur] = -1 if stm_is_b else 1
                 buf_ply[cur] = ply
                 buf_wmc[cur] = wmc
+                buf_bm[cur] = bm_cell
                 buf_bd[cur] = _BD_TO_CODE.get(bd, 5)
                 buf_end[cur] = end_code
                 buf_wld[cur] = (rw, rl, rd)
@@ -2467,6 +2529,7 @@ def _phase3_and_4_blend_and_write(
         "ab_mid_kept": 0,
         "ab_end_kept": 0,
         "ab_unique_boards": 0,
+        "ab_bestmove_applied_rows": 0,
         "dropped_bad_qpol": 0,
     }
 
@@ -2633,6 +2696,15 @@ def _phase3_and_4_blend_and_write(
                             pol[idx_wm] *= ab_wm_alpha
                             pol[idx_wm, wmc[idx_wm]] += 1.0 - ab_wm_alpha
                         pol = _apply_policy_temperature(pol, cfg.ab_policy_temp)
+                        if cfg.ab_bestmove_policy_weight > 0.0:
+                            bmc = a_arr["best_move_cell"][sl]
+                            has_bm = (bmc < HW) & (~has_wm)
+                            if np.any(has_bm):
+                                w_bm = float(cfg.ab_bestmove_policy_weight)
+                                idx_bm = np.nonzero(has_bm)[0]
+                                pol[idx_bm] *= 1.0 - w_bm
+                                pol[idx_bm, bmc[idx_bm]] += w_bm
+                                stats["ab_bestmove_applied_rows"] += int(len(idx_bm))
                         keep = emit_rows(a_arr["board"][sl], a_arr["stm"][sl], a_arr["ply"][sl], 1, a_arr["src_id"][sl], wld, pol)
                         kept_sl = sl[keep]
                         if len(kept_sl) > 0:
@@ -2768,6 +2840,7 @@ def _phase3_and_4_blend_and_write(
             "per_source_kept": {ab.name: int(ab_src_counts[i]) for i, ab in enumerate(cfg.raw_ab_sources)},
             "bd_hist": {_CODE_TO_BD[i]: int(ab_bd_counts[i]) for i in range(6)},
             "end_reason_hist": {_CODE_TO_END[i]: int(ab_end_counts[i]) for i in range(5)},
+            "bestmove_applied_rows": int(stats["ab_bestmove_applied_rows"]),
             "ge80_total": ab_ge80_total,
             "ge80_draw_cap": ab_ge80_draw_cap,
             "ge80_draw_cap_frac": round(ab_ge80_draw_cap / max(ab_ge80_total, 1), 5),
@@ -2786,6 +2859,8 @@ def _evaluate_distribution_audit_checks(
     max_row_deficit: int,
     odd_stone_rows: int,
     odd_own_gt_opp_rows: int,
+    non_standard_parity_rows: int = 0,
+    require_valid_stone_parity: bool = False,
     ply_ge55: int,
     ply_ge80: int,
     ply_ge95: int,
@@ -2808,6 +2883,11 @@ def _evaluate_distribution_audit_checks(
             f"Total row count {total_rows:,d} outside allowed [{expected_total_rows - max_row_deficit:,d}, {expected_total_rows:,d}]"
         )
     odd_own_gt_opp_frac = odd_own_gt_opp_rows / max(odd_stone_rows, 1)
+    if require_valid_stone_parity and non_standard_parity_rows > 0:
+        violations.append(
+            f"Illegal Freestyle stone parity ({scope_label}): {non_standard_parity_rows:,d}/{total_rows:,d} "
+            f"rows have own - opp not in {{0, -1}} (handicap/pass positions are blocked)"
+        )
     if odd_stone_rows > 0 and odd_own_gt_opp_frac > 0.25:
         violations.append(
             f"Suspected own/opp plane swap ({scope_label}): {odd_own_gt_opp_rows:,d}/{odd_stone_rows:,d} "
@@ -2866,6 +2946,7 @@ def audit_dataset_from_disk(
     min_source_frac: float = 0.0,
     ab_ge80_draw_cap_frac: float | None = None,
     max_draw_cap_ge80_frac: float | None = None,
+    require_valid_stone_parity: bool = False,
     workers: int = 0,
     collect_profile_chunks: bool = False,
     profile_d4_keep_prob: float = 0.0,
@@ -3061,6 +3142,8 @@ def audit_dataset_from_disk(
             max_row_deficit=max_row_deficit,
             odd_stone_rows=odd_stone_rows,
             odd_own_gt_opp_rows=odd_own_gt_opp_rows,
+            non_standard_parity_rows=non_standard_parity_rows,
+            require_valid_stone_parity=require_valid_stone_parity,
             ply_ge55=ply_ge55,
             ply_ge80=ply_ge80,
             ply_ge95=ply_ge95,
@@ -3279,6 +3362,8 @@ def run_build(cfg: DatasetBuildConfig, *, dry_run: bool = False) -> dict[str, An
                 max_row_deficit=cfg.max_row_deficit,
                 odd_stone_rows=int(integ["odd_stone_rows"]),
                 odd_own_gt_opp_rows=int(integ["odd_own_gt_opp_rows"]),
+                non_standard_parity_rows=int(integ.get("invalid_stone_parity_rows", 0)),
+                require_valid_stone_parity=(cfg.mcts_parity_policy != "allow_legacy"),
                 ply_ge55=ply_ge55,
                 ply_ge80=ply_ge80,
                 ply_ge95=ply_ge95,
@@ -3371,6 +3456,7 @@ def run_build(cfg: DatasetBuildConfig, *, dry_run: bool = False) -> dict[str, An
                 min_source_frac=cfg.min_source_frac,
                 ab_ge80_draw_cap_frac=p34["ab_stats"]["ge80_draw_cap_frac"] if cfg.ab_rows > 0 else None,
                 max_draw_cap_ge80_frac=cfg.max_draw_cap_ge80_frac,
+                require_valid_stone_parity=(cfg.mcts_parity_policy != "allow_legacy"),
                 workers=eff_workers,
                 collect_profile_chunks=need_profile,
                 profile_d4_keep_prob=d4_keep_prob,
@@ -3601,6 +3687,9 @@ def load_build_config(path: str | Path) -> DatasetBuildConfig:
         ),
         ab_val_kd_alpha=_strict_optional_real("ab_val_kd_alpha", raw.get("ab_val_kd_alpha"), lo=0.0, hi=1.0),
         ab_wm_kd_alpha=_strict_optional_real("ab_wm_kd_alpha", raw.get("ab_wm_kd_alpha"), lo=0.0, hi=1.0),
+        ab_bestmove_policy_weight=_strict_real_value(
+            "ab_bestmove_policy_weight", raw.get("ab_bestmove_policy_weight", 0.0), lo=0.0, hi=1.0
+        ),
         ab_policy_temp=_strict_real_value(
             "ab_policy_temp",
             raw.get("ab_policy_temp", 1.0),
@@ -3617,6 +3706,7 @@ def load_build_config(path: str | Path) -> DatasetBuildConfig:
         ab_max_ply=_strict_int(raw, "ab_max_ply", HW - 1),
         mcts_min_ply=_strict_int(raw, "mcts_min_ply", 0),
         mcts_max_ply=_strict_int(raw, "mcts_max_ply", HW - 1),
+        mcts_parity_policy=str(raw.get("mcts_parity_policy", "allow_legacy")),
         mcts_draw_keep_prob=_strict_real_value(
             "mcts_draw_keep_prob", raw.get("mcts_draw_keep_prob", 1.0), lo=0.0, hi=1.0
         ),
@@ -3662,6 +3752,7 @@ def main(argv: list[str] | None = None) -> int:
     bp.add_argument("--mcts-pol-late-temp", type=float, default=None, help="MCTS policy temperature for ply > mcts_pol_early_max_ply (or all MCTS rows)")
     bp.add_argument("--ab-val-kd-alpha", type=float, default=None, help="Decoupled AB value KD alpha (default: inherit kd_alpha)")
     bp.add_argument("--ab-wm-kd-alpha", type=float, default=None, help="Decoupled AB winning-mate policy KD alpha (default: inherit kd_alpha)")
+    bp.add_argument("--ab-bestmove-policy-weight", type=float, default=None, help="Soft policy weight for credible non-mate AB bestmove (0.0 disables)")
     bp.add_argument("--ab-policy-temp", type=float, default=None, help="AB policy target temperature scaling (default: 1.0)")
     bp.add_argument("--ab-cp-temp", type=float, default=None, help="Single-variable override for AB WinrateModel temperature")
     bp.add_argument("--ab-bd-policy", choices=VALID_AB_BD_POLICIES, default=None)
@@ -3670,6 +3761,7 @@ def main(argv: list[str] | None = None) -> int:
     bp.add_argument("--ab-max-ply", type=int, default=None, help="Maximum AB ply to ingest (inclusive, default 224)")
     bp.add_argument("--mcts-min-ply", type=int, default=None, help="Minimum MCTS ply to ingest (inclusive, default 0)")
     bp.add_argument("--mcts-max-ply", type=int, default=None, help="Maximum MCTS ply to ingest (inclusive, default 224)")
+    bp.add_argument("--mcts-parity-policy", choices=VALID_MCTS_PARITY_POLICIES, default=None, help="Freestyle MCTS stone parity policy (drop_invalid | reject | allow_legacy)")
     bp.add_argument("--mcts-draw-keep-prob", type=float, default=None, help="Keep probability for MCTS draw rows (TD0_D > draw_threshold)")
     bp.add_argument("--ab-draw-keep-prob", type=float, default=None, help="Keep probability for AB draw-game rows (w == 'D')")
     bp.add_argument("--contract", default=None, help="Optional YAML distribution contract enforced fail-closed before publish")
@@ -3710,6 +3802,8 @@ def main(argv: list[str] | None = None) -> int:
                 cfg.ab_val_kd_alpha = args.ab_val_kd_alpha
             if args.ab_wm_kd_alpha is not None:
                 cfg.ab_wm_kd_alpha = args.ab_wm_kd_alpha
+            if args.ab_bestmove_policy_weight is not None:
+                cfg.ab_bestmove_policy_weight = args.ab_bestmove_policy_weight
             if args.ab_policy_temp is not None:
                 cfg.ab_policy_temp = args.ab_policy_temp
             if args.ab_cp_temp is not None:
@@ -3726,6 +3820,8 @@ def main(argv: list[str] | None = None) -> int:
                 cfg.mcts_min_ply = args.mcts_min_ply
             if args.mcts_max_ply is not None:
                 cfg.mcts_max_ply = args.mcts_max_ply
+            if args.mcts_parity_policy is not None:
+                cfg.mcts_parity_policy = args.mcts_parity_policy
             if args.mcts_draw_keep_prob is not None:
                 cfg.mcts_draw_keep_prob = args.mcts_draw_keep_prob
             if args.ab_draw_keep_prob is not None:

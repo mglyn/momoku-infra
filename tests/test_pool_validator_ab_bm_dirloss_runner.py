@@ -1,0 +1,598 @@
+#!/usr/bin/env python3
+"""Unit & integration tests for pool validation, strict stone parity, AB bestmove policy, WLD direction loss, and versioned experiment runner."""
+from __future__ import annotations
+
+import gzip
+import json
+import math
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from datagen.build_dataset import (  # noqa: E402
+    BOARD_SIZE,
+    DatasetAuditError,
+    HW,
+    PACKED_BYTES,
+    _apply_policy_temperature,
+    _build_d4_tables,
+    load_build_config,
+    run_build,
+    valid_stone_parity_mask,
+    validate_build_config,
+)
+from datagen.dataset_profile import profile_npz_arrays  # noqa: E402
+from datagen.validate_pool import (  # noqa: E402
+    _reconstruct_moves_from_planes,
+    has_five_in_a_row_batch,
+    validate_pool,
+)
+from scripts.run_experiment import (  # noqa: E402
+    _resolve_placeholders,
+    check_git_clean,
+    load_experiment_spec,
+    run_experiment,
+)
+
+try:
+    import torch
+
+    TRAINER_ROOT = REPO_ROOT / "training" / "trainer"
+    if str(TRAINER_ROOT) not in sys.path:
+        sys.path.insert(0, str(TRAINER_ROOT))
+    from trainer.loss.supervised import (  # noqa: E402
+        compute_supervised_loss_statistics,
+        compute_supervised_losses,
+        value_direction_loss,
+    )
+
+    HAS_TORCH = True
+except ImportError:
+    HAS_TORCH = False
+
+
+def _pack_board(own_cells: list[int], opp_cells: list[int]) -> np.ndarray:
+    planes = np.zeros((3, HW), dtype=np.uint8)
+    planes[0, :] = 1
+    if own_cells:
+        planes[1, own_cells] = 1
+    if opp_cells:
+        planes[2, opp_cells] = 1
+    return np.packbits(planes, axis=1, bitorder="big")
+
+
+def _write_mcts_shard(
+    path: Path,
+    boards: list[tuple[list[int], list[int]]],
+    wlds: list[tuple[float, float, float]],
+    pol_cells: list[int],
+) -> None:
+    n = len(boards)
+    bn = np.zeros((n, 22, PACKED_BYTES), dtype=np.uint8)
+    gt = np.zeros((n, 39), dtype=np.float32)
+    pt = np.zeros((n, 2, HW + 1), dtype=np.float32)
+    for i, ((own_c, opp_c), (w, l, d), pc) in enumerate(zip(boards, wlds, pol_cells)):
+        bn[i, :3, :] = _pack_board(own_c, opp_c)
+        gt[i, 0:3] = (w, l, d)
+        gt[i, 16:19] = (w, l, d)
+        gt[i, 25] = 1.0
+        gt[i, 26] = 1.0
+        pt[i, 0, pc] = 1.0
+    np.savez(path, binaryInputNCHWPacked=bn, globalTargetsNC=gt, policyTargetsNCMove=pt)
+
+
+def _write_teacher_shard(
+    path: Path,
+    boards: list[tuple[list[int], list[int]]],
+    wlds: list[tuple[float, float, float]],
+    pols: list[np.ndarray],
+) -> None:
+    n = len(boards)
+    bn = np.zeros((n, 3, PACKED_BYTES), dtype=np.uint8)
+    wld_arr = np.asarray(wlds, dtype=np.float32)
+    pol_arr = np.asarray(pols, dtype=np.float16)
+    for i, (own_c, opp_c) in enumerate(boards):
+        bn[i] = _pack_board(own_c, opp_c)
+    meta = json.dumps(
+        {
+            "schema_version": 1,
+            "model_sha256": "e53c8a5a24655b654a3d29b4fe2471475d228b65e731e3371d80dedb34bf5f7e",
+            "symmetries": 8,
+            "vcf": 1,
+            "shortcircuit": True,
+            "fastcuda_mode": "",
+            "katago_sha256": "test_katago_sha",
+        }
+    )
+    np.savez(
+        path,
+        binaryInputNCHWPacked=bn,
+        teacher_wld=wld_arr,
+        teacher_pol=pol_arr,
+        teacher_meta_json=np.array(meta),
+    )
+
+
+class TestPoolValidatorAndParity(unittest.TestCase):
+    def test_has_five_in_a_row_all_directions(self) -> None:
+        # Empty, 4-in-a-row, horizontal 5, vertical 5, diag-DR 5, diag-DL 5
+        planes = np.zeros((6, HW), dtype=np.uint8)
+        for c in (0, 1, 2, 3):
+            planes[1, c] = 1
+        for x in range(5, 10):
+            planes[2, 7 * BOARD_SIZE + x] = 1
+        for y in range(2, 7):
+            planes[3, y * BOARD_SIZE + 4] = 1
+        for k in range(5):
+            planes[4, (3 + k) * BOARD_SIZE + (3 + k)] = 1
+        for k in range(5):
+            planes[5, (3 + k) * BOARD_SIZE + (10 - k)] = 1
+        got = has_five_in_a_row_batch(planes).tolist()
+        self.assertEqual(got, [False, False, True, True, True, True])
+
+    def test_validate_pool_blocks_handicap_parity_and_five_in_a_row(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1) Clean legal-parity MCTS shard -> PASS
+            clean_dir = root / "clean_mcts"
+            clean_dir.mkdir()
+            clean_boards = [
+                ([112, 113], [97, 98]),  # even ply=4, own==opp (legal)
+                ([112], [97, 98]),       # odd ply=3, own==opp-1 (legal)
+            ] * 30
+            _write_mcts_shard(
+                clean_dir / "s0.npz",
+                clean_boards,
+                [(0.45, 0.35, 0.20)] * len(clean_boards),
+                [114] * len(clean_boards),
+            )
+            res_ok = validate_pool(clean_dir, kind="mcts")
+            self.assertTrue(res_ok["pass"], res_ok["violations"])
+            self.assertEqual(res_ok["stats"]["invalid_stone_parity_rows"], 0)
+            self.assertEqual(res_ok["stats"]["terminal_five_rows"], 0)
+
+            # 2) Corrupted KataGomo PL[W] 2-stone handicap shard -> FAIL fail-closed
+            bad_dir = root / "handicap_mcts"
+            bad_dir.mkdir()
+            bad_boards = [
+                ([112, 113, 127], [97, 98]),   # own=3, opp=2 (illegal +1!)
+                ([97, 98], [112, 113, 127, 128]),  # own=2, opp=4 (illegal -2!)
+            ] * 30
+            _write_mcts_shard(
+                bad_dir / "s0.npz",
+                bad_boards,
+                [(0.99, 0.01, 0.00), (0.01, 0.99, 0.00)] * 30,
+                [114] * len(bad_boards),
+            )
+            res_bad = validate_pool(bad_dir, kind="mcts")
+            self.assertFalse(res_bad["pass"])
+            self.assertEqual(res_bad["stats"]["invalid_stone_parity_rows"], 60)
+            self.assertGreater(res_bad["stats"]["early_ply_1_6_near_mate_frac"], 0.95)
+            self.assertTrue(any("Illegal Freestyle stone parity" in v for v in res_bad["violations"]))
+            self.assertTrue(any("near-mate rate" in v for v in res_bad["violations"]))
+
+            # 3) Terminal 5-in-a-row board -> FAIL fail-closed
+            five_dir = root / "five_mcts"
+            five_dir.mkdir()
+            five_boards = [([105, 106, 107, 108, 109], [0, 1, 2, 3, 4])]
+            _write_mcts_shard(five_dir / "s0.npz", five_boards, [(1.0, 0.0, 0.0)], [114])
+            res_five = validate_pool(five_dir, kind="mcts")
+            self.assertFalse(res_five["pass"])
+            self.assertEqual(res_five["stats"]["terminal_five_rows"], 1)
+
+    def test_validate_pool_momoku_crosscheck_detects_sign_flip_and_transpose(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pool_dir = root / "mcts"
+            pool_dir.mkdir()
+            # 24 distinct legal positions with clear strong values and distinct non-diagonal top1 moves
+            boards, wlds, pols = [], [], []
+            for i in range(24):
+                # own=(7,7),(7,8) opp=(6,6),(6,7) + unique extra stone pair
+                b_extra = (2 + (i // 6)) * BOARD_SIZE + (2 + (i % 6))
+                w_extra = (12 - (i // 6)) * BOARD_SIZE + (12 - (i % 6))
+                boards.append(([112, b_extra], [96, w_extra]))
+                # Alternating strong positive / negative values
+                if i % 2 == 0:
+                    wlds.append((0.92, 0.04, 0.04))
+                else:
+                    wlds.append((0.04, 0.92, 0.04))
+                # Non-diagonal top-1 move so transpose (x,y)->(y,x) changes it
+                pols.append(1 * BOARD_SIZE + 10)  # (x=10, y=1)
+            _write_mcts_shard(pool_dir / "s0.npz", boards, wlds, pols)
+
+            dummy_w = root / "official.bin.lz4"
+            dummy_w.write_bytes(b"dummy")
+
+            # Helper to write a cross-platform mock UCI engine script invoked via python or bat/sh
+            def _make_mock_engine(mode: str) -> Path:
+                py_impl = root / f"mock_{mode}.py"
+                py_impl.write_text(
+                    f"""import sys
+mode = {mode!r}
+idx = 0
+for raw in sys.stdin:
+    ln = raw.strip()
+    if ln == "isready":
+        print("readyok", flush=True)
+    elif ln.startswith("position "):
+        parts = ln.split()
+        # identify parity by even/odd position index from stones
+        mvs = parts[parts.index("moves")+1:] if "moves" in parts else []
+        # infer expected sign from the extra black stone (row 2..5, col 2..7)
+        ev = 0
+        for mv in mvs:
+            x, y = map(int, mv.split(","))
+            if 2 <= x <= 7 and 2 <= y <= 5:
+                ev = (y - 2) * 6 + (x - 2)
+        sign = 1 if (ev % 2 == 0) else -1
+        if mode == "flip":
+            sign = -sign
+    elif ln == "eval":
+        nn = 0 if mode == "fallback" else 1
+        if sign > 0:
+            print(f"info eval cp 400 wdl 900 50 50 nnue {{nn}}", flush=True)
+        else:
+            print(f"info eval cp -400 wdl 50 50 900 nnue {{nn}}", flush=True)
+    elif ln == "policy":
+        nn = 0 if mode == "fallback" else 1
+        mv = "1,10" if mode == "transpose" else "10,1"
+        print(f"info policy nnue {{nn}} {{mv}}:800 11,1:100 12,1:50 13,1:30 14,1:20", flush=True)
+    elif ln == "quit":
+        break
+""",
+                    encoding="utf-8",
+                )
+                if os.name == "nt":
+                    wrapper = root / f"mock_{mode}.cmd"
+                    wrapper.write_text(f'@"{sys.executable}" "{py_impl}"\r\n', encoding="utf-8")
+                else:
+                    wrapper = root / f"mock_{mode}.sh"
+                    wrapper.write_text(f'#!/usr/bin/env bash\nexec "{sys.executable}" "{py_impl}"\n', encoding="utf-8")
+                    wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+                return wrapper
+
+            ok_res = validate_pool(
+                pool_dir, kind="mcts", engine_path=_make_mock_engine("ok"), weight_path=dummy_w, momoku_samples=24
+            )
+            self.assertTrue(ok_res["pass"], ok_res["violations"])
+            self.assertEqual(ok_res["momoku_crosscheck"]["strong_value_sign_agree"], 1.0)
+            self.assertEqual(ok_res["momoku_crosscheck"]["policy_top1_in_momoku_top5"], 1.0)
+
+            flip_res = validate_pool(
+                pool_dir, kind="mcts", engine_path=_make_mock_engine("flip"), weight_path=dummy_w, momoku_samples=24
+            )
+            self.assertFalse(flip_res["pass"])
+            self.assertTrue(any("sign agreement" in v for v in flip_res["violations"]))
+
+            tr_res = validate_pool(
+                pool_dir, kind="mcts", engine_path=_make_mock_engine("transpose"), weight_path=dummy_w, momoku_samples=24
+            )
+            self.assertFalse(tr_res["pass"])
+            self.assertTrue(any("policy top1-in-top5" in v for v in tr_res["violations"]))
+
+            fb_res = validate_pool(
+                pool_dir, kind="mcts", engine_path=_make_mock_engine("fallback"), weight_path=dummy_w, momoku_samples=24
+            )
+            self.assertFalse(fb_res["pass"])
+            self.assertTrue(any("NNUE fallback" in v for v in fb_res["violations"]))
+
+    def test_profile_npz_arrays_tracks_invalid_stone_parity(self) -> None:
+        b1 = _pack_board([112, 113], [97, 98])
+        b2 = _pack_board([112, 113, 127], [97, 98])  # invalid own-opp=+1
+        own_p = np.stack([b1[1], b2[1]], axis=0)
+        opp_p = np.stack([b1[2], b2[2]], axis=0)
+        wld = np.array([[0.4, 0.3, 0.3], [0.99, 0.01, 0.0]], dtype=np.float32)
+        pol = np.zeros((2, HW), dtype=np.float32)
+        pol[:, 114] = 1.0
+        res = profile_npz_arrays(own_p, opp_p, wld, pol)
+        self.assertEqual(res["invalid_stone_parity_rows"], 1)
+
+
+class TestBuildDatasetParityAndAbBestmove(unittest.TestCase):
+    def test_mcts_parity_drop_invalid_and_reject_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mcts_dir = root / "mcts"
+            tea_dir = root / "tea"
+            mcts_dir.mkdir()
+            tea_dir.mkdir()
+
+            # 12 legal rows (6 mid, 6 end-like? keep ply_ge55_frac=0.0) + 4 illegal handicap rows
+            legal_boards = [
+                ([112, 113 + i], [97, 98 + i]) for i in range(12)
+            ]
+            bad_boards = [
+                ([112, 113, 127 + i], [97, 98]) for i in range(4)
+            ]
+            all_boards = legal_boards + bad_boards
+            all_wlds = [(0.45, 0.35, 0.20)] * len(all_boards)
+            all_pol_cells = [10] * len(all_boards)
+            _write_mcts_shard(mcts_dir / "m0.npz", all_boards, all_wlds, all_pol_cells)
+
+            tea_pols = []
+            for _ in all_boards:
+                p = np.zeros(HW, dtype=np.float32)
+                p[10] = 0.7
+                p[11] = 0.3
+                tea_pols.append(p)
+            _write_teacher_shard(tea_dir / "t0.npz", all_boards, all_wlds, tea_pols)
+
+            # Mode 1: drop_invalid retains only the 12 legal rows and passes strict audit
+            cfg_drop = {
+                "output_dir": str(root / "out_drop"),
+                "shard_prefix": "drop_test",
+                "shard_size": 100,
+                "num_buckets": 2,
+                "total_rows": 12,
+                "mcts_rows": 12,
+                "ab_rows": 0,
+                "ply_lt55_frac": 1.0,
+                "ply_ge55_frac": 0.0,
+                "mcts_parity_policy": "drop_invalid",
+                "auto_profile": True,
+                "overwrite": True,
+                "workers": 1,
+                "teacher_sources": [{"name": "t0", "src_dir": str(tea_dir), "mode": "evalraw_npz"}],
+                "raw_mcts_sources": [{"name": "m0", "src_dir": str(mcts_dir)}],
+                "raw_ab_sources": [],
+            }
+            cfg_p = root / "cfg_drop.yaml"
+            cfg_p.write_text(yaml.safe_dump(cfg_drop), encoding="utf-8")
+            mf = run_build(load_build_config(cfg_p))
+            self.assertTrue(mf["audit_pass"])
+            self.assertEqual(mf["total_written"], 12)
+            self.assertEqual(mf["phase2a_mcts"]["dropped_invalid_parity_rows"], 4)
+            aud = json.loads((root / "out_drop" / "audit.json").read_text(encoding="utf-8"))
+            self.assertEqual(aud["invariants"]["non_standard_parity_rows"], 0)
+
+            # Mode 2: reject raises DatasetAuditError immediately
+            cfg_rej = dict(cfg_drop)
+            cfg_rej["output_dir"] = str(root / "out_rej")
+            cfg_rej["mcts_parity_policy"] = "reject"
+            cfg_rej_p = root / "cfg_rej.yaml"
+            cfg_rej_p.write_text(yaml.safe_dump(cfg_rej), encoding="utf-8")
+            with self.assertRaises(DatasetAuditError):
+                run_build(load_build_config(cfg_rej_p))
+
+    def test_ab_bestmove_soft_policy_blend_exact_and_gated(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ab_dir = root / "ab"
+            tea_dir = root / "tea"
+            ab_dir.mkdir()
+            tea_dir.mkdir()
+
+            # One 4-step v2 game starting from 3-ply opening:
+            # step 0 (ply=3): credible non-mate (bd="", dp=12, pt=0, sc=+40) -> MUST blend 0.10 onto played move
+            # step 1 (ply=4): perturbed (bd="", dp=12, pt=1, sc=+30) -> MUST NOT blend
+            # step 2 (ply=5): bound (bd="L", dp=12, pt=0, sc=+20) -> MUST NOT blend
+            # step 3 (ply=6): losing mate (bd="", dp=12, pt=0, sc=-31000) -> MUST NOT blend
+            mvs = ["7,7", "7,8", "8,7", "6,6", "8,8", "9,7", "5,5"]
+            rec = {
+                "v": 2,
+                "op": 3,
+                "w": "W",
+                "end": "five",
+                "mv": mvs,
+                "sc": [40, 30, 20, -31000],
+                "dp": [12, 12, 12, 12],
+                "bd": ["", "", "L", ""],
+                "pt": [0, 1, 0, 0],
+            }
+            with gzip.open(ab_dir / "ab0.jsonl.gz", "wt", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec) + "\n")
+
+            # Build matching teacher entries for ply 3,4,5,6 with teacher mass concentrated on cell 0 (0,0) and cell 1 (1,0)
+            idxs = [int(s.split(",")[1]) * BOARD_SIZE + int(s.split(",")[0]) for s in mvs]
+            boards, wlds, tea_pols = [], [], []
+            b_pts, w_pts = idxs[0:3:2], idxs[1:3:2]
+            for step in range(4):
+                ply = 3 + step
+                if step > 0:
+                    prev = ply - 1
+                    (b_pts if (prev & 1) == 0 else w_pts).append(idxs[prev])
+                stm_b = (ply & 1) == 0
+                own_l = list(b_pts if stm_b else w_pts)
+                opp_l = list(w_pts if stm_b else b_pts)
+                boards.append((own_l, opp_l))
+                wlds.append((0.40, 0.30, 0.30))
+                p = np.zeros(HW, dtype=np.float32)
+                p[0] = 0.80
+                p[1] = 0.20
+                tea_pols.append(p)
+            _write_teacher_shard(tea_dir / "t0.npz", boards, wlds, tea_pols)
+
+            cfg_d = {
+                "output_dir": str(root / "out_bm"),
+                "shard_prefix": "ab_bm",
+                "shard_size": 100,
+                "num_buckets": 2,
+                "total_rows": 4,
+                "mcts_rows": 0,
+                "ab_rows": 4,
+                "ply_lt55_frac": 1.0,
+                "ply_ge55_frac": 0.0,
+                "ab_policy_temp": 0.65,
+                "ab_bestmove_policy_weight": 0.10,
+                "min_ab_record_version": 2,
+                "auto_profile": True,
+                "overwrite": True,
+                "workers": 1,
+                "teacher_sources": [{"name": "t0", "src_dir": str(tea_dir), "mode": "evalraw_npz"}],
+                "raw_mcts_sources": [],
+                "raw_ab_sources": [{"name": "ab0", "src_dir": str(ab_dir), "default_version": 2}],
+            }
+            cfg_p = root / "cfg_bm.yaml"
+            cfg_p.write_text(yaml.safe_dump(cfg_d), encoding="utf-8")
+            mf = run_build(load_build_config(cfg_p))
+            self.assertTrue(mf["audit_pass"])
+            # ONLY step 0 (ply=3) qualifies as credible non-mate AB bestmove!
+            self.assertEqual(mf["ab"]["bestmove_applied_rows"], 1)
+
+            with np.load(root / "out_bm" / "ab_bm_0000.npz") as z:
+                bn = z["binaryInputNCHWPacked"][:, 1:3, :]
+                plys = np.unpackbits(bn, axis=2, bitorder="big")[:, :, :HW].sum(axis=(1, 2))
+                pt = z["policyTargetsNCMove"][:, 0, :HW]
+                # Expected teacher sharpened mass on top-2 cells (no AB bestmove)
+                base_p = _apply_policy_temperature(np.array([[0.80, 0.20]], dtype=np.float32), 0.65)[0]
+                for i in range(4):
+                    probs = pt[i].astype(np.float64) / 30000.0
+                    nz = np.flatnonzero(pt[i] > 0)
+                    if int(plys[i]) == 3:
+                        # 3 non-zero cells: sharpened teacher (0.9*base_p[0], 0.9*base_p[1]) + AB bestmove (0.10)
+                        self.assertEqual(len(nz), 3)
+                        expected_sorted = sorted([0.10, 0.90 * float(base_p[0]), 0.90 * float(base_p[1])])
+                        s_vals = sorted(probs[nz].tolist())
+                        for got_v, exp_v in zip(s_vals, expected_sorted):
+                            self.assertAlmostEqual(got_v, exp_v, delta=0.002)
+                    else:
+                        # Unmodified sharpened teacher only (2 non-zero cells)
+                        self.assertEqual(len(nz), 2)
+                        s_vals = sorted(probs[nz].tolist())
+                        self.assertAlmostEqual(s_vals[0], float(base_p[1]), delta=0.002)
+                        self.assertAlmostEqual(s_vals[1], float(base_p[0]), delta=0.002)
+
+
+@unittest.skipUnless(HAS_TORCH, "PyTorch required for supervised.py directional loss tests")
+class TestValueDirectionLoss(unittest.TestCase):
+    def test_directional_loss_exact_formula_and_train_eval_parity(self) -> None:
+        # Row 0: exact match r_p == r_q -> loss 0
+        # Row 1: pure draw (qW+qL == 0) -> mask 0 -> loss 0
+        # Row 2: balanced target q=(0.24, 0.16, 0.60), s=0.40 >= 0.25 -> mask=1.0, rq=0.6
+        # Row 3: low decisive mass q=(0.06, 0.04, 0.90), s=0.10 < 0.25 -> mask=0.4, rq=0.6
+        vt = torch.tensor(
+            [
+                [0.40, 0.40, 0.20],
+                [0.00, 0.00, 1.00],
+                [0.24, 0.16, 0.60],
+                [0.06, 0.04, 0.90],
+            ],
+            dtype=torch.float32,
+        )
+        v_logits = torch.tensor(
+            [
+                [0.5, 0.5, 0.0],   # dz = 0 -> rp = 0.5 == rq
+                [2.0, -2.0, 0.0],  # masked out by s=0
+                [0.0, 0.0, 0.0],   # dz = 0 -> rp = 0.5 vs rq = 0.6
+                [0.0, 0.0, 0.0],   # dz = 0 -> rp = 0.5 vs rq = 0.6, mask=0.4
+            ],
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        per_row = value_direction_loss(v_logits, vt, min_decisive=0.25, reduction="none")
+        self.assertAlmostEqual(float(per_row[0].item()), 0.0, places=6)
+        self.assertAlmostEqual(float(per_row[1].item()), 0.0, places=6)
+        exp_kl = 0.6 * math.log(0.6 / 0.5) + 0.4 * math.log(0.4 / 0.5)
+        self.assertAlmostEqual(float(per_row[2].item()), exp_kl, places=6)
+        self.assertAlmostEqual(float(per_row[3].item()), 0.4 * exp_kl, places=6)
+
+        # Verify training vs evaluation parity in compute_supervised_losses / compute_supervised_loss_statistics
+        pol = torch.zeros((4, 1, 15, 15), dtype=torch.float32, requires_grad=True)
+        pt = torch.full((4, 1, 15, 15), 1.0 / 225.0, dtype=torch.float32)
+        data = {"value_target": vt, "policy_target": pt}
+        results = {"value": v_logits, "policy": pol}
+        total_tr, ld_tr, _ = compute_supervised_losses(
+            "KL+KL",
+            data,
+            results,
+            policy_reg_lambda=0.001,
+            value_policy_ratio=2,
+            value_direction_lambda=0.10,
+            value_direction_min_decisive=0.25,
+        )
+        total_tr.backward()
+        self.assertIsNotNone(v_logits.grad)
+        self.assertIn("value_dir_loss", ld_tr)
+
+        ld_ev, _ = compute_supervised_loss_statistics(
+            "KL+KL",
+            data,
+            {"value": v_logits.detach(), "policy": pol.detach()},
+            policy_reg_lambda=0.001,
+            value_policy_ratio=2,
+            value_direction_lambda=0.10,
+            value_direction_min_decisive=0.25,
+        )
+        self.assertIn("value_dir_loss", ld_ev)
+        ev_dir_mean = float((ld_ev["value_dir_loss"].sum / ld_ev["value_dir_loss"].count).item())
+        self.assertAlmostEqual(float(ld_tr["value_dir_loss"].item()), ev_dir_mean, places=6)
+
+        # Validation guards
+        with self.assertRaises(ValueError):
+            compute_supervised_losses("KL+KL", data, results, value_direction_lambda=-0.1)
+        with self.assertRaises(ValueError):
+            value_direction_loss(v_logits, vt, min_decisive=0.0)
+
+
+class TestVersionedExperimentSpecsAndRunner(unittest.TestCase):
+    def test_placeholder_resolution_fails_closed_on_unknown_var(self) -> None:
+        self.assertEqual(_resolve_placeholders("${A}/x", {"A": "/root"}), "/root/x")
+        with self.assertRaises(ValueError):
+            _resolve_placeholders("${MISSING}/x", {"A": "/root"})
+
+    def test_all_committed_experiment_specs_resolve_and_validate(self) -> None:
+        exp_root = REPO_ROOT / "experiments"
+        specs = sorted(exp_root.glob("*/experiment.yaml"))
+        self.assertGreaterEqual(len(specs), 3)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Create mock directory layout matching ${POOLS_ROOT} and ${ASSETS_ROOT}
+            for rel in (
+                "pools/teacher_b24/mcts_v3_gold",
+                "pools/teacher_b24/mcts_v5_tight/w1",
+                "pools/teacher_b24/mcts_v5_tight/w2",
+                "pools/teacher_b24/mcts_v5_tight/w3",
+                "pools/teacher_b24/ab_v4_wide_50k",
+                "pools/mcts_v3_gold",
+                "pools/mcts_v5_tight/w1",
+                "pools/mcts_v5_tight/w2",
+                "pools/mcts_v5_tight/w3",
+                "pools/ab_v4_wide_50k",
+                "pools/vdata/vdata_mcts",
+                "pools/vdata/vdata_ab",
+                "assets",
+            ):
+                (root / rel).mkdir(parents=True, exist_ok=True)
+            for fn in ("stc_tune_256.json", "ltc_validate_256.json", "oracle_bench_1600.jsonl"):
+                (root / "assets" / fn).write_text("[]", encoding="utf-8")
+            for sp in specs:
+                spec = load_experiment_spec(sp)
+                rec = run_experiment(
+                    sp,
+                    pools_root=root / "pools",
+                    datasets_root=root / "datasets",
+                    runs_root=root / "runs",
+                    assets_root=root / "assets",
+                    engine_path=None,
+                    python_bin=sys.executable,
+                    accelerate_bin=None,
+                    use_canhazgpu=False,
+                    stages=["validate", "build", "train", "checkup", "archive"],
+                    allow_dirty=True,
+                    reuse_dataset=False,
+                    momoku_samples=10,
+                    dry_run=True,
+                )
+                self.assertEqual(rec["status"], "DRY_RUN_OK")
+                resolved_ds = root / "runs" / spec["experiment_id"] / "resolved_configs" / "dataset.yaml"
+                cfg = load_build_config(resolved_ds)
+                validate_build_config(cfg)
+                self.assertEqual(cfg.mcts_parity_policy, "drop_invalid")
+                self.assertFalse(cfg.allow_deprecated_pools)
+                self.assertFalse(cfg.allow_quarantined_pools)
+                self.assertEqual(cfg.min_ab_record_version, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

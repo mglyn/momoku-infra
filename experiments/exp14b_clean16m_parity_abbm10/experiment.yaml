@@ -1,0 +1,32 @@
+schema_version: 1
+experiment_id: exp14b_clean16m_parity_abbm10
+hypothesis: >
+  Single-variable Astra Exp 1 on clean 16M parity-filtered mainline data:
+  restore credible non-mate AB 50k bestmove soft policy supervision
+  (ab_bestmove_policy_weight=0.10: P = 0.90 * S_0.65(B_p) + 0.10 * onehot(a_AB))
+  versus exp14a_clean16m_parity_base (ab_bestmove_policy_weight=0.0).
+dataset_config: dataset.yaml
+stage1_config: stage1.yaml
+stage2_config: stage2.yaml
+pool_validations:
+  - name: ab_v4_wide_50k
+    pool_dir: "${POOLS_ROOT}/ab_v4_wide_50k"
+    kind: ab
+    max_shards: 16
+    max_invalid_parity_frac: 0.0
+    max_early_near_mate: 0.25
+    momoku_crosscheck: true
+  - name: mcts_v3_gold_raw
+    pool_dir: "${POOLS_ROOT}/mcts_v3_gold"
+    kind: mcts
+    max_shards: 8
+    max_invalid_parity_frac: 0.20
+    max_early_near_mate: 0.65
+    momoku_crosscheck: true
+  - name: mcts_v5_tight_raw
+    pool_dir: "${POOLS_ROOT}/mcts_v5_tight"
+    kind: mcts
+    max_shards: 8
+    max_invalid_parity_frac: 0.22
+    max_early_near_mate: 0.65
+    momoku_crosscheck: true

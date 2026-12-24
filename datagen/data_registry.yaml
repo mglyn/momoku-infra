@@ -58,7 +58,7 @@ pools:
     draw_policy: "maxMovesPerGame=110, earlyDrawThreshold=0.85, earlyDrawConsecTurns=4, earlyDrawProbSelfplay=0.92"
     format_version: 1
     rows_raw: 7822582
-    notes: "Primary mainline MCTS pool with wide 100k Gold Superset openings and tight draw control."
+    notes: "Primary mainline MCTS pool with wide 100k Gold Superset openings and tight draw control. NOTE: ~15.8% of raw rows have illegal 2-stone handicap parity (own-opp not in {0,-1}) because KataGomo ignored PL[W] on AB/AW startPoses; build_dataset.py MUST filter via mcts_parity_policy=drop_invalid (retaining ~6.59M 100% legal rows)."
     defect_reason: ""
 
   MCTS-v4-loose:
@@ -90,7 +90,7 @@ pools:
     draw_policy: "maxMovesPerGame=110, earlyDrawThreshold=0.85, earlyDrawConsecTurns=4, earlyDrawProbSelfplay=0.92"
     format_version: 1
     rows_raw: 2241537
-    notes: "Three shifts (w1 986k, w2 981k, w3 274k) with bit-identical config parameters to MCTS-v3-gold."
+    notes: "Three shifts (w1 986k, w2 981k, w3 274k) with bit-identical config parameters to MCTS-v3-gold. NOTE: ~18.3% of raw rows have illegal 2-stone handicap parity (KataGomo ignored PL[W] on AB/AW startPoses); build_dataset.py MUST filter via mcts_parity_policy=drop_invalid (retaining ~1.83M 100% legal rows)."
     defect_reason: ""
 
   # ==================== Alpha-Beta Raw Pools (Momoku) ====================
