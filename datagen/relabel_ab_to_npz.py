@@ -518,8 +518,8 @@ def clean_policy_arr(
 
 
 def _publish_staged_batch_with_rollback(staged_pairs: list[tuple[str, str]]) -> set[str]:
-    """Publish staged shards into output_dir with best-effort rollback on any mid-batch replace failure."""
-    published_dsts: list[str] = []
+    """Publish staged shards into output_dir with best-effort rollback preserving staged files on failure."""
+    published_pairs: list[tuple[str, str]] = []
     backups: list[tuple[str, str]] = []
     try:
         for src_p, dst_p in staged_pairs:
@@ -528,12 +528,15 @@ def _publish_staged_batch_with_rollback(staged_pairs: list[tuple[str, str]]) -> 
                 os.replace(dst_p, bak_p)
                 backups.append((bak_p, dst_p))
             os.replace(src_p, dst_p)
-            published_dsts.append(dst_p)
+            published_pairs.append((src_p, dst_p))
     except BaseException:
-        for dst_p in reversed(published_dsts):
+        for src_p, dst_p in reversed(published_pairs):
             try:
                 if os.path.exists(dst_p):
-                    os.remove(dst_p)
+                    try:
+                        os.replace(dst_p, src_p)
+                    except OSError:
+                        os.remove(dst_p)
             except OSError:
                 pass
         for bak_p, dst_p in reversed(backups):
@@ -550,7 +553,7 @@ def _publish_staged_batch_with_rollback(staged_pairs: list[tuple[str, str]]) -> 
                     os.remove(bak_p)
             except OSError:
                 pass
-    return {os.path.realpath(d) for d in published_dsts}
+    return {os.path.realpath(d) for _, d in published_pairs}
 
 
 def _validate_staged_shard(path: str, expected_max_rows: int) -> tuple[bool, int, np.ndarray]:
@@ -981,6 +984,7 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
             rt.start()
 
             newly_written = 0
+            newly_staged_paths: list[str] = []
             for shard_idx in pending_shards:
                 s = shard_idx * shard_size
                 e = min(n_total, s + shard_size)
@@ -1182,6 +1186,7 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
                         policyTargetsNCMove=pt_arr,
                     )
                 os.replace(tmp_path, staged_path)
+                newly_staged_paths.append(staged_path)
                 staged_files.append((staged_path, os.path.join(args_dict["output_dir"], shard_name)))
                 written_rows += len(gt_arr)
                 newly_written += len(gt_arr)
@@ -1199,27 +1204,38 @@ def gpu_worker(gpu_id: int, items: list, args_dict: dict, ret_queue):
                 )
 
             proc.stdin.close()
-            # Drain stdout completely to EOF and reject reader exceptions, trailing errors, or extra lines
-            eof_deadline = time.monotonic() + min(resp_timeout, 60.0)
-            while True:
-                rem = max(0.05, eof_deadline - time.monotonic())
-                try:
-                    trailing = resp_q.get(timeout=rem)
-                except queue.Empty as exc:
-                    raise TimeoutError(f"GPU {gpu_id} timed out waiting for KataGomo stdout EOF") from exc
-                if trailing is None:
-                    if reader_err:
-                        raise RuntimeError(f"GPU {gpu_id} stdout reader failed: {reader_err[0]}") from reader_err[0]
-                    break
-                if trailing.strip():
-                    raise RuntimeError(
-                        f"GPU {gpu_id} received unexpected trailing KataGomo output after final response: "
-                        f"{trailing.strip()[:200]!r}"
-                    )
+            # Drain stdout completely to EOF and reject reader exceptions, trailing errors, or extra lines.
+            # If KataGomo fails protocol/exit validation, invalidate shards written by THIS worker invocation
+            # so a subsequent retry cannot silently resume unverified outputs.
+            try:
+                eof_deadline = time.monotonic() + min(resp_timeout, 60.0)
+                while True:
+                    rem = max(0.05, eof_deadline - time.monotonic())
+                    try:
+                        trailing = resp_q.get(timeout=rem)
+                    except queue.Empty as exc:
+                        raise TimeoutError(f"GPU {gpu_id} timed out waiting for KataGomo stdout EOF") from exc
+                    if trailing is None:
+                        if reader_err:
+                            raise RuntimeError(f"GPU {gpu_id} stdout reader failed: {reader_err[0]}") from reader_err[0]
+                        break
+                    if trailing.strip():
+                        raise RuntimeError(
+                            f"GPU {gpu_id} received unexpected trailing KataGomo output after final response: "
+                            f"{trailing.strip()[:200]!r}"
+                        )
 
-            rc = proc.wait(timeout=60)
-            if rc != 0:
-                raise RuntimeError(f"GPU {gpu_id} KataGomo analysis exited with non-zero code {rc}")
+                rc = proc.wait(timeout=60)
+                if rc != 0:
+                    raise RuntimeError(f"GPU {gpu_id} KataGomo analysis exited with non-zero code {rc}")
+            except Exception:
+                for sp in newly_staged_paths:
+                    try:
+                        if os.path.exists(sp):
+                            os.remove(sp)
+                    except OSError:
+                        pass
+                raise
 
         # Publish locally staged shards ONLY after clean EOF and rc == 0 (with rollback on replace error)
         if own_staging:
@@ -1341,8 +1357,12 @@ def main(argv: list[str] | None = None):
 
     out_abs = os.path.abspath(args.output_dir)
     ckpt_dir = os.path.abspath(args.checkpoint_dir) if args.checkpoint_dir.strip() else ""
-    if ckpt_dir and _dirs_overlap(ckpt_dir, out_abs):
-        raise ValueError(f"--checkpoint-dir ({ckpt_dir}) MUST NOT overlap --output-dir ({out_abs})")
+    if ckpt_dir:
+        if _dirs_overlap(ckpt_dir, out_abs):
+            raise ValueError(f"--checkpoint-dir ({ckpt_dir}) MUST NOT overlap --output-dir ({out_abs})")
+        for in_d in args.input_dirs:
+            if _dirs_overlap(ckpt_dir, os.path.abspath(in_d)):
+                raise ValueError(f"--checkpoint-dir ({ckpt_dir}) MUST NOT overlap input dir ({in_d})")
 
     t0 = time.time()
     katago_sha256 = sha256_file(args.katago)
@@ -1410,18 +1430,18 @@ def main(argv: list[str] | None = None):
     )
 
     resume_by_gpu: dict[int, set[int]] = {gid: set() for gid, _ in active_slices}
+    plan_path = ""
+    own_temp_staging = False
     if ckpt_dir:
         os.makedirs(ckpt_dir, exist_ok=True)
+        if os.stat(ckpt_dir).st_dev != os.stat(out_abs).st_dev:
+            raise ValueError(
+                f"--checkpoint-dir ({ckpt_dir}) and --output-dir ({out_abs}) must reside on the same "
+                "filesystem so atomic os.replace publish cannot fail with EXDEV."
+            )
         staging_dir = ckpt_dir
-        cleanup_staging_on_fail = False
         plan_path = os.path.join(ckpt_dir, "plan.json")
-        # Clean up any interrupted .tmp writes
-        for tmp_f in glob.glob(os.path.join(ckpt_dir, "*.tmp")):
-            try:
-                os.remove(tmp_f)
-            except OSError:
-                pass
-        existing_staged = glob.glob(os.path.join(ckpt_dir, "*.npz.staged"))
+        existing_staged = glob.glob(os.path.join(ckpt_dir, f"{args.shard_prefix}_g*_*.npz.staged"))
         if os.path.isfile(plan_path):
             with open(plan_path, "r", encoding="utf-8") as pf:
                 prev_plan = json.load(pf)
@@ -1463,9 +1483,20 @@ def main(argv: list[str] | None = None):
                     indent=2,
                 )
             os.replace(plan_tmp, plan_path)
+        # Only after plan verification/creation, remove interrupted .tmp files owned by THIS job.
+        owned_tmps = glob.glob(os.path.join(ckpt_dir, f"{args.shard_prefix}_g*_*.npz.staged.tmp"))
+        for extra_tmp in ("plan.json.tmp", "relabel_manifest.json.staged.tmp"):
+            cand = os.path.join(ckpt_dir, extra_tmp)
+            if os.path.isfile(cand):
+                owned_tmps.append(cand)
+        for tmp_f in owned_tmps:
+            try:
+                os.remove(tmp_f)
+            except OSError:
+                pass
     else:
         staging_dir = tempfile.mkdtemp(prefix=f".staging_{args.shard_prefix}_", dir=os.path.dirname(out_abs))
-        cleanup_staging_on_fail = True
+        own_temp_staging = True
 
     args_dict["staging_dir"] = staging_dir
     print(
@@ -1582,9 +1613,20 @@ def main(argv: list[str] | None = None):
                 p.join(timeout=5)
         raise
     finally:
-        if publish_ok or cleanup_staging_on_fail:
+        if own_temp_staging:
             if os.path.isdir(staging_dir):
                 shutil.rmtree(staging_dir, ignore_errors=True)
+        elif publish_ok and ckpt_dir:
+            # Never recursively delete a user-supplied checkpoint_dir; remove only our own plan.json and rmdir if empty.
+            if plan_path and os.path.isfile(plan_path):
+                try:
+                    os.remove(plan_path)
+                except OSError:
+                    pass
+            try:
+                os.rmdir(ckpt_dir)
+            except OSError:
+                pass
 
     print(
         f"RELABEL_ALL_DONE: wrote {tot_rows:,} rows across {tot_shards} shards to {args.output_dir} "

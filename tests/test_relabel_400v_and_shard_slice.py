@@ -50,8 +50,9 @@ def _write_ab_shard(path: Path, games: list[dict]) -> None:
 class _FakeKataGoProc:
     """In-memory mock for `katago analysis` subprocess returning deterministic pure MCTS responses."""
 
-    def __init__(self, *, zero_visits: bool = False):
+    def __init__(self, *, zero_visits: bool = False, returncode: int = 0):
         self.zero_visits = zero_visits
+        self.returncode = returncode
         self._responses: list[str] = []
         self._closed = False
         self.requests_seen: list[dict] = []
@@ -119,7 +120,7 @@ class _FakeKataGoProc:
         return 0 if self._closed else None
 
     def wait(self, timeout=None):
-        return 0
+        return self.returncode
 
     def terminate(self):
         self._closed = True
@@ -146,8 +147,9 @@ class TestRelabel400vUpgrades(unittest.TestCase):
     def test_extract_drop_draw_cap_min_v2_and_exclude_jsonl(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            g_ok = _make_v2_ab_game(["7,7", "7,8", "8,7", "8,8", "9,7", "9,8", "10,7"], op=3, end="five")
-            g_dc = _make_v2_ab_game(["5,5", "5,6", "6,5", "6,6", "7,5", "7,6", "8,5"], op=3, end="draw_cap")
+            # Legal 9-ply Black five-in-a-row (row 7: x=7..11) and legal non-five draw_cap game
+            g_ok = _make_v2_ab_game(["7,7", "7,8", "8,7", "8,8", "9,7", "9,8", "10,7", "10,8", "11,7"], op=3, winner="B", end="five")
+            g_dc = _make_v2_ab_game(["5,5", "5,6", "6,5", "6,6", "7,5", "7,6", "8,5"], op=3, winner="D", end="draw_cap")
             shard_ok = root / "s0.jsonl.gz"
             _write_ab_shard(shard_ok, [g_ok, g_dc])
 
@@ -174,9 +176,9 @@ class TestRelabel400vUpgrades(unittest.TestCase):
             )
             self.assertEqual(st["dropped_draw_cap_games"], 1)
             self.assertEqual(len(groups), 1)
-            # g_ok has 4 searched plies (ply 3, 4, 5, 6); ply 4 matches excluded 4-stone board -> 3 items left
-            self.assertEqual(len(items), 3)
-            self.assertEqual([len(it[0]) for it in groups[0]], [3, 5, 6])
+            # g_ok has 6 searched plies (ply 3..8); ply 4 matches excluded 4-stone board -> 5 items left
+            self.assertEqual(len(items), 5)
+            self.assertEqual([len(it[0]) for it in groups[0]], [3, 5, 6, 7, 8])
 
             # v1 record must fail closed under min_ab_record_version=2
             g_v1 = dict(g_ok)
@@ -312,8 +314,8 @@ class TestRelabel400vUpgrades(unittest.TestCase):
             out_dir = root / "tea_out"
             ckpt_dir = root / "ckpt"
             in_dir.mkdir()
-            g1 = _make_v2_ab_game(["7,7", "7,8", "8,7", "8,8", "9,7", "9,8", "10,7", "10,8"], op=3)
-            g2 = _make_v2_ab_game(["3,3", "3,4", "4,3", "4,4", "5,3", "5,4", "6,3", "6,4"], op=3)
+            g1 = _make_v2_ab_game(["7,7", "7,8", "8,7", "8,8", "9,7", "9,8", "10,7", "10,8", "11,7"], op=4, winner="B", end="five")
+            g2 = _make_v2_ab_game(["3,3", "3,4", "4,3", "4,4", "5,3", "5,4", "6,3", "6,4", "7,3"], op=4, winner="B", end="five")
             _write_ab_shard(in_dir / "ab_0000.jsonl.gz", [g1, g2])
 
             fake_katago = root / "fake_katago.bin"
@@ -321,22 +323,31 @@ class TestRelabel400vUpgrades(unittest.TestCase):
             fake_katago.write_bytes(b"katago-bin-v1")
             fake_model.write_bytes(b"b24-model-v1")
 
-            # Overlap check fails closed
-            with self.assertRaisesRegex(ValueError, "MUST NOT overlap"):
-                relabel.main(
-                    [
-                        "--input-dirs", str(in_dir),
-                        "--output-dir", str(out_dir),
-                        "--checkpoint-dir", str(out_dir / "sub"),
-                        "--katago", str(fake_katago),
-                        "--model", str(fake_model),
-                        "--pure-mcts-teacher",
-                        "--visits", "400",
-                    ]
-                )
+            # Overlap with output_dir or input_dir fails closed (R1-01)
+            for bad_ckpt in (out_dir / "sub", in_dir):
+                with self.assertRaisesRegex(ValueError, "MUST NOT overlap"):
+                    relabel.main(
+                        [
+                            "--input-dirs", str(in_dir),
+                            "--output-dir", str(out_dir),
+                            "--checkpoint-dir", str(bad_ckpt),
+                            "--katago", str(fake_katago),
+                            "--model", str(fake_model),
+                            "--pure-mcts-teacher",
+                            "--visits", "400",
+                        ]
+                    )
+
+            # Unrelated assets inside user-supplied checkpoint_dir MUST survive startup & publish (R1-01)
+            ckpt_dir.mkdir()
+            unrelated_pt = ckpt_dir / "model.pt"
+            unrelated_tmp = ckpt_dir / "other.tmp"
+            unrelated_pt.write_bytes(b"keep-me")
+            unrelated_tmp.write_bytes(b"keep-tmp")
 
             # Run 1 in-process (mock mp.Process with a synchronous runner so FakeKataGoProc runs in-process)
             calls = []
+            proc_rc = [0]
 
             class _SyncProc:
                 def __init__(self, target, args):
@@ -346,7 +357,7 @@ class TestRelabel400vUpgrades(unittest.TestCase):
                     self.pid = 12345
 
                 def start(self):
-                    fp = _FakeKataGoProc(zero_visits=False)
+                    fp = _FakeKataGoProc(zero_visits=False, returncode=proc_rc[0])
                     calls.append(fp)
                     with mock.patch.object(relabel.subprocess, "Popen", return_value=fp):
                         self._target(*self._args)
@@ -364,7 +375,6 @@ class TestRelabel400vUpgrades(unittest.TestCase):
                 def kill(self):
                     pass
 
-            # Simulate interrupted run where shard 0 finished in ckpt_dir, then resume finishes shard 1!
             base_argv = [
                 "--input-dirs", str(in_dir),
                 "--output-dir", str(out_dir),
@@ -387,6 +397,10 @@ class TestRelabel400vUpgrades(unittest.TestCase):
             with mock.patch.object(relabel.mp, "Process", _SyncProc), mock.patch.object(relabel.mp, "Queue", queue.Queue):
                 relabel.main(base_argv)
 
+            self.assertTrue(unrelated_pt.is_file(), "R1-01: user asset in checkpoint_dir must not be deleted")
+            self.assertTrue(unrelated_tmp.is_file(), "R1-01: unrelated .tmp in checkpoint_dir must not be deleted")
+            self.assertFalse((ckpt_dir / "plan.json").exists())
+
             self.assertEqual(len(calls[0].requests_seen), 10)
             manifest = json.loads((out_dir / "relabel_manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["status"], "complete")
@@ -398,7 +412,7 @@ class TestRelabel400vUpgrades(unittest.TestCase):
             self.assertEqual(len(manifest["shard_sha256s"]), 2)
             np.testing.assert_allclose(manifest["mean_wld"], [0.6, 0.2, 0.2], atol=1e-5)
 
-            # Now test resume: copy shard 0 back into ckpt_dir with matching plan.json -> only shard 1 (5 reqs) runs!
+            # Resume: copy shard 0 back into ckpt2 with real matching plan_sha256 -> only shard 1 (5 reqs) runs!
             ckpt2 = root / "ckpt2"
             out_dir2 = root / "tea_out2"
             ckpt2.mkdir()
@@ -416,13 +430,51 @@ class TestRelabel400vUpgrades(unittest.TestCase):
             self.assertEqual(m2["diag"]["resumed_shards"], 1)
             self.assertEqual(m2["diag"]["resumed_rows"], 5)
 
-            # Plan mismatch (changed --visits) fails closed
+            # Real parameter drift (--visits 400 -> 401 against REAL saved plan_sha256) fails closed (R1-06)
             ckpt3 = root / "ckpt3"
             ckpt3.mkdir()
-            (ckpt3 / "plan.json").write_text(json.dumps({"plan_sha256": "deadbeef"}), encoding="utf-8")
-            argv3 = [a if a != str(ckpt_dir) else str(ckpt3) for a in base_argv] + ["--overwrite"]
+            (ckpt3 / "plan.json").write_text(json.dumps({"plan_sha256": manifest["plan_sha256"]}), encoding="utf-8")
+            argv3 = [a if a != str(ckpt_dir) else str(ckpt3) for a in base_argv]
+            v_idx = argv3.index("--visits") + 1
+            argv3[v_idx] = "401"
+            argv3.append("--overwrite")
             with self.assertRaisesRegex(RuntimeError, "plan_sha256 mismatch"):
                 relabel.main(argv3)
+
+            # Non-zero KataGomo exit invalidates newly staged shards so retry cannot bypass rc != 0 (R1-03)
+            ckpt_rc = root / "ckpt_rc"
+            out_rc = root / "tea_rc"
+            argv_rc = [a if a != str(out_dir) else str(out_rc) for a in base_argv]
+            argv_rc = [a if a != str(ckpt_dir) else str(ckpt_rc) for a in argv_rc]
+            proc_rc[0] = 7
+            with mock.patch.object(relabel.mp, "Process", _SyncProc), mock.patch.object(relabel.mp, "Queue", queue.Queue):
+                with self.assertRaisesRegex(RuntimeError, "non-zero code 7"):
+                    relabel.main(argv_rc)
+            self.assertEqual(list(ckpt_rc.glob("*.npz.staged")), [])
+
+            # Publish rollback restores moved staged files back into staging_dir (R1-05)
+            rb_stage = root / "rb_stage"
+            rb_out = root / "rb_out"
+            rb_stage.mkdir()
+            rb_out.mkdir()
+            s1, s2 = rb_stage / "a.npz.staged", rb_stage / "b.npz.staged"
+            d1, d2 = rb_out / "a.npz", rb_out / "b.npz"
+            s1.write_bytes(b"new-a")
+            s2.write_bytes(b"new-b")
+            d1.write_bytes(b"old-a")
+            real_replace = os.replace
+
+            def _fail_on_second(src, dst):
+                if os.path.abspath(dst) == os.path.abspath(d2):
+                    raise OSError("injected publish error")
+                return real_replace(src, dst)
+
+            with mock.patch.object(relabel.os, "replace", side_effect=_fail_on_second):
+                with self.assertRaisesRegex(OSError, "injected publish error"):
+                    relabel._publish_staged_batch_with_rollback([(str(s1), str(d1)), (str(s2), str(d2))])
+            self.assertEqual(d1.read_bytes(), b"old-a")
+            self.assertEqual(s1.read_bytes(), b"new-a", "R1-05: rollback must restore staged shard a")
+            self.assertEqual(s2.read_bytes(), b"new-b", "R1-05: staged shard b must remain intact")
 
 
 class TestAbShardSliceAndLab5m05Specs(unittest.TestCase):
@@ -569,9 +621,12 @@ class TestAbShardSliceAndLab5m05Specs(unittest.TestCase):
         ):
             self.assertEqual(cand_ds[k], base_ds[k], f"Mismatch on control key {k}")
 
-        # Only AB teacher (pure_b24_npz, 400v) and AB shard slice [0, 350) differ
+        # Only AB teacher (pure_b24_npz, 400v, target_scope=ab) and MCTS teachers (target_scope=mcts) + AB shard slice [0, 350) differ
+        for m_ts in cand_ds["teacher_sources"][:-1]:
+            self.assertEqual(m_ts["target_scope"], "mcts")
         self.assertEqual(cand_ds["teacher_sources"][-1]["name"], "teacher_ab_v4_400v_s350")
         self.assertEqual(cand_ds["teacher_sources"][-1]["mode"], "pure_b24_npz")
+        self.assertEqual(cand_ds["teacher_sources"][-1]["target_scope"], "ab")
         self.assertEqual(cand_ds["teacher_sources"][-1]["pool_id"], "TEACHER-ab-v4-400v-s350")
         self.assertEqual(cand_ds["raw_ab_sources"][0]["shard_start"], 0)
         self.assertEqual(cand_ds["raw_ab_sources"][0]["shard_end"], 350)
@@ -586,6 +641,133 @@ class TestAbShardSliceAndLab5m05Specs(unittest.TestCase):
             allow_quarantined=False,
             min_ab_record_version=2,
         )
+
+    def test_teacher_target_scope_isolates_shared_board_between_mcts_0v_and_ab_400v(self):
+        """R1-02 regression: identical board in both MCTS and AB MUST receive its own scoped teacher WLD & policy."""
+        with self.assertRaisesRegex(ValueError, "target_scope"):
+            bd.TeacherSourceSpec(name="bad", src_dir="/tmp", mode="pure_b24_npz", target_scope="invalid")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mcts_dir = root / "mcts"
+            ab_dir = root / "ab"
+            tea_mcts_dir = root / "tea_mcts"
+            tea_ab_dir = root / "tea_ab"
+            tea_cache_dir = root / "tea_cache"
+            out_dir = root / "ds_scoped"
+            for d in (mcts_dir, ab_dir, tea_mcts_dir, tea_ab_dir):
+                d.mkdir()
+
+            # Shared 4-stone legal board (own=Black: (7,7),(8,7); opp=White: (7,8),(8,8))
+            g_shared = _make_v2_ab_game(
+                ["7,7", "7,8", "8,7", "8,8", "9,7", "9,8", "10,7", "10,8", "11,7"],
+                op=4,
+                winner="B",
+                end="five",
+            )
+            _write_ab_shard(ab_dir / "ab_0000.jsonl.gz", [g_shared])
+
+            # Construct exact ply 4..8 boards of g_shared for BOTH teachers (0v MCTS teacher vs 400v AB teacher)
+            idxs = [int(s.split(",")[1]) * 15 + int(s.split(",")[0]) for s in g_shared["mv"]]
+            bns = []
+            for ply in range(4, 9):
+                b_pts = idxs[0:ply:2]
+                w_pts = idxs[1:ply:2]
+                own = b_pts if (ply % 2 == 0) else w_pts
+                opp = w_pts if (ply % 2 == 0) else b_pts
+                bns.append(relabel.pack_board_row(own, opp))
+            bn_arr = np.stack(bns, axis=0)
+            n = len(bn_arr)
+
+            # Raw MCTS shard with those exact 5 boards
+            gi_m = np.zeros((n, 19), dtype=np.float32)
+            gi_m[:, 5] = np.array([-1.0 if (ply % 2 == 0) else 1.0 for ply in range(4, 9)], dtype=np.float32)
+            gt_m = np.zeros((n, 64), dtype=np.float32)
+            gt_m[:, 0:3] = [0.5, 0.3, 0.2]
+            gt_m[:, 16:19] = [0.5, 0.3, 0.2]
+            gt_m[:, 25] = 1.0
+            gt_m[:, 26] = 1.0
+            pt_m = np.zeros((n, 2, 226), dtype=np.int16)
+            pt_m[:, 0, 0] = 30000
+            np.savez_compressed(
+                mcts_dir / "m0.npz",
+                binaryInputNCHWPacked=bn_arr,
+                globalInputNC=gi_m,
+                globalTargetsNC=gt_m,
+                policyTargetsNCMove=pt_m,
+            )
+
+            # MCTS 0v evalraw teacher: WLD = [0.10, 0.80, 0.10], policy concentrates on cell 1
+            pol_m_tea = np.zeros((n, 225), dtype=np.float32)
+            pol_m_tea[:, 1] = 1.0
+            np.savez_compressed(
+                tea_mcts_dir / "tm0.npz",
+                binaryInputNCHWPacked=bn_arr,
+                teacher_val=np.tile(np.array([0.10, 0.80, 0.10], dtype=np.float32), (n, 1)),
+                teacher_pol=pol_m_tea,
+            )
+
+            # AB 400v pure_b24_npz teacher: WLD = [0.60, 0.20, 0.20], policy concentrates on cell 2
+            gt_a = np.zeros((n, 64), dtype=np.float32)
+            gt_a[:, 16:19] = [0.60, 0.20, 0.20]
+            pt_a = np.zeros((n, 2, 226), dtype=np.int16)
+            pt_a[:, 0, 2] = 30000
+            np.savez_compressed(
+                tea_ab_dir / "ta0.npz",
+                binaryInputNCHWPacked=bn_arr,
+                globalInputNC=np.zeros((n, 19), dtype=np.float32),
+                globalTargetsNC=gt_a,
+                policyTargetsNCMove=pt_a,
+            )
+
+            cfg = bd.DatasetBuildConfig(
+                output_dir=str(out_dir),
+                teacher_cache_dir=str(tea_cache_dir),
+                teacher_sources=[
+                    bd.TeacherSourceSpec(
+                        name="tea_mcts_0v", src_dir=str(tea_mcts_dir), mode="evalraw_npz", target_scope="mcts"
+                    ),
+                    bd.TeacherSourceSpec(
+                        name="tea_ab_400v", src_dir=str(tea_ab_dir), mode="pure_b24_npz", target_scope="ab"
+                    ),
+                ],
+                raw_mcts_sources=[bd.RawMctsSourceSpec(name="mcts", src_dir=str(mcts_dir))],
+                raw_ab_sources=[bd.RawAbSourceSpec(name="ab", src_dir=str(ab_dir), default_version=2)],
+                total_rows=2 * n,
+                mcts_rows=n,
+                ab_rows=n,
+                ply_lt55_frac=1.0,
+                ply_ge55_frac=0.0,
+                mcts_parity_policy="drop_invalid",
+                min_ab_record_version=2,
+                workers=1,
+                overwrite=True,
+                auto_profile=False,
+            )
+            mf = bd.run_build(cfg)
+            self.assertTrue(mf["audit_pass"])
+            np.testing.assert_allclose(mf["mcts"]["teacher_mean_wld"], [0.10, 0.80, 0.10], atol=1e-4)
+            np.testing.assert_allclose(mf["ab"]["teacher_mean_wld"], [0.60, 0.20, 0.20], atol=1e-4)
+
+            # Verify emitted policies ALSO received disjoint scoped teachers (MCTS -> 0v cell 1 vs AB -> 400v cell 2)
+            # Notice the 5 emitted MCTS rows have raw pol on cell 0 (25%) + teacher on cell 1 (75%),
+            # while the 5 emitted AB rows have teacher on cell 2 (100% under ab_bestmove_policy_weight=0.0).
+            # After D4 canonicalization, each row's max policy probability is 0.75 (MCTS) vs 1.00 (AB)!
+            max_pols = []
+            for sp in sorted(out_dir.glob("*.npz")):
+                with np.load(sp) as z:
+                    p = z["policyTargetsNCMove"][:, 0, :225].astype(np.float32) / 30000.0
+                    max_pols.extend(p.max(axis=1).tolist())
+            self.assertEqual(len(max_pols), 2 * n)
+            n_mcts_pol = sum(1 for v in max_pols if abs(v - 0.75) < 0.02)
+            n_ab_pol = sum(1 for v in max_pols if abs(v - 1.00) < 0.02)
+            self.assertEqual((n_mcts_pol, n_ab_pol), (n, n))
+
+            # Second run hitting persistent teacher_cache_dir MUST preserve exact scoped separation!
+            mf2 = bd.run_build(cfg)
+            self.assertTrue(mf2["audit_pass"])
+            np.testing.assert_allclose(mf2["mcts"]["teacher_mean_wld"], [0.10, 0.80, 0.10], atol=1e-4)
+            np.testing.assert_allclose(mf2["ab"]["teacher_mean_wld"], [0.60, 0.20, 0.20], atol=1e-4)
 
 
 if __name__ == "__main__":

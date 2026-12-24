@@ -214,13 +214,15 @@ MANIFEST_FILENAME = "manifest.json"
 PROFILE_FILENAME = "profile.json"
 REPORT_HTML_FILENAME = "dataset_report.html"
 BUILD_LOCK_FILENAME = ".build.lock"
-TEACHER_CACHE_SCHEMA_VERSION = 1
+TEACHER_CACHE_SCHEMA_VERSION = 2
 TEACHER_CACHE_META_FILENAME = "cache_meta.json"
 TEACHER_CACHE_LOCK_FILENAME = ".teacher_cache.lock"
 DEFAULT_NPZ_COMPRESS_LEVEL = 1
 _FINE_PLY_BAND_MAP: dict[str, tuple[int, int]] = {lbl: (lo, hi) for lbl, lo, hi in FINE_PLY_BANDS}
 
 VALID_TEACHER_MODES = ("paired_teacher", "pure_b24_npz", "evalraw_npz")
+VALID_TEACHER_SCOPES = ("both", "mcts", "ab")
+_TEACHER_SCOPE_TO_MASK = {"mcts": 1, "ab": 2, "both": 3}
 VALID_AB_BD_POLICIES = ("strict_empty", "include_fallback_e")
 VALID_AB_DRAW_CAP_POLICIES = ("keep", "drop_endgame", "drop_all")
 VALID_MCTS_PARITY_POLICIES = ("drop_invalid", "reject", "allow_legacy")
@@ -244,6 +246,7 @@ TEA_DTYPE = np.dtype(
         ("board", np.uint8, (2, PACKED_BYTES)),
         ("wld", np.float32, (3,)),
         ("pol_u16", np.uint16, (HW,)),
+        ("scope_mask", np.uint8),
     ]
 )
 
@@ -426,11 +429,17 @@ class TeacherSourceSpec:
     teacher_manifest: str = ""
     allow_unverified_legacy_teacher: bool = False
     pool_id: str = ""
+    target_scope: str = "both"  # both | mcts | ab
 
     def __post_init__(self) -> None:
         self.allow_unverified_legacy_teacher = _strict_bool_value(
             "allow_unverified_legacy_teacher", self.allow_unverified_legacy_teacher
         )
+        if not isinstance(self.target_scope, str) or self.target_scope not in VALID_TEACHER_SCOPES:
+            raise ValueError(
+                f"Teacher source {self.name!r} has invalid target_scope={self.target_scope!r}; "
+                f"expected one of {VALID_TEACHER_SCOPES}"
+            )
 
 
 try:
@@ -1098,6 +1107,8 @@ def validate_build_config(cfg: DatasetBuildConfig) -> None:
     for ts in cfg.teacher_sources:
         if ts.mode not in VALID_TEACHER_MODES:
             raise ValueError(f"Teacher source {ts.name!r} has invalid mode {ts.mode!r}")
+        if ts.target_scope not in VALID_TEACHER_SCOPES:
+            raise ValueError(f"Teacher source {ts.name!r} has invalid target_scope {ts.target_scope!r}")
         if not os.path.isdir(ts.src_dir):
             raise FileNotFoundError(f"Teacher source {ts.name!r} src_dir not found: {ts.src_dir}")
         protected_dirs.append(ts.src_dir)
@@ -1238,6 +1249,7 @@ def _process_one_teacher_file(
     manifest_meta: dict[str, Any] | None,
     ts_name: str,
     ts_mode: str,
+    ts_scope_mask: int,
     allow_unverified_legacy_teacher: bool,
     num_buckets: int,
     inv_perms: np.ndarray,
@@ -1363,6 +1375,7 @@ def _process_one_teacher_file(
         rec["board"] = cb
         rec["wld"] = wld_s
         rec["pol_u16"] = pol_u16
+        rec["scope_mask"] = np.uint8(ts_scope_mask)
         for b in range(num_buckets):
             m = b_ids == b
             if np.any(m):
@@ -1394,10 +1407,11 @@ def _phase1_index_teachers(
     katago_sha256_seen: dict[str, str] = {}
     katago_sha256_shards = 0
 
-    tasks: list[tuple[str, str | None, dict[str, Any] | None, str, str, bool]] = []
+    tasks: list[tuple[str, str | None, dict[str, Any] | None, str, str, int, bool]] = []
     for ts in cfg.teacher_sources:
+        scope_mask = _TEACHER_SCOPE_TO_MASK[ts.target_scope]
         for sf, tf, manifest_meta in _pair_teacher_files(ts):
-            tasks.append((sf, tf, manifest_meta, ts.name, ts.mode, ts.allow_unverified_legacy_teacher))
+            tasks.append((sf, tf, manifest_meta, ts.name, ts.mode, scope_mask, ts.allow_unverified_legacy_teacher))
 
     def _consume_result(res: dict[str, Any]) -> None:
         nonlocal total, evalraw_meta_ref, evalraw_no_meta_src, evalraw_meta_shards, katago_sha256_shards
@@ -1531,6 +1545,7 @@ def _compute_teacher_cache_fingerprint(cfg: DatasetBuildConfig) -> str:
             {
                 "name": ts.name,
                 "mode": ts.mode,
+                "target_scope": ts.target_scope,
                 "allow_unverified_legacy_teacher": bool(ts.allow_unverified_legacy_teacher),
                 "files": files_desc,
             }
@@ -1547,22 +1562,39 @@ def _compute_teacher_cache_fingerprint(cfg: DatasetBuildConfig) -> str:
 
 
 def _dedup_and_hash_one_teacher_bucket(bucket_path: Path) -> tuple[str, int, int, str]:
-    """Deduplicate a teacher bucket keeping exact first-occurrence order (bit-exact with Phase 3 tea_map)."""
+    """Deduplicate a teacher bucket keeping exact first-occurrence order per scope bit (mcts=1, ab=2)."""
     arr = np.fromfile(bucket_path, dtype=TEA_DTYPE)
     n = len(arr)
     if n > 1:
         keys_flat = np.ascontiguousarray(arr["board"]).reshape(n, BOARD_KEY_BYTES)
         raw_bytes = keys_flat.tobytes()
-        seen: set[bytes] = set()
+        masks = arr["scope_mask"]
+        seen_mcts: set[bytes] = set()
+        seen_ab: set[bytes] = set()
         keep_idx: list[int] = []
+        keep_masks: list[int] = []
         step = BOARD_KEY_BYTES
+        changed = False
         for i in range(n):
             k = raw_bytes[i * step : (i + 1) * step]
-            if k not in seen:
-                seen.add(k)
+            sm = int(masks[i])
+            new_sm = 0
+            if (sm & 1) and k not in seen_mcts:
+                seen_mcts.add(k)
+                new_sm |= 1
+            if (sm & 2) and k not in seen_ab:
+                seen_ab.add(k)
+                new_sm |= 2
+            if new_sm:
                 keep_idx.append(i)
-        if len(keep_idx) < n:
-            dedup = arr[np.asarray(keep_idx, dtype=np.int64)]
+                keep_masks.append(new_sm)
+                if new_sm != sm:
+                    changed = True
+            else:
+                changed = True
+        if changed:
+            dedup = arr[np.asarray(keep_idx, dtype=np.int64)].copy()
+            dedup["scope_mask"] = np.asarray(keep_masks, dtype=np.uint8)
             tmp_p = bucket_path.with_suffix(".dedup.tmp")
             dedup.tofile(tmp_p)
             os.replace(tmp_p, bucket_path)
@@ -2489,15 +2521,24 @@ def _count_bucket_teacher_hits(
     def _count_one_bucket(b: int) -> tuple[int, int, int, int, int]:
         tea_arr = np.fromfile(eff_tea_dir / f"tea_b{b:02d}.bin", dtype=TEA_DTYPE)
         tea_raw = np.ascontiguousarray(tea_arr["board"]).reshape(len(tea_arr), BOARD_KEY_BYTES).tobytes()
+        tea_masks = tea_arr["scope_mask"]
         step_b = BOARD_KEY_BYTES
-        tea_set = {tea_raw[i * step_b : (i + 1) * step_b] for i in range(len(tea_arr))}
-        del tea_arr, tea_raw
+        tea_set_mcts: set[bytes] = set()
+        tea_set_ab: set[bytes] = set()
+        for i in range(len(tea_arr)):
+            k = tea_raw[i * step_b : (i + 1) * step_b]
+            sm = int(tea_masks[i])
+            if sm & 1:
+                tea_set_mcts.add(k)
+            if sm & 2:
+                tea_set_ab.add(k)
+        del tea_arr, tea_raw, tea_masks
         mm = me = am = ae = 0
         if cfg.mcts_rows > 0:
             m_arr = np.fromfile(work_dir / f"raw_mcts_b{b:02d}.bin", dtype=RAW_MCTS_DTYPE)
             m_raw = np.ascontiguousarray(m_arr["board"]).reshape(len(m_arr), BOARD_KEY_BYTES).tobytes()
             hit = np.fromiter(
-                (m_raw[i * step_b : (i + 1) * step_b] in tea_set for i in range(len(m_arr))),
+                (m_raw[i * step_b : (i + 1) * step_b] in tea_set_mcts for i in range(len(m_arr))),
                 dtype=bool,
                 count=len(m_arr),
             )
@@ -2508,14 +2549,14 @@ def _count_bucket_teacher_hits(
             a_arr = np.fromfile(work_dir / f"raw_ab_b{b:02d}.bin", dtype=RAW_AB_DTYPE)
             a_raw = np.ascontiguousarray(a_arr["board"]).reshape(len(a_arr), BOARD_KEY_BYTES).tobytes()
             hit = np.fromiter(
-                (a_raw[i * step_b : (i + 1) * step_b] in tea_set for i in range(len(a_arr))),
+                (a_raw[i * step_b : (i + 1) * step_b] in tea_set_ab for i in range(len(a_arr))),
                 dtype=bool,
                 count=len(a_arr),
             )
             am = int((hit & (a_arr["ply"] < 55)).sum())
             ae = int((hit & (a_arr["ply"] >= 55)).sum())
             del a_arr, a_raw, hit
-        del tea_set
+        del tea_set_mcts, tea_set_ab
         return b, mm, me, am, ae
 
     eff_w = min(max(1, int(workers)), cfg.num_buckets)
@@ -2613,12 +2654,17 @@ def _phase3_and_4_blend_and_write(
         for b in range(cfg.num_buckets):
             tea_arr = np.fromfile(eff_tea_dir / f"tea_b{b:02d}.bin", dtype=TEA_DTYPE)
             tea_raw = np.ascontiguousarray(tea_arr["board"]).reshape(len(tea_arr), step_b).tobytes()
-            tea_map: dict[bytes, int] = {}
+            tea_masks = tea_arr["scope_mask"]
+            tea_map_mcts: dict[bytes, int] = {}
+            tea_map_ab: dict[bytes, int] = {}
             for i in range(len(tea_arr)):
                 k = tea_raw[i * step_b : (i + 1) * step_b]
-                if k not in tea_map:
-                    tea_map[k] = i
-            del tea_raw
+                sm = int(tea_masks[i])
+                if (sm & 1) and k not in tea_map_mcts:
+                    tea_map_mcts[k] = i
+                if (sm & 2) and k not in tea_map_ab:
+                    tea_map_ab[k] = i
+            del tea_raw, tea_masks
             tea_wld = tea_arr["wld"]
             tea_pol = tea_arr["pol_u16"]
 
@@ -2678,7 +2724,7 @@ def _phase3_and_4_blend_and_write(
                 stats["mcts_total_in"] += len(m_arr)
                 m_raw = np.ascontiguousarray(m_arr["board"]).reshape(len(m_arr), step_b).tobytes()
                 t_idx = np.fromiter(
-                    (tea_map.get(m_raw[i * step_b : (i + 1) * step_b], -1) for i in range(len(m_arr))),
+                    (tea_map_mcts.get(m_raw[i * step_b : (i + 1) * step_b], -1) for i in range(len(m_arr))),
                     dtype=np.int32,
                     count=len(m_arr),
                 )
@@ -2752,7 +2798,7 @@ def _phase3_and_4_blend_and_write(
                 stats["ab_total_in"] += len(a_arr)
                 a_raw = np.ascontiguousarray(a_arr["board"]).reshape(len(a_arr), step_b).tobytes()
                 t_idx = np.fromiter(
-                    (tea_map.get(a_raw[i * step_b : (i + 1) * step_b], -1) for i in range(len(a_arr))),
+                    (tea_map_ab.get(a_raw[i * step_b : (i + 1) * step_b], -1) for i in range(len(a_arr))),
                     dtype=np.int32,
                     count=len(a_arr),
                 )
@@ -2825,7 +2871,7 @@ def _phase3_and_4_blend_and_write(
                     stats["ab_unique_boards"] += len(emitted_keys)
                 del a_arr, a_raw, t_idx
 
-            del tea_arr, tea_map, tea_wld, tea_pol
+            del tea_arr, tea_map_mcts, tea_map_ab, tea_wld, tea_pol
             if not cfg.keep_temp:
                 if eff_tea_dir == work_dir:
                     (work_dir / f"tea_b{b:02d}.bin").unlink(missing_ok=True)

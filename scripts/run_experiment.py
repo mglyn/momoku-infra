@@ -283,11 +283,25 @@ def _verify_reusable_dataset(
                 mismatches.append(f"{key}: manifest={got_v!r} != expected={exp_v!r}")
         # Portable structured comparisons for sources, holdout exclusions, and distribution contract
         exp_tea = [
-            (str(s.get("name")), str(s.get("mode", "")), s.get("symmetries"), s.get("vcf"), s.get("shortcircuit"))
+            (
+                str(s.get("name")),
+                str(s.get("mode", "")),
+                str(s.get("target_scope", "both")),
+                s.get("symmetries"),
+                s.get("vcf"),
+                s.get("shortcircuit"),
+            )
             for s in (expected_cfg.get("teacher_sources") or [])
         ]
         got_tea = [
-            (str(s.get("name")), str(s.get("mode", "")), s.get("symmetries"), s.get("vcf"), s.get("shortcircuit"))
+            (
+                str(s.get("name")),
+                str(s.get("mode", "")),
+                str(s.get("target_scope", "both")),
+                s.get("symmetries"),
+                s.get("vcf"),
+                s.get("shortcircuit"),
+            )
             for s in (mf_cfg.get("teacher_sources") or [])
         ]
         if got_tea != exp_tea:

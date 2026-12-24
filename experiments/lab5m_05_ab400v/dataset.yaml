@@ -52,22 +52,27 @@ teacher_sources:
     src_dir: "${POOLS_ROOT}/teacher_b24/mcts_v3_gold"
     mode: evalraw_npz
     pool_id: TEACHER-mcts-gold-b24
+    target_scope: mcts
   - name: teacher_mcts_v5_tight_w1
     src_dir: "${POOLS_ROOT}/teacher_b24/mcts_v5_tight/w1"
     mode: evalraw_npz
     pool_id: TEACHER-mcts-tight-b24
+    target_scope: mcts
   - name: teacher_mcts_v5_tight_w2
     src_dir: "${POOLS_ROOT}/teacher_b24/mcts_v5_tight/w2"
     mode: evalraw_npz
     pool_id: TEACHER-mcts-tight-b24
+    target_scope: mcts
   - name: teacher_mcts_v5_tight_w3
     src_dir: "${POOLS_ROOT}/teacher_b24/mcts_v5_tight/w3"
     mode: evalraw_npz
     pool_id: TEACHER-mcts-tight-b24
+    target_scope: mcts
   - name: teacher_ab_v4_400v_s350
     src_dir: "${POOLS_ROOT}/teacher_b24/ab_v4_400v_s350"
     mode: pure_b24_npz
     pool_id: TEACHER-ab-v4-400v-s350
+    target_scope: ab
 
 raw_mcts_sources:
   - name: mcts_v3_gold
