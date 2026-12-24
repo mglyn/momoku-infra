@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import yaml
@@ -26,6 +27,7 @@ from datagen.build_dataset import (  # noqa: E402
     PACKED_BYTES,
     _apply_policy_temperature,
     _build_d4_tables,
+    d4_canonical_key_and_sym_from_packed,
     load_build_config,
     run_build,
     valid_stone_parity_mask,
@@ -38,6 +40,7 @@ from datagen.validate_pool import (  # noqa: E402
     validate_pool,
 )
 from scripts.run_experiment import (  # noqa: E402
+    _find_latest_ema_ckpt,
     _resolve_placeholders,
     check_git_clean,
     load_experiment_spec,
@@ -190,46 +193,119 @@ class TestPoolValidatorAndParity(unittest.TestCase):
             self.assertFalse(res_five["pass"])
             self.assertEqual(res_five["stats"]["terminal_five_rows"], 1)
 
+    def test_validate_pool_ab_coordinates_and_post_terminal_five(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            legal_mvs = ["7,7", "7,8", "8,7", "6,5", "9,7", "8,8", "10,7", "5,5", "11,7"]
+
+            # 1) Legal 9-ply Black 5-in-a-row ending immediately -> PASS
+            d_ok = root / "ab_ok"
+            d_ok.mkdir()
+            rec_ok = {
+                "v": 2,
+                "op": 3,
+                "w": "B",
+                "end": "five",
+                "mv": legal_mvs,
+                "sc": [10, 20, 30, 40, 50, 31000],
+                "bd": [""] * 6,
+            }
+            with gzip.open(d_ok / "g0.jsonl.gz", "wt", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec_ok) + "\n")
+            res_ok = validate_pool(d_ok, kind="ab")
+            self.assertTrue(res_ok["pass"], res_ok["violations"])
+            self.assertEqual(res_ok["stats"]["terminal_five_rows"], 0)
+            self.assertEqual(res_ok["stats"]["bad_schema_games"], 0)
+
+            # 2) Post-terminal moves continuing after 5-in-a-row -> FAIL
+            d_post = root / "ab_post_five"
+            d_post.mkdir()
+            rec_post = {
+                "v": 2,
+                "op": 3,
+                "w": "B",
+                "end": "five",
+                "mv": legal_mvs + ["0,0", "1,0"],
+                "sc": [10, 20, 30, 40, 50, 31000, -31000, 31000],
+                "bd": [""] * 8,
+            }
+            with gzip.open(d_post / "g0.jsonl.gz", "wt", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec_post) + "\n")
+            res_post = validate_pool(d_post, kind="ab")
+            self.assertFalse(res_post["pass"])
+            self.assertEqual(res_post["stats"]["terminal_five_rows"], 2)
+            self.assertTrue(any("5-in-a-row" in v for v in res_post["violations"]))
+
+            # 3) Out-of-range coordinate "15,7" -> FAIL
+            d_oob = root / "ab_oob"
+            d_oob.mkdir()
+            rec_oob = {
+                "v": 2,
+                "op": 3,
+                "w": "B",
+                "end": "five",
+                "mv": legal_mvs[:-1] + ["15,7"],
+                "sc": [10] * 6,
+                "bd": [""] * 6,
+            }
+            with gzip.open(d_oob / "g0.jsonl.gz", "wt", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec_oob) + "\n")
+            res_oob = validate_pool(d_oob, kind="ab")
+            self.assertFalse(res_oob["pass"])
+            self.assertEqual(res_oob["stats"]["bad_schema_games"], 1)
+            self.assertTrue(any("malformed AB games" in v for v in res_oob["violations"]))
+
+    def test_validate_pool_npz_row_count_mismatch_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ds_dir = root / "bad_ds"
+            ds_dir.mkdir()
+            bn = np.zeros((2, 22, PACKED_BYTES), dtype=np.uint8)
+            bn[0, :3, :] = _pack_board([112, 113], [97, 98])
+            bn[1, :3, :] = _pack_board([112], [97, 98])
+            # Mismatched globalTargetsNC row count (1 instead of 2)
+            gt = np.zeros((1, 39), dtype=np.float32)
+            gt[0, 0:3] = (0.4, 0.3, 0.3)
+            gt[0, 16:19] = (0.4, 0.3, 0.3)
+            pt = np.zeros((2, 2, HW + 1), dtype=np.float32)
+            pt[:, 0, 114] = 1.0
+            np.savez(ds_dir / "bad_0000.npz", binaryInputNCHWPacked=bn, globalTargetsNC=gt, policyTargetsNCMove=pt)
+            with self.assertRaises(ValueError) as ctx:
+                validate_pool(ds_dir, kind="dataset")
+            self.assertIn("globalTargetsNC shape", str(ctx.exception))
+
     def test_validate_pool_momoku_crosscheck_detects_sign_flip_and_transpose(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             pool_dir = root / "mcts"
             pool_dir.mkdir()
-            # 24 distinct legal positions with clear strong values and distinct non-diagonal top1 moves
             boards, wlds, pols = [], [], []
             for i in range(24):
-                # own=(7,7),(7,8) opp=(6,6),(6,7) + unique extra stone pair
                 b_extra = (2 + (i // 6)) * BOARD_SIZE + (2 + (i % 6))
                 w_extra = (12 - (i // 6)) * BOARD_SIZE + (12 - (i % 6))
                 boards.append(([112, b_extra], [96, w_extra]))
-                # Alternating strong positive / negative values
                 if i % 2 == 0:
                     wlds.append((0.92, 0.04, 0.04))
                 else:
                     wlds.append((0.04, 0.92, 0.04))
-                # Non-diagonal top-1 move so transpose (x,y)->(y,x) changes it
                 pols.append(1 * BOARD_SIZE + 10)  # (x=10, y=1)
             _write_mcts_shard(pool_dir / "s0.npz", boards, wlds, pols)
 
             dummy_w = root / "official.bin.lz4"
             dummy_w.write_bytes(b"dummy")
 
-            # Helper to write a cross-platform mock UCI engine script invoked via python or bat/sh
             def _make_mock_engine(mode: str) -> Path:
                 py_impl = root / f"mock_{mode}.py"
                 py_impl.write_text(
                     f"""import sys
 mode = {mode!r}
-idx = 0
 for raw in sys.stdin:
     ln = raw.strip()
     if ln == "isready":
         print("readyok", flush=True)
     elif ln.startswith("position "):
         parts = ln.split()
-        # identify parity by even/odd position index from stones
         mvs = parts[parts.index("moves")+1:] if "moves" in parts else []
-        # infer expected sign from the extra black stone (row 2..5, col 2..7)
         ev = 0
         for mv in mvs:
             x, y = map(int, mv.split(","))
@@ -308,7 +384,6 @@ class TestBuildDatasetParityAndAbBestmove(unittest.TestCase):
             mcts_dir.mkdir()
             tea_dir.mkdir()
 
-            # 12 legal rows (6 mid, 6 end-like? keep ply_ge55_frac=0.0) + 4 illegal handicap rows
             legal_boards = [
                 ([112, 113 + i], [97, 98 + i]) for i in range(12)
             ]
@@ -365,7 +440,7 @@ class TestBuildDatasetParityAndAbBestmove(unittest.TestCase):
             with self.assertRaises(DatasetAuditError):
                 run_build(load_build_config(cfg_rej_p))
 
-    def test_ab_bestmove_soft_policy_blend_exact_and_gated(self) -> None:
+    def test_ab_bestmove_soft_policy_blend_exact_d4_cell_and_gated(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             ab_dir = root / "ab"
@@ -373,31 +448,35 @@ class TestBuildDatasetParityAndAbBestmove(unittest.TestCase):
             ab_dir.mkdir()
             tea_dir.mkdir()
 
-            # One 4-step v2 game starting from 3-ply opening:
-            # step 0 (ply=3): credible non-mate (bd="", dp=12, pt=0, sc=+40) -> MUST blend 0.10 onto played move
-            # step 1 (ply=4): perturbed (bd="", dp=12, pt=1, sc=+30) -> MUST NOT blend
-            # step 2 (ply=5): bound (bd="L", dp=12, pt=0, sc=+20) -> MUST NOT blend
-            # step 3 (ply=6): losing mate (bd="", dp=12, pt=0, sc=-31000) -> MUST NOT blend
-            mvs = ["7,7", "7,8", "8,7", "6,6", "8,8", "9,7", "5,5"]
+            # Legal 9-ply Freestyle game where Black completes 5-in-a-row on move 9 (ply 8: 11,7):
+            #   Black: (7,7), (8,7), (9,7), (10,7), (11,7)
+            #   White: (7,8), (6,5), (8,8), (5,5)
+            # Starting from 3-ply opening ["7,7", "7,8", "8,7"] (asymmetric under all 8 D4 transforms):
+            #   step 0 (ply=3, White plays "6,5"=cell 81): credible non-mate -> MUST blend 0.10 onto exact D4 cell
+            #   step 1 (ply=4, Black plays "9,7"): pt=1 -> MUST NOT blend
+            #   step 2 (ply=5, White plays "8,8"): bd="L" -> MUST NOT blend
+            #   step 3 (ply=6, Black plays "10,7"): losing/mate sc=-31000 -> MUST NOT blend
+            #   step 4 (ply=7, White plays "5,5"): dp=0 -> MUST NOT blend
+            #   step 5 (ply=8, Black plays "11,7" winning 5): winning mate sc=+31000 -> mate path, not ab_bestmove
+            mvs = ["7,7", "7,8", "8,7", "6,5", "9,7", "8,8", "10,7", "5,5", "11,7"]
             rec = {
                 "v": 2,
                 "op": 3,
-                "w": "W",
+                "w": "B",
                 "end": "five",
                 "mv": mvs,
-                "sc": [40, 30, 20, -31000],
-                "dp": [12, 12, 12, 12],
-                "bd": ["", "", "L", ""],
-                "pt": [0, 1, 0, 0],
+                "sc": [40, 30, 20, -31000, 15, 31000],
+                "dp": [12, 12, 12, 12, 0, 12],
+                "bd": ["", "", "L", "", "", ""],
+                "pt": [0, 1, 0, 0, 0, 0],
             }
             with gzip.open(ab_dir / "ab0.jsonl.gz", "wt", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec) + "\n")
 
-            # Build matching teacher entries for ply 3,4,5,6 with teacher mass concentrated on cell 0 (0,0) and cell 1 (1,0)
             idxs = [int(s.split(",")[1]) * BOARD_SIZE + int(s.split(",")[0]) for s in mvs]
             boards, wlds, tea_pols = [], [], []
             b_pts, w_pts = idxs[0:3:2], idxs[1:3:2]
-            for step in range(4):
+            for step in range(6):
                 ply = 3 + step
                 if step > 0:
                     prev = ply - 1
@@ -408,19 +487,29 @@ class TestBuildDatasetParityAndAbBestmove(unittest.TestCase):
                 boards.append((own_l, opp_l))
                 wlds.append((0.40, 0.30, 0.30))
                 p = np.zeros(HW, dtype=np.float32)
-                p[0] = 0.80
-                p[1] = 0.20
+                p[0] = 0.80  # (0, 0)
+                p[1] = 0.20  # (1, 0)
                 tea_pols.append(p)
             _write_teacher_shard(tea_dir / "t0.npz", boards, wlds, tea_pols)
+
+            # Compute exact expected D4-canonicalized cells for step 0 (ply=3)
+            perms, _inv_perms = _build_d4_tables()
+            ply3_packed = _pack_board(boards[0][0], boards[0][1])[None, :, :]
+            _, _, syms = d4_canonical_key_and_sym_from_packed(ply3_packed)
+            sym0 = int(syms[0])
+            expected_bm_cell = int(perms[sym0][idxs[3]])      # canonical index of "6,5" (cell 81)
+            expected_t0_cell = int(perms[sym0][0])            # canonical index of (0,0)
+            expected_t1_cell = int(perms[sym0][1])            # canonical index of (1,0)
+            self.assertEqual(len({expected_bm_cell, expected_t0_cell, expected_t1_cell}), 3)
 
             cfg_d = {
                 "output_dir": str(root / "out_bm"),
                 "shard_prefix": "ab_bm",
                 "shard_size": 100,
                 "num_buckets": 2,
-                "total_rows": 4,
+                "total_rows": 6,
                 "mcts_rows": 0,
-                "ab_rows": 4,
+                "ab_rows": 6,
                 "ply_lt55_frac": 1.0,
                 "ply_ge55_frac": 0.0,
                 "ab_policy_temp": 0.65,
@@ -444,22 +533,21 @@ class TestBuildDatasetParityAndAbBestmove(unittest.TestCase):
                 bn = z["binaryInputNCHWPacked"][:, 1:3, :]
                 plys = np.unpackbits(bn, axis=2, bitorder="big")[:, :, :HW].sum(axis=(1, 2))
                 pt = z["policyTargetsNCMove"][:, 0, :HW]
-                # Expected teacher sharpened mass on top-2 cells (no AB bestmove)
                 base_p = _apply_policy_temperature(np.array([[0.80, 0.20]], dtype=np.float32), 0.65)[0]
-                for i in range(4):
+                for i in range(6):
                     probs = pt[i].astype(np.float64) / 30000.0
-                    nz = np.flatnonzero(pt[i] > 0)
-                    if int(plys[i]) == 3:
-                        # 3 non-zero cells: sharpened teacher (0.9*base_p[0], 0.9*base_p[1]) + AB bestmove (0.10)
-                        self.assertEqual(len(nz), 3)
-                        expected_sorted = sorted([0.10, 0.90 * float(base_p[0]), 0.90 * float(base_p[1])])
-                        s_vals = sorted(probs[nz].tolist())
-                        for got_v, exp_v in zip(s_vals, expected_sorted):
-                            self.assertAlmostEqual(got_v, exp_v, delta=0.002)
-                    else:
-                        # Unmodified sharpened teacher only (2 non-zero cells)
+                    nz = set(np.flatnonzero(pt[i] > 0).tolist())
+                    ply_i = int(plys[i])
+                    if ply_i == 3:
+                        # Exact D4 canonical cell verification (NOT just sorted probs!)
+                        self.assertEqual(nz, {expected_bm_cell, expected_t0_cell, expected_t1_cell})
+                        self.assertAlmostEqual(probs[expected_bm_cell], 0.10, delta=0.002)
+                        self.assertAlmostEqual(probs[expected_t0_cell], 0.90 * float(base_p[0]), delta=0.002)
+                        self.assertAlmostEqual(probs[expected_t1_cell], 0.90 * float(base_p[1]), delta=0.002)
+                    elif ply_i in (4, 5, 6, 7):
+                        # Non-credible / losing-mate rows remain unmodified sharpened teacher (2 cells)
                         self.assertEqual(len(nz), 2)
-                        s_vals = sorted(probs[nz].tolist())
+                        s_vals = sorted(probs[list(nz)].tolist())
                         self.assertAlmostEqual(s_vals[0], float(base_p[1]), delta=0.002)
                         self.assertAlmostEqual(s_vals[1], float(base_p[0]), delta=0.002)
 
@@ -467,10 +555,6 @@ class TestBuildDatasetParityAndAbBestmove(unittest.TestCase):
 @unittest.skipUnless(HAS_TORCH, "PyTorch required for supervised.py directional loss tests")
 class TestValueDirectionLoss(unittest.TestCase):
     def test_directional_loss_exact_formula_and_train_eval_parity(self) -> None:
-        # Row 0: exact match r_p == r_q -> loss 0
-        # Row 1: pure draw (qW+qL == 0) -> mask 0 -> loss 0
-        # Row 2: balanced target q=(0.24, 0.16, 0.60), s=0.40 >= 0.25 -> mask=1.0, rq=0.6
-        # Row 3: low decisive mass q=(0.06, 0.04, 0.90), s=0.10 < 0.25 -> mask=0.4, rq=0.6
         vt = torch.tensor(
             [
                 [0.40, 0.40, 0.20],
@@ -482,10 +566,10 @@ class TestValueDirectionLoss(unittest.TestCase):
         )
         v_logits = torch.tensor(
             [
-                [0.5, 0.5, 0.0],   # dz = 0 -> rp = 0.5 == rq
-                [2.0, -2.0, 0.0],  # masked out by s=0
-                [0.0, 0.0, 0.0],   # dz = 0 -> rp = 0.5 vs rq = 0.6
-                [0.0, 0.0, 0.0],   # dz = 0 -> rp = 0.5 vs rq = 0.6, mask=0.4
+                [0.5, 0.5, 0.0],
+                [2.0, -2.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
             ],
             dtype=torch.float32,
             requires_grad=True,
@@ -497,7 +581,6 @@ class TestValueDirectionLoss(unittest.TestCase):
         self.assertAlmostEqual(float(per_row[2].item()), exp_kl, places=6)
         self.assertAlmostEqual(float(per_row[3].item()), 0.4 * exp_kl, places=6)
 
-        # Verify training vs evaluation parity in compute_supervised_losses / compute_supervised_loss_statistics
         pol = torch.zeros((4, 1, 15, 15), dtype=torch.float32, requires_grad=True)
         pt = torch.full((4, 1, 15, 15), 1.0 / 225.0, dtype=torch.float32)
         data = {"value_target": vt, "policy_target": pt}
@@ -528,46 +611,65 @@ class TestValueDirectionLoss(unittest.TestCase):
         ev_dir_mean = float((ld_ev["value_dir_loss"].sum / ld_ev["value_dir_loss"].count).item())
         self.assertAlmostEqual(float(ld_tr["value_dir_loss"].item()), ev_dir_mean, places=6)
 
-        # Validation guards
-        with self.assertRaises(ValueError):
-            compute_supervised_losses("KL+KL", data, results, value_direction_lambda=-0.1)
-        with self.assertRaises(ValueError):
-            value_direction_loss(v_logits, vt, min_decisive=0.0)
+        # Validation guards including NaN / Inf / bool (P3-03)
+        for bad_lam in (-0.1, float("nan"), float("inf"), float("-inf"), True):
+            with self.assertRaises(ValueError):
+                compute_supervised_losses("KL+KL", data, results, value_direction_lambda=bad_lam)
+        for bad_md in (0.0, -0.5, float("nan"), float("inf"), False):
+            with self.assertRaises(ValueError):
+                value_direction_loss(v_logits, vt, min_decisive=bad_md)
+            with self.assertRaises(ValueError):
+                compute_supervised_losses(
+                    "KL+KL", data, results, value_direction_lambda=0.1, value_direction_min_decisive=bad_md
+                )
 
 
 class TestVersionedExperimentSpecsAndRunner(unittest.TestCase):
-    def test_placeholder_resolution_fails_closed_on_unknown_var(self) -> None:
+    def _make_mock_layout(self, root: Path) -> None:
+        for rel in (
+            "pools/teacher_b24/mcts_v3_gold",
+            "pools/teacher_b24/mcts_v5_tight/w1",
+            "pools/teacher_b24/mcts_v5_tight/w2",
+            "pools/teacher_b24/mcts_v5_tight/w3",
+            "pools/teacher_b24/ab_v4_wide_50k",
+            "pools/mcts_v3_gold",
+            "pools/mcts_v5_tight/w1",
+            "pools/mcts_v5_tight/w2",
+            "pools/mcts_v5_tight/w3",
+            "pools/ab_v4_wide_50k",
+            "pools/vdata/vdata_mcts",
+            "pools/vdata/vdata_ab",
+            "assets",
+        ):
+            (root / rel).mkdir(parents=True, exist_ok=True)
+        for fn in ("stc_tune_256.json", "ltc_validate_256.json", "oracle_bench_1600.jsonl"):
+            (root / "assets" / fn).write_text("[]", encoding="utf-8")
+        (root / "assets" / "mix9svqfreestyle_bsmix.bin.lz4").write_bytes(b"mock-official-weight")
+
+    def test_placeholder_resolution_fails_closed_on_unknown_and_lowercase_vars(self) -> None:
         self.assertEqual(_resolve_placeholders("${A}/x", {"A": "/root"}), "/root/x")
         with self.assertRaises(ValueError):
             _resolve_placeholders("${MISSING}/x", {"A": "/root"})
+        with self.assertRaises(ValueError):
+            _resolve_placeholders("${pools_root}/x", {"POOLS_ROOT": "/root"})
+        with self.assertRaises(ValueError):
+            _resolve_placeholders("${}/x", {"POOLS_ROOT": "/root"})
 
-    def test_all_committed_experiment_specs_resolve_and_validate(self) -> None:
+    def test_all_committed_experiment_specs_resolve_validate_and_dry_run_is_isolated(self) -> None:
         exp_root = REPO_ROOT / "experiments"
         specs = sorted(exp_root.glob("*/experiment.yaml"))
         self.assertGreaterEqual(len(specs), 3)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # Create mock directory layout matching ${POOLS_ROOT} and ${ASSETS_ROOT}
-            for rel in (
-                "pools/teacher_b24/mcts_v3_gold",
-                "pools/teacher_b24/mcts_v5_tight/w1",
-                "pools/teacher_b24/mcts_v5_tight/w2",
-                "pools/teacher_b24/mcts_v5_tight/w3",
-                "pools/teacher_b24/ab_v4_wide_50k",
-                "pools/mcts_v3_gold",
-                "pools/mcts_v5_tight/w1",
-                "pools/mcts_v5_tight/w2",
-                "pools/mcts_v5_tight/w3",
-                "pools/ab_v4_wide_50k",
-                "pools/vdata/vdata_mcts",
-                "pools/vdata/vdata_ab",
-                "assets",
-            ):
-                (root / rel).mkdir(parents=True, exist_ok=True)
-            for fn in ("stc_tune_256.json", "ltc_validate_256.json", "oracle_bench_1600.jsonl"):
-                (root / "assets" / fn).write_text("[]", encoding="utf-8")
+            self._make_mock_layout(root)
             for sp in specs:
                 spec = load_experiment_spec(sp)
+                exp_id = spec["experiment_id"]
+                formal_run = root / "runs" / exp_id
+                formal_run.mkdir(parents=True, exist_ok=True)
+                formal_rec = formal_run / "experiment_record.json"
+                formal_rec.write_text(json.dumps({"status": "COMPLETED", "sentinel": 123}), encoding="utf-8")
+
                 rec = run_experiment(
                     sp,
                     pools_root=root / "pools",
@@ -585,13 +687,337 @@ class TestVersionedExperimentSpecsAndRunner(unittest.TestCase):
                     dry_run=True,
                 )
                 self.assertEqual(rec["status"], "DRY_RUN_OK")
-                resolved_ds = root / "runs" / spec["experiment_id"] / "resolved_configs" / "dataset.yaml"
+                # P2-02: formal COMPLETED record must remain untouched!
+                self.assertEqual(json.loads(formal_rec.read_text(encoding="utf-8"))["status"], "COMPLETED")
+                self.assertFalse((formal_run / "resolved_configs").exists())
+                resolved_ds = formal_run / "dry_run" / "resolved_configs" / "dataset.yaml"
+                self.assertTrue(resolved_ds.is_file())
                 cfg = load_build_config(resolved_ds)
                 validate_build_config(cfg)
                 self.assertEqual(cfg.mcts_parity_policy, "drop_invalid")
                 self.assertFalse(cfg.allow_deprecated_pools)
                 self.assertFalse(cfg.allow_quarantined_pools)
                 self.assertEqual(cfg.min_ab_record_version, 2)
+
+    def test_runner_reuse_only_export_checkup_archive_and_resume_contracts(self) -> None:
+        """Non-dry-run mocked integration test covering P1-01, P1-02, P1-03, P1-04, P1-05, P2-04."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_mock_layout(root)
+
+            # 1) Build a genuine tiny audited dataset so manifest/audit/shard SHA-256s are real
+            mcts_dir = root / "pools" / "mcts_tiny"
+            tea_dir = root / "pools" / "tea_tiny"
+            mcts_dir.mkdir()
+            tea_dir.mkdir()
+            boards = [([112, 113 + i], [97, 98 + i]) for i in range(8)]
+            wlds = [(0.45, 0.35, 0.20)] * 8
+            _write_mcts_shard(mcts_dir / "m0.npz", boards, wlds, [10] * 8)
+            tea_pols = []
+            for _ in boards:
+                p = np.zeros(HW, dtype=np.float32)
+                p[10] = 0.7
+                p[11] = 0.3
+                tea_pols.append(p)
+            _write_teacher_shard(tea_dir / "t0.npz", boards, wlds, tea_pols)
+
+            ds_dir = root / "datasets" / "ds_tiny_reuse"
+            ds_yaml_dict = {
+                "output_dir": "${DATASETS_ROOT}/ds_tiny_reuse",
+                "shard_prefix": "tiny",
+                "shard_size": 100,
+                "num_buckets": 2,
+                "total_rows": 8,
+                "mcts_rows": 8,
+                "ab_rows": 0,
+                "ply_lt55_frac": 1.0,
+                "ply_ge55_frac": 0.0,
+                "mcts_parity_policy": "drop_invalid",
+                "ab_bestmove_policy_weight": 0.10,
+                "auto_profile": True,
+                "overwrite": True,
+                "workers": 1,
+                "teacher_sources": [{"name": "t0", "src_dir": "${POOLS_ROOT}/tea_tiny", "mode": "evalraw_npz"}],
+                "raw_mcts_sources": [{"name": "m0", "src_dir": "${POOLS_ROOT}/mcts_tiny"}],
+                "raw_ab_sources": [],
+            }
+            spec_dir = root / "exp_spec"
+            spec_dir.mkdir()
+            (spec_dir / "dataset.yaml").write_text(yaml.safe_dump(ds_yaml_dict, sort_keys=False), encoding="utf-8")
+
+            s1_yaml = {
+                "rundir": "${RUN_DIR}/mix9s",
+                "model_type": "mix9s",
+                "model_args": {"dim_middle": 128, "dim_feature": 64, "dim_policy": 32, "dim_value": 64, "dim_dwconv": 32, "input_type": "basicns"},
+                "data_pipelines": {},
+                "dataset_type": "gpu_katago_tensor",
+                "train_datas": ["${DATASETS_ROOT}/ds_tiny_reuse"],
+                "dataset_args": {"rules": ["freestyle"], "rule": "freestyle", "boardsizes": 15, "apply_symmetry": True, "value_td_level": 4},
+                "val_datas": ["${POOLS_ROOT}/vdata/vdata_mcts"],
+                "val_dataset_type": "batched_katago_numpy",
+                "val_dataset_args": {"rules": ["freestyle"], "rule": "freestyle", "boardsizes": 15, "apply_symmetry": False, "value_td_level": 4},
+                "cuda_prefetch_batches": 0,
+                "num_worker": 0,
+                "loss_type": "KL+KL",
+                "loss_args": {"policy_reg_lambda": 0.001, "value_policy_ratio": 2, "value_direction_lambda": 0.10},
+                "batch_size": 2048,
+                "iterations": 1000,
+                "val_interval": 1000,
+                "save_interval": 1000,
+                "ema_decay": 0.9999,
+                "random_seed": 42,
+            }
+            s2_yaml = dict(s1_yaml)
+            s2_yaml.update({
+                "rundir": "${RUN_DIR}/mix9svq",
+                "model_type": "mix9svq",
+                "model_args": {
+                    "dim_middle": 128, "dim_feature": 64, "dim_policy": 32, "dim_value": 64, "dim_dwconv": 32,
+                    "input_type": "basicns", "codebook_size": 65536, "num_codebooks": 1,
+                    "kmeans_init": True, "ema_update": True, "rotation_trick": False, "accelerated_search": True,
+                },
+                "batch_size": 8192,
+                "iterations": 500,
+                "val_interval": 500,
+                "save_interval": 500,
+            })
+            (spec_dir / "stage1.yaml").write_text(yaml.safe_dump(s1_yaml, sort_keys=False), encoding="utf-8")
+            (spec_dir / "stage2.yaml").write_text(yaml.safe_dump(s2_yaml, sort_keys=False), encoding="utf-8")
+            spec_path = spec_dir / "experiment.yaml"
+            spec_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "schema_version": 1,
+                        "experiment_id": "exp_mock_reuse",
+                        "hypothesis": "Mock runner integration verification",
+                        "dataset_mode": "reuse_only",
+                        "dataset_config": "dataset.yaml",
+                        "stage1_config": "stage1.yaml",
+                        "stage2_config": "stage2.yaml",
+                        "pool_validations": [],
+                    },
+                    sort_keys=False,
+                ),
+                encoding="utf-8",
+            )
+            fake_engine = root / "momoku_engine"
+            fake_engine.write_bytes(b"mock-engine")
+
+            # P1-04: dataset_mode=reuse_only MUST fail closed when dataset does not exist (never rebuild!)
+            with self.assertRaises(RuntimeError) as ctx_missing:
+                run_experiment(
+                    spec_path,
+                    pools_root=root / "pools",
+                    datasets_root=root / "datasets",
+                    runs_root=root / "runs",
+                    assets_root=root / "assets",
+                    engine_path=fake_engine,
+                    python_bin=sys.executable,
+                    accelerate_bin="accelerate",
+                    use_canhazgpu=False,
+                    stages=["build"],
+                    allow_dirty=True,
+                    reuse_dataset=False,
+                    momoku_samples=10,
+                    dry_run=False,
+                )
+            self.assertIn("does not exist", str(ctx_missing.exception))
+
+            # Build the real dataset now
+            resolved_build_cfg = dict(ds_yaml_dict)
+            resolved_build_cfg["output_dir"] = str(ds_dir)
+            resolved_build_cfg["teacher_sources"] = [{"name": "t0", "src_dir": str(tea_dir), "mode": "evalraw_npz"}]
+            resolved_build_cfg["raw_mcts_sources"] = [{"name": "m0", "src_dir": str(mcts_dir)}]
+            real_cfg_p = root / "real_build.yaml"
+            real_cfg_p.write_text(yaml.safe_dump(resolved_build_cfg), encoding="utf-8")
+            run_build(load_build_config(real_cfg_p))
+
+            # P1-03: Corrupt manifest recipe (ab_bestmove_policy_weight=0.0 vs expected 0.10) -> MUST fail closed
+            mf_p = ds_dir / "manifest.json"
+            orig_mf = json.loads(mf_p.read_text(encoding="utf-8"))
+            bad_mf = json.loads(json.dumps(orig_mf))
+            bad_mf["config"]["ab_bestmove_policy_weight"] = 0.0
+            mf_p.write_text(json.dumps(bad_mf), encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx_recipe:
+                run_experiment(
+                    spec_path,
+                    pools_root=root / "pools",
+                    datasets_root=root / "datasets",
+                    runs_root=root / "runs",
+                    assets_root=root / "assets",
+                    engine_path=fake_engine,
+                    python_bin=sys.executable,
+                    accelerate_bin="accelerate",
+                    use_canhazgpu=False,
+                    stages=["build"],
+                    allow_dirty=True,
+                    reuse_dataset=False,
+                    momoku_samples=10,
+                    dry_run=False,
+                )
+            self.assertIn("recipe mismatch", str(ctx_recipe.exception))
+            mf_p.write_text(json.dumps(orig_mf), encoding="utf-8")
+
+            # P1-01 + P1-02 + P1-03 + P2-04: Full mocked build(reuse)->train->checkup->archive
+            captured_cmds: list[list[str]] = []
+
+            def _fake_run_cmd(cmd: list[str], *, cwd: Path, env: dict[str, str] | None = None, log_path: Path | None = None) -> None:
+                captured_cmds.append(list(cmd))
+                if "train.py" in cmd:
+                    cfg_p = Path(cmd[cmd.index("-c") + 1])
+                    c = yaml.safe_load(cfg_p.read_text(encoding="utf-8"))
+                    rdir = Path(c["rundir"])
+                    (rdir / "ckpts").mkdir(parents=True, exist_ok=True)
+                    (rdir / "run_config.yaml").write_text(yaml.safe_dump(c), encoding="utf-8")
+                    mt = c["model_type"]
+                    it = int(c["iterations"])
+                    ema = c["ema_decay"]
+                    (rdir / "ckpts" / f"ckpt_ema{ema}_{mt}_128_64_32_64_32_{it:07d}.pt").write_bytes(b"ckpt-bytes-" + mt.encode())
+                    (rdir / "ckpts" / f"state_{it:07d}.pt").write_bytes(b"state-bytes")
+                elif "export.py" in cmd:
+                    out_p = Path(cmd[cmd.index("-o") + 1])
+                    out_p.parent.mkdir(parents=True, exist_ok=True)
+                    out_p.write_bytes(b"exported-lz4-weight")
+                elif any(str(tok).endswith("model_checkup.py") for tok in cmd):
+                    out_dir = Path(cmd[cmd.index("--output") + 1])
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    # Real model_checkup.py writes a JSON LIST in comparison.json + model_checkup_report.html!
+                    (out_dir / "comparison.json").write_text(
+                        json.dumps([{"label": "OFFICIAL", "global": {}}, {"label": "exp_mock_reuse", "global": {}}]),
+                        encoding="utf-8",
+                    )
+                    (out_dir / "model_checkup_report.html").write_text("<html>report</html>", encoding="utf-8")
+
+            with mock.patch("scripts.run_experiment._run_cmd", side_effect=_fake_run_cmd):
+                rec = run_experiment(
+                    spec_path,
+                    pools_root=root / "pools",
+                    datasets_root=root / "datasets",
+                    runs_root=root / "runs",
+                    assets_root=root / "assets",
+                    engine_path=fake_engine,
+                    python_bin=sys.executable,
+                    accelerate_bin="accelerate",
+                    use_canhazgpu=False,
+                    stages=["build", "train", "checkup", "archive"],
+                    allow_dirty=True,
+                    reuse_dataset=False,
+                    momoku_samples=10,
+                    dry_run=False,
+                )
+
+            self.assertEqual(rec["status"], "COMPLETED")
+            self.assertEqual(rec["stages"]["build"]["status"], "REUSED_VERIFIED")
+            self.assertEqual(rec["stages"]["train"]["status"], "DONE")
+            self.assertEqual(rec["stages"]["checkup"]["status"], "PASS")
+            self.assertIsInstance(rec["stages"]["checkup"]["models"], list)
+            self.assertEqual(len(rec["stages"]["checkup"]["models"]), 2)
+            self.assertTrue(rec["stages"]["checkup"]["report_html"].endswith("model_checkup_report.html"))
+
+            # Verify P2-04 (both stages reduce-overhead) and P1-01 (export.py --export_type & --export_args)
+            train_cmds = [c for c in captured_cmds if "train.py" in c]
+            self.assertEqual(len(train_cmds), 2)
+            for tc in train_cmds:
+                self.assertEqual(tc[tc.index("--dynamo_mode") + 1], "reduce-overhead")
+            export_cmds = [c for c in captured_cmds if "export.py" in c]
+            self.assertEqual(len(export_cmds), 1)
+            ec = export_cmds[0]
+            self.assertIn("--export_type", ec)
+            self.assertEqual(ec[ec.index("--export_type") + 1], "bin-lz4")
+            self.assertIn("--export_args", ec)
+            self.assertEqual(ec[ec.index("--export_args") + 1], "{rules: [freestyle], boardsizes: [15]}")
+
+            # P1-05: Re-running train on existing checkpoints without --resume MUST fail closed!
+            with mock.patch("scripts.run_experiment._run_cmd", side_effect=_fake_run_cmd):
+                with self.assertRaises(RuntimeError) as ctx_res:
+                    run_experiment(
+                        spec_path,
+                        pools_root=root / "pools",
+                        datasets_root=root / "datasets",
+                        runs_root=root / "runs",
+                        assets_root=root / "assets",
+                        engine_path=fake_engine,
+                        python_bin=sys.executable,
+                        accelerate_bin="accelerate",
+                        use_canhazgpu=False,
+                        stages=["train"],
+                        allow_dirty=True,
+                        reuse_dataset=False,
+                        momoku_samples=10,
+                        dry_run=False,
+                        resume=False,
+                    )
+            self.assertIn("silently auto-resume", str(ctx_res.exception))
+
+            # P1-05: Explicit --resume with matching stamp SUCCEEDS
+            with mock.patch("scripts.run_experiment._run_cmd", side_effect=_fake_run_cmd):
+                rec_res = run_experiment(
+                    spec_path,
+                    pools_root=root / "pools",
+                    datasets_root=root / "datasets",
+                    runs_root=root / "runs",
+                    assets_root=root / "assets",
+                    engine_path=fake_engine,
+                    python_bin=sys.executable,
+                    accelerate_bin="accelerate",
+                    use_canhazgpu=False,
+                    stages=["train"],
+                    allow_dirty=True,
+                    reuse_dataset=False,
+                    momoku_samples=10,
+                    dry_run=False,
+                    resume=True,
+                )
+            self.assertTrue(rec_res["stages"]["train"]["resumed"])
+
+            # P1-05: Explicit --resume MUST fail closed if Stage 1 ckpt provenance changes!
+            s2_stamp_p = root / "runs" / "exp_mock_reuse" / "mix9svq" / "resume_stamp.json"
+            s2_stamp = json.loads(s2_stamp_p.read_text(encoding="utf-8"))
+            s2_stamp["stage1_ckpt_sha256"] = "0" * 64
+            s2_stamp_p.write_text(json.dumps(s2_stamp), encoding="utf-8")
+            with mock.patch("scripts.run_experiment._run_cmd", side_effect=_fake_run_cmd):
+                with self.assertRaises(RuntimeError) as ctx_s1sha:
+                    run_experiment(
+                        spec_path,
+                        pools_root=root / "pools",
+                        datasets_root=root / "datasets",
+                        runs_root=root / "runs",
+                        assets_root=root / "assets",
+                        engine_path=fake_engine,
+                        python_bin=sys.executable,
+                        accelerate_bin="accelerate",
+                        use_canhazgpu=False,
+                        stages=["train"],
+                        allow_dirty=True,
+                        reuse_dataset=False,
+                        momoku_samples=10,
+                        dry_run=False,
+                        resume=True,
+                    )
+            self.assertIn("stage1_ckpt_sha256", str(ctx_s1sha.exception))
+
+            # P1-03: Standalone --stages train MUST reject missing/tampered .npz shard!
+            (ds_dir / "tiny_0000.npz").unlink()
+            with mock.patch("scripts.run_experiment._run_cmd", side_effect=_fake_run_cmd):
+                with self.assertRaises(RuntimeError) as ctx_shard:
+                    run_experiment(
+                        spec_path,
+                        pools_root=root / "pools",
+                        datasets_root=root / "datasets",
+                        runs_root=root / "runs",
+                        assets_root=root / "assets",
+                        engine_path=fake_engine,
+                        python_bin=sys.executable,
+                        accelerate_bin="accelerate",
+                        use_canhazgpu=False,
+                        stages=["train"],
+                        allow_dirty=True,
+                        reuse_dataset=False,
+                        momoku_samples=10,
+                        dry_run=False,
+                        resume=True,
+                    )
+            self.assertIn("Dataset audit verification failed", str(ctx_shard.exception))
 
 
 if __name__ == "__main__":
