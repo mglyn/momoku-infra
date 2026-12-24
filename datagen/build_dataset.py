@@ -254,6 +254,7 @@ RAW_MCTS_DTYPE = np.dtype(
         ("ply", np.uint8),
         ("src_id", np.uint16),
         ("wld", np.float32, (3,)),
+        ("td0", np.float32, (3,)),
         ("pol_u16", np.uint16, (HW,)),
     ]
 )
@@ -268,8 +269,18 @@ RAW_AB_DTYPE = np.dtype(
         ("src_id", np.uint16),
         ("bd_code", np.uint8),  # 0="", 1="E", 2="L", 3="U", 4="P", 5="?"
         ("end_code", np.uint8),  # 0="five", 1="draw_score", 2="draw_cap", 3="full", 4="other"
+        ("outcome_code", np.uint8),  # 0=stm win [1,0,0], 1=stm loss [0,1,0], 2=draw [0,0,1]
         ("wld", np.float32, (3,)),
     ]
+)
+
+_OUTCOME_WLD_LUT = np.array(
+    [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ],
+    dtype=np.float32,
 )
 
 OUT_ROW_DTYPE = np.dtype(
@@ -476,8 +487,10 @@ class DatasetBuildConfig:
     mcts_pol_kd_alpha_early: float | None = None
     mcts_pol_early_temp: float = 1.0
     mcts_pol_late_temp: float = 1.0
+    mcts_td0_weight: float = 0.0
     ab_val_kd_alpha: float | None = None
     ab_wm_kd_alpha: float | None = None
+    ab_td0_weight: float = 0.0
     ab_bestmove_policy_weight: float = 0.0
     ab_policy_temp: float = 1.0
     ab_cp_temp: float = 200.0
@@ -946,6 +959,8 @@ def validate_build_config(cfg: DatasetBuildConfig) -> None:
             )
     cfg.ab_val_kd_alpha = _strict_optional_real("ab_val_kd_alpha", cfg.ab_val_kd_alpha, lo=0.0, hi=1.0)
     cfg.ab_wm_kd_alpha = _strict_optional_real("ab_wm_kd_alpha", cfg.ab_wm_kd_alpha, lo=0.0, hi=1.0)
+    cfg.mcts_td0_weight = _strict_real_value("mcts_td0_weight", cfg.mcts_td0_weight, lo=0.0, hi=1.0)
+    cfg.ab_td0_weight = _strict_real_value("ab_td0_weight", cfg.ab_td0_weight, lo=0.0, hi=1.0)
     cfg.ab_bestmove_policy_weight = _strict_real_value(
         "ab_bestmove_policy_weight", cfg.ab_bestmove_policy_weight, lo=0.0, hi=1.0
     )
@@ -1760,6 +1775,10 @@ def _process_one_mcts_file(
     pol_u16 = normalize_pol_u16(cp, occ)
     wld_s = np.maximum(wld, 0.0)
     wld_s /= np.maximum(wld_s.sum(axis=1, keepdims=True), 1e-12)
+    td0_ok = valid_wld_mask(td0)
+    td0_clean = np.maximum(np.where(np.isfinite(td0), td0, 0.0), 0.0)
+    td0_clean /= np.maximum(td0_clean.sum(axis=1, keepdims=True), 1e-12)
+    td0_s = np.where(td0_ok[:, None], td0_clean, wld_s)
     stm = np.where((stones & 1) == 0, -1, 1).astype(np.int8)
     b_ids = hash_buckets(cb, num_buckets)
     rec = np.empty(len(cb), dtype=RAW_MCTS_DTYPE)
@@ -1768,6 +1787,7 @@ def _process_one_mcts_file(
     rec["ply"] = np.minimum(stones, 255).astype(np.uint8)
     rec["src_id"] = src_id
     rec["wld"] = wld_s
+    rec["td0"] = td0_s
     rec["pol_u16"] = pol_u16
     bucket_bytes: list[bytes] = [b""] * num_buckets
     for b in range(num_buckets):
@@ -1845,7 +1865,14 @@ def _phase2a_ingest_mcts(
             n_drop_draw = int((~shape_keep).sum())
             if n_drop_draw:
                 dropped_draw_shaping += n_drop_draw
-                cb, cp, stones, wld = cb[shape_keep], cp[shape_keep], stones[shape_keep], wld[shape_keep]
+                cb, cp, stones, wld, td0, td0_ok = (
+                    cb[shape_keep],
+                    cp[shape_keep],
+                    stones[shape_keep],
+                    wld[shape_keep],
+                    td0[shape_keep],
+                    td0_ok[shape_keep],
+                )
             if len(cb) == 0:
                 return
         unp = np.unpackbits(cb, axis=2, bitorder="big")[:, :, :HW]
@@ -1853,6 +1880,9 @@ def _phase2a_ingest_mcts(
         pol_u16 = normalize_pol_u16(cp, occ)
         wld_s = np.maximum(wld, 0.0)
         wld_s /= np.maximum(wld_s.sum(axis=1, keepdims=True), 1e-12)
+        td0_clean = np.maximum(np.where(np.isfinite(td0), td0, 0.0), 0.0)
+        td0_clean /= np.maximum(td0_clean.sum(axis=1, keepdims=True), 1e-12)
+        td0_s = np.where(td0_ok[:, None], td0_clean, wld_s)
         stm = np.where((stones & 1) == 0, -1, 1).astype(np.int8)
         b_ids = hash_buckets(cb, cfg.num_buckets)
         rec = np.empty(len(cb), dtype=RAW_MCTS_DTYPE)
@@ -1861,6 +1891,7 @@ def _phase2a_ingest_mcts(
         rec["ply"] = np.minimum(stones, 255).astype(np.uint8)
         rec["src_id"] = int(res["src_id"])
         rec["wld"] = wld_s
+        rec["td0"] = td0_s
         rec["pol_u16"] = pol_u16
         for b in range(cfg.num_buckets):
             m = b_ids == b
@@ -1990,6 +2021,7 @@ def _process_one_ab_file_worker(
     buf_bm = np.empty(chunk, dtype=np.int16)
     buf_bd = np.empty(chunk, dtype=np.uint8)
     buf_end = np.empty(chunk, dtype=np.uint8)
+    buf_outcome = np.empty(chunk, dtype=np.uint8)
     buf_wld = np.empty((chunk, 3), dtype=np.float32)
     buf_is_draw = np.empty(chunk, dtype=np.uint8) if shaping_active else None
     cur = 0
@@ -2043,6 +2075,7 @@ def _process_one_ab_file_worker(
         rec["src_id"] = src_id
         rec["bd_code"] = buf_bd[:cur]
         rec["end_code"] = buf_end[:cur]
+        rec["outcome_code"] = buf_outcome[:cur]
         rec["wld"] = buf_wld[:cur]
 
         if shaping_active:
@@ -2202,6 +2235,7 @@ def _process_one_ab_file_worker(
                 buf_bm[cur] = bm_cell
                 buf_bd[cur] = _BD_TO_CODE.get(bd, 5)
                 buf_end[cur] = end_code
+                buf_outcome[cur] = 2 if w == "D" else (0 if ((w == "B") == stm_is_b) else 1)
                 buf_wld[cur] = (rw, rl, rd)
                 if buf_is_draw is not None:
                     buf_is_draw[cur] = is_draw_flag
@@ -2640,6 +2674,9 @@ def _phase3_and_4_blend_and_write(
                         mcts_val_alpha = cfg.kd_alpha if cfg.mcts_val_kd_alpha is None else cfg.mcts_val_kd_alpha
                         mcts_pol_alpha = cfg.kd_alpha if cfg.mcts_pol_kd_alpha is None else cfg.mcts_pol_kd_alpha
                         wld = mcts_val_alpha * bw + (1.0 - mcts_val_alpha) * mw
+                        if cfg.mcts_td0_weight > 0.0:
+                            w_td0 = float(cfg.mcts_td0_weight)
+                            wld = (1.0 - w_td0) * wld + w_td0 * m_arr["td0"][sl]
                         wld /= np.maximum(wld.sum(axis=1, keepdims=True), 1e-12)
                         bp = tea_pol[ti].astype(np.float32) * (1.0 / POL_SCALE)
                         mp = m_arr["pol_u16"][sl].astype(np.float32) * (1.0 / POL_SCALE)
@@ -2710,6 +2747,10 @@ def _phase3_and_4_blend_and_write(
                         aw = a_arr["wld"][sl]
                         ab_val_alpha = cfg.kd_alpha if cfg.ab_val_kd_alpha is None else cfg.ab_val_kd_alpha
                         wld = ab_val_alpha * bw + (1.0 - ab_val_alpha) * aw
+                        if cfg.ab_td0_weight > 0.0:
+                            w_ab_td0 = float(cfg.ab_td0_weight)
+                            ow = _OUTCOME_WLD_LUT[a_arr["outcome_code"][sl]]
+                            wld = (1.0 - w_ab_td0) * wld + w_ab_td0 * ow
                         wld /= np.maximum(wld.sum(axis=1, keepdims=True), 1e-12)
                         pol = tea_pol[ti].astype(np.float32) * (1.0 / POL_SCALE)
                         wmc = a_arr["win_mate_cell"][sl]
@@ -3731,8 +3772,10 @@ def load_build_config(path: str | Path) -> DatasetBuildConfig:
             strict_lo=True,
             strict_hi=True,
         ),
+        mcts_td0_weight=_strict_real_value("mcts_td0_weight", raw.get("mcts_td0_weight", 0.0), lo=0.0, hi=1.0),
         ab_val_kd_alpha=_strict_optional_real("ab_val_kd_alpha", raw.get("ab_val_kd_alpha"), lo=0.0, hi=1.0),
         ab_wm_kd_alpha=_strict_optional_real("ab_wm_kd_alpha", raw.get("ab_wm_kd_alpha"), lo=0.0, hi=1.0),
+        ab_td0_weight=_strict_real_value("ab_td0_weight", raw.get("ab_td0_weight", 0.0), lo=0.0, hi=1.0),
         ab_bestmove_policy_weight=_strict_real_value(
             "ab_bestmove_policy_weight", raw.get("ab_bestmove_policy_weight", 0.0), lo=0.0, hi=1.0
         ),
@@ -3796,8 +3839,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     bp.add_argument("--mcts-pol-early-temp", type=float, default=None, help="MCTS policy temperature for ply <= mcts_pol_early_max_ply (default: 1.0)")
     bp.add_argument("--mcts-pol-late-temp", type=float, default=None, help="MCTS policy temperature for ply > mcts_pol_early_max_ply (or all MCTS rows)")
+    bp.add_argument("--mcts-td0-weight", type=float, default=None, help="Optional game-outcome (td0) WLD blend weight on MCTS rows (default: 0.0)")
     bp.add_argument("--ab-val-kd-alpha", type=float, default=None, help="Decoupled AB value KD alpha (default: inherit kd_alpha)")
     bp.add_argument("--ab-wm-kd-alpha", type=float, default=None, help="Decoupled AB winning-mate policy KD alpha (default: inherit kd_alpha)")
+    bp.add_argument("--ab-td0-weight", type=float, default=None, help="Optional explicit game-outcome WLD blend weight on AB rows (default: 0.0)")
     bp.add_argument("--ab-bestmove-policy-weight", type=float, default=None, help="Soft policy weight for credible non-mate AB bestmove (0.0 disables)")
     bp.add_argument("--ab-policy-temp", type=float, default=None, help="AB policy target temperature scaling (default: 1.0)")
     bp.add_argument("--ab-cp-temp", type=float, default=None, help="Single-variable override for AB WinrateModel temperature")
@@ -3844,10 +3889,14 @@ def main(argv: list[str] | None = None) -> int:
                 cfg.mcts_pol_early_temp = args.mcts_pol_early_temp
             if args.mcts_pol_late_temp is not None:
                 cfg.mcts_pol_late_temp = args.mcts_pol_late_temp
+            if args.mcts_td0_weight is not None:
+                cfg.mcts_td0_weight = args.mcts_td0_weight
             if args.ab_val_kd_alpha is not None:
                 cfg.ab_val_kd_alpha = args.ab_val_kd_alpha
             if args.ab_wm_kd_alpha is not None:
                 cfg.ab_wm_kd_alpha = args.ab_wm_kd_alpha
+            if args.ab_td0_weight is not None:
+                cfg.ab_td0_weight = args.ab_td0_weight
             if args.ab_bestmove_policy_weight is not None:
                 cfg.ab_bestmove_policy_weight = args.ab_bestmove_policy_weight
             if args.ab_policy_temp is not None:
