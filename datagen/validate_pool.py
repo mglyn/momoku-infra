@@ -300,6 +300,7 @@ def _validate_npz_pool(
     terminal_five_rows = 0
     bad_wld_rows = 0
     bad_pol_rows = 0
+    pass_only_pol_rows = 0
     top1_on_occ_rows = 0
     early_rows = 0
     early_near_mate_rows = 0
@@ -338,6 +339,11 @@ def _validate_npz_pool(
                 if pt_raw.ndim != 3 or pt_raw.shape[0] != n or pt_raw.shape[1] < 1 or pt_raw.shape[2] < HW:
                     raise ValueError(f"Shard {fp} policyTargetsNCMove shape {pt_raw.shape} incompatible with N={n}")
                 pol = pt_raw[:, 0, :HW].astype(np.float32, copy=False)
+                pass_w = (
+                    pt_raw[:, 0, HW].astype(np.float32, copy=False)
+                    if (kind == "mcts" and pt_raw.shape[2] > HW)
+                    else None
+                )
             else:
                 wld_k = "teacher_wld" if "teacher_wld" in keys else "teacher_val"
                 if wld_k not in keys or "teacher_pol" not in keys:
@@ -349,6 +355,7 @@ def _validate_npz_pool(
                 if pt_raw.ndim != 2 or pt_raw.shape[0] != n or pt_raw.shape[1] < HW:
                     raise ValueError(f"Teacher shard {fp} teacher_pol shape {pt_raw.shape} incompatible with N={n}")
                 pol = pt_raw[:, :HW].astype(np.float32, copy=False)
+                pass_w = None
 
             own = np.unpackbits(own_p, axis=1, bitorder="big")[:, :HW]
             opp = np.unpackbits(opp_p, axis=1, bitorder="big")[:, :HW]
@@ -382,8 +389,16 @@ def _validate_npz_pool(
             bad_wld_rows += int((~wld_ok).sum())
 
             pol_s = pol.sum(axis=1)
-            pol_ok = np.isfinite(pol).all(axis=1) & (pol.min(axis=1) >= 0.0) & (pol_s > 0.0)
-            bad_pol_rows += int((~pol_ok).sum())
+            pol_fin_nn = np.isfinite(pol).all(axis=1) & (pol.min(axis=1) >= 0.0)
+            pol_ok = pol_fin_nn & (pol_s > 0.0)
+            if pass_w is not None:
+                # Raw KataGomo MCTS full-board draw rows place all visit mass on the pass slot (index HW=225).
+                # build_dataset.py drops these rows via valid_policy_mask; built datasets still enforce 0 tolerance.
+                pass_only_m = pol_fin_nn & (pol_s == 0.0) & np.isfinite(pass_w) & (pass_w > 0.0)
+            else:
+                pass_only_m = np.zeros(n, dtype=bool)
+            pass_only_pol_rows += int(pass_only_m.sum())
+            bad_pol_rows += int((~pol_ok & ~pass_only_m).sum())
             if np.any(pol_ok):
                 occ = (own | opp).astype(bool)
                 t1 = pol[pol_ok].argmax(axis=1)
@@ -435,6 +450,7 @@ def _validate_npz_pool(
         "terminal_five_rows": terminal_five_rows,
         "bad_wld_rows": bad_wld_rows,
         "bad_pol_rows": bad_pol_rows,
+        "pass_only_pol_rows": pass_only_pol_rows,
         "top1_on_occ_rows": top1_on_occ_rows,
         "early_ply_1_6_rows": early_rows,
         "early_ply_1_6_invalid_parity_frac": round(early_invalid_parity_rows / max(early_rows, 1), 6) if early_rows else 0.0,
@@ -664,6 +680,12 @@ def validate_pool(
         violations.append(f"Found {stats['bad_wld_rows']} invalid WLD rows")
     if stats["bad_pol_rows"] > 0:
         violations.append(f"Found {stats['bad_pol_rows']} invalid policy rows")
+    pass_only_rows = int(stats.get("pass_only_pol_rows", 0))
+    if pass_only_rows > 0 and (pass_only_rows / max(stats["total_rows"], 1)) > 0.01:
+        violations.append(
+            f"Raw MCTS pass-only policy rate {pass_only_rows / max(stats['total_rows'], 1):.2%} exceeds 1.00% "
+            f"({pass_only_rows:,d}/{stats['total_rows']:,d})"
+        )
     if stats["top1_on_occ_rows"] > 0:
         violations.append(f"Found {stats['top1_on_occ_rows']} rows with policy top-1 on occupied square")
     if stats.get("bad_schema_games", 0) > 0:

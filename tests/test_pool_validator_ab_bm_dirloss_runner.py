@@ -274,6 +274,50 @@ class TestPoolValidatorAndParity(unittest.TestCase):
                 validate_pool(ds_dir, kind="dataset")
             self.assertIn("globalTargetsNC shape", str(ctx.exception))
 
+    def test_validate_pool_raw_mcts_pass_only_vs_built_dataset(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 101 legal non-terminal rows + 1 raw KataGomo pass-only row (pass slot index HW=225 > 0, board sum == 0)
+            pool_dir = root / "mcts_pass"
+            pool_dir.mkdir()
+            n = 102
+            bn = np.zeros((n, 22, PACKED_BYTES), dtype=np.uint8)
+            gt = np.zeros((n, 39), dtype=np.float32)
+            pt = np.zeros((n, 2, HW + 1), dtype=np.float32)
+            for i in range(n - 1):
+                bn[i, :3, :] = _pack_board([112, 113], [97, 98])
+                gt[i, 0:3] = (0.45, 0.35, 0.20)
+                gt[i, 16:19] = (0.45, 0.35, 0.20)
+                pt[i, 0, 114] = 1.0
+            # Row n-1: pass-only row (0 mass on 0..224, 399 visits on pass index 225)
+            bn[n - 1, :3, :] = _pack_board([0, 112], [1, 97])
+            gt[n - 1, 0:3] = (0.0, 0.0, 1.0)
+            gt[n - 1, 16:19] = (0.0, 0.0, 1.0)
+            pt[n - 1, 0, HW] = 399.0
+            np.savez(pool_dir / "s0.npz", binaryInputNCHWPacked=bn, globalTargetsNC=gt, policyTargetsNCMove=pt)
+
+            # Raw MCTS pool: pass-only row (<1%) is tracked separately and does NOT fail as bad_pol_rows
+            res_mcts = validate_pool(pool_dir, kind="mcts")
+            self.assertTrue(res_mcts["pass"], res_mcts["violations"])
+            self.assertEqual(res_mcts["stats"]["bad_pol_rows"], 0)
+            self.assertEqual(res_mcts["stats"]["pass_only_pol_rows"], 1)
+            self.assertEqual(res_mcts["stats"]["top1_on_occ_rows"], 0)
+
+            # Built dataset: MUST STILL reject pass-only row at 0 tolerance!
+            res_ds = validate_pool(pool_dir, kind="dataset")
+            self.assertFalse(res_ds["pass"])
+            self.assertEqual(res_ds["stats"]["bad_pol_rows"], 1)
+
+            # Raw MCTS with all-zero policy (including pass=0) -> MUST FAIL as bad_pol_rows!
+            zero_dir = root / "mcts_zero"
+            zero_dir.mkdir()
+            pt_zero = pt.copy()
+            pt_zero[n - 1, 0, HW] = 0.0
+            np.savez(zero_dir / "s0.npz", binaryInputNCHWPacked=bn, globalTargetsNC=gt, policyTargetsNCMove=pt_zero)
+            res_zero = validate_pool(zero_dir, kind="mcts")
+            self.assertFalse(res_zero["pass"])
+            self.assertEqual(res_zero["stats"]["bad_pol_rows"], 1)
+
     def test_validate_pool_momoku_crosscheck_detects_sign_flip_and_transpose(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
