@@ -49,33 +49,31 @@ _PLACEHOLDER_RE = re.compile(r"\$\{([A-Z0-9_]+)\}")
 _ANY_PLACEHOLDER_RE = re.compile(r"\$\{[^}]*\}")
 _CKPT_EXTS: tuple[str, ...] = (".pt", ".pth", ".sft", ".safetensors")
 
-_RECIPE_COMPARE_KEYS: tuple[str, ...] = (
-    "total_rows",
-    "mcts_rows",
-    "ab_rows",
-    "seed",
-    "mcts_parity_policy",
-    "ab_bestmove_policy_weight",
-    "ab_policy_temp",
-    "ab_draw_keep_prob",
-    "ab_draw_cap_policy",
-    "mcts_draw_keep_prob",
-    "kd_alpha",
-    "mcts_val_kd_alpha",
-    "mcts_pol_kd_alpha",
-    "mcts_pol_early_max_ply",
-    "mcts_pol_kd_alpha_early",
-    "mcts_pol_early_temp",
-    "mcts_pol_late_temp",
-    "ab_val_kd_alpha",
-    "ab_wm_kd_alpha",
-    "ply_lt55_frac",
-    "ply_ge55_frac",
-    "max_ply_ge80_frac",
-    "max_ply_ge95_frac",
-    "min_ab_record_version",
-    "allow_deprecated_pools",
-    "allow_quarantined_pools",
+_RECIPE_RUNTIME_ONLY_KEYS: frozenset[str] = frozenset(
+    {
+        "output_dir",
+        "temp_root",
+        "teacher_cache_dir",
+        "workers",
+        "npz_compress_level",
+        "shard_prefix",
+        "shard_size",
+        "num_buckets",
+        "overwrite",
+        "keep_temp",
+        "auto_profile",
+        "registry_path",
+    }
+)
+_RECIPE_STRUCTURED_KEYS: frozenset[str] = frozenset(
+    {
+        "teacher_sources",
+        "raw_mcts_sources",
+        "raw_ab_sources",
+        "exclude_json_books",
+        "exclude_jsonl_bench",
+        "contract_path",
+    }
 )
 
 _RESUME_IDENTITY_KEYS: tuple[str, ...] = (
@@ -200,7 +198,15 @@ def _values_equal(a: Any, b: Any) -> bool:
         return math.isfinite(float(a)) and math.isfinite(float(b)) and math.isclose(
             float(a), float(b), rel_tol=0.0, abs_tol=1e-9
         )
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        return set(a.keys()) == set(b.keys()) and all(_values_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_values_equal(x, y) for x, y in zip(a, b))
     return a == b
+
+
+def _portable_basenames(paths: Any) -> list[str]:
+    return sorted(Path(str(p)).name for p in (paths or []) if str(p).strip())
 
 
 def _verify_reusable_dataset(
@@ -262,18 +268,47 @@ def _verify_reusable_dataset(
         if not isinstance(mf_cfg, dict):
             raise RuntimeError(f"Dataset {dataset_dir} manifest.json is missing 'config' mapping")
         mismatches: list[str] = []
-        for key in _RECIPE_COMPARE_KEYS:
-            if key not in expected_cfg:
+        # Compare every semantic DatasetBuildConfig field (auto-covers ab_cp_temp, ab_bd_policy, ply bounds, etc.)
+        for key, exp_v in expected_cfg.items():
+            if key in _RECIPE_RUNTIME_ONLY_KEYS or key in _RECIPE_STRUCTURED_KEYS:
                 continue
-            exp_v = expected_cfg[key]
             got_v = mf_cfg.get(key)
             if not _values_equal(got_v, exp_v):
                 mismatches.append(f"{key}: manifest={got_v!r} != expected={exp_v!r}")
-        for src_key in ("teacher_sources", "raw_mcts_sources", "raw_ab_sources"):
-            exp_names = [str(s["name"]) for s in (expected_cfg.get(src_key) or [])]
-            got_names = [str(s["name"]) for s in (mf_cfg.get(src_key) or [])]
-            if got_names != exp_names:
-                mismatches.append(f"{src_key}: manifest={got_names!r} != expected={exp_names!r}")
+        # Portable structured comparisons for sources, holdout exclusions, and distribution contract
+        exp_tea = [
+            (str(s.get("name")), str(s.get("mode", "")), s.get("symmetries"), s.get("vcf"), s.get("shortcircuit"))
+            for s in (expected_cfg.get("teacher_sources") or [])
+        ]
+        got_tea = [
+            (str(s.get("name")), str(s.get("mode", "")), s.get("symmetries"), s.get("vcf"), s.get("shortcircuit"))
+            for s in (mf_cfg.get("teacher_sources") or [])
+        ]
+        if got_tea != exp_tea:
+            mismatches.append(f"teacher_sources: manifest={got_tea!r} != expected={exp_tea!r}")
+        exp_mcts = [str(s.get("name")) for s in (expected_cfg.get("raw_mcts_sources") or [])]
+        got_mcts = [str(s.get("name")) for s in (mf_cfg.get("raw_mcts_sources") or [])]
+        if got_mcts != exp_mcts:
+            mismatches.append(f"raw_mcts_sources: manifest={got_mcts!r} != expected={exp_mcts!r}")
+        exp_ab = [
+            (str(s.get("name")), s.get("default_version"))
+            for s in (expected_cfg.get("raw_ab_sources") or [])
+        ]
+        got_ab = [
+            (str(s.get("name")), s.get("default_version"))
+            for s in (mf_cfg.get("raw_ab_sources") or [])
+        ]
+        if got_ab != exp_ab:
+            mismatches.append(f"raw_ab_sources: manifest={got_ab!r} != expected={exp_ab!r}")
+        for excl_key in ("exclude_json_books", "exclude_jsonl_bench"):
+            exp_ex = _portable_basenames(expected_cfg.get(excl_key))
+            got_ex = _portable_basenames(mf_cfg.get(excl_key))
+            if got_ex != exp_ex:
+                mismatches.append(f"{excl_key}: manifest={got_ex!r} != expected={exp_ex!r}")
+        exp_contract = Path(str(expected_cfg.get("contract_path") or "")).name if str(expected_cfg.get("contract_path") or "").strip() else ""
+        got_contract = Path(str(mf_cfg.get("contract_path") or "")).name if str(mf_cfg.get("contract_path") or "").strip() else ""
+        if got_contract != exp_contract:
+            mismatches.append(f"contract_path: manifest={got_contract!r} != expected={exp_contract!r}")
         if mismatches:
             raise RuntimeError(
                 f"Dataset {dataset_dir} recipe mismatch vs experiment dataset.yaml:\n  - "
@@ -401,7 +436,8 @@ def run_experiment(
     spec = load_experiment_spec(spec_path)
     exp_id = str(spec["experiment_id"])
     dataset_mode = str(spec.get("dataset_mode", "build"))
-    effective_reuse = reuse_dataset or (dataset_mode == "reuse_only")
+    # Explicit --resume MUST reuse the existing audited dataset (never rebuild/overwrite its build_id).
+    effective_reuse = reuse_dataset or resume or (dataset_mode == "reuse_only")
     run_dir = Path(runs_root).resolve() / exp_id
     run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -451,20 +487,23 @@ def run_experiment(
     _atomic_write_text(s2_cfg_out, yaml.safe_dump(s2_cfg_resolved, sort_keys=False))
 
     expected_build_cfg = load_build_config(ds_cfg_out)
-    validate_build_config(expected_build_cfg)
     expected_build_cfg_dict = asdict(expected_build_cfg)
+    # Only require raw source pool directories on disk when actually building a dataset (R2-03).
+    if "build" in stages and not effective_reuse:
+        validate_build_config(expected_build_cfg)
 
-    # Validate Mix9 Stage 1 / Stage 2 training plan against the single-source-of-truth preflight contract.
-    validate_training_plan(
-        s1_cfg_resolved,
-        s2_cfg_resolved,
-        plan_env,
-        stage1_only=False,
-        check_shards_exist=False,
-        gpu_info=None,
-        meminfo_gib=None,
-        allow_inefficient=allow_inefficient,
-    )
+    # Validate Mix9 Stage 1 / Stage 2 training plan whenever training is requested.
+    if "train" in stages:
+        validate_training_plan(
+            s1_cfg_resolved,
+            s2_cfg_resolved,
+            plan_env,
+            stage1_only=False,
+            check_shards_exist=False,
+            gpu_info=None,
+            meminfo_gib=None,
+            allow_inefficient=allow_inefficient,
+        )
 
     dataset_dir = Path(str(ds_cfg_resolved["output_dir"])).resolve()
     official_weight = Path(assets_root).resolve() / "mix9svqfreestyle_bsmix.bin.lz4"
@@ -497,6 +536,21 @@ def run_experiment(
         record["status"] = "DRY_RUN_OK"
         _atomic_write_json(out_root / "experiment_record.json", record)
         return record
+
+    # Pre-flight existing checkpoint guard BEFORE validate/build so a mismatched or accidental re-run
+    # fails closed before touching or overwriting any dataset (R2-01).
+    if "train" in stages:
+        s1_rundir_pre = Path(str(s1_cfg_resolved["rundir"])).resolve()
+        s2_rundir_pre = Path(str(s2_cfg_resolved["rundir"])).resolve()
+        s1_existing_pre = _find_resumable_state(s1_rundir_pre, str(s1_cfg_resolved["model_type"]))
+        s2_existing_pre = _find_resumable_state(s2_rundir_pre, str(s2_cfg_resolved["model_type"]))
+        if not resume and (s1_existing_pre or s2_existing_pre):
+            raise RuntimeError(
+                "Refusing to silently auto-resume existing checkpoint state "
+                f"(stage1={len(s1_existing_pre)} file(s) in {s1_rundir_pre}, "
+                f"stage2={len(s2_existing_pre)} file(s) in {s2_rundir_pre}). "
+                "Use a fresh experiment_id / clean rundir, or pass --resume explicitly."
+            )
 
     # ── Stage 1: validate ───────────────────────────────────────────
     if "validate" in stages:
