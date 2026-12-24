@@ -1,0 +1,84 @@
+output_dir: "${DATASETS_ROOT}/ds_exp14b_clean16m_parity_abbm10"
+shard_prefix: exp14b_abbm10
+shard_size: 50000
+num_buckets: 16
+policy_sum: 30000
+seed: 42
+total_rows: 16000000
+mcts_rows: 8000000
+ab_rows: 8000000
+ply_lt55_frac: 0.89
+ply_ge55_frac: 0.11
+kd_alpha: 0.75
+mcts_val_kd_alpha: 0.75
+mcts_pol_kd_alpha: 0.75
+mcts_pol_late_temp: 0.65
+mcts_parity_policy: drop_invalid
+ab_wm_kd_alpha: 0.75
+ab_val_kd_alpha: 0.75
+ab_bestmove_policy_weight: 0.10
+ab_policy_temp: 0.65
+ab_cp_temp: 200.0
+ab_mate_thresh: 20000
+ab_bd_policy: strict_empty
+ab_draw_cap_policy: drop_all
+ab_draw_keep_prob: 0.78
+auto_profile: true
+contract_path: "${REPO_ROOT}/datagen/contracts/mix9_freestyle_gold.yaml"
+registry_path: "${REPO_ROOT}/datagen/data_registry.yaml"
+allow_deprecated_pools: false
+allow_quarantined_pools: false
+min_ab_record_version: 2
+teacher_cache_dir: "${POOLS_ROOT}/teacher_cache_v14"
+workers: 12
+npz_compress_level: 1
+overwrite: true
+keep_temp: false
+
+exclude_json_books:
+  - "${ASSETS_ROOT}/stc_tune_256.json"
+  - "${ASSETS_ROOT}/ltc_validate_256.json"
+exclude_jsonl_bench:
+  - "${ASSETS_ROOT}/oracle_bench_1600.jsonl"
+
+teacher_sources:
+  - name: teacher_mcts_v3_gold
+    src_dir: "${POOLS_ROOT}/teacher_b24/mcts_v3_gold"
+    mode: evalraw_npz
+    pool_id: TEACHER-mcts-gold-b24
+  - name: teacher_mcts_v5_tight_w1
+    src_dir: "${POOLS_ROOT}/teacher_b24/mcts_v5_tight/w1"
+    mode: evalraw_npz
+    pool_id: TEACHER-mcts-tight-b24
+  - name: teacher_mcts_v5_tight_w2
+    src_dir: "${POOLS_ROOT}/teacher_b24/mcts_v5_tight/w2"
+    mode: evalraw_npz
+    pool_id: TEACHER-mcts-tight-b24
+  - name: teacher_mcts_v5_tight_w3
+    src_dir: "${POOLS_ROOT}/teacher_b24/mcts_v5_tight/w3"
+    mode: evalraw_npz
+    pool_id: TEACHER-mcts-tight-b24
+  - name: teacher_ab_v4_wide_50k
+    src_dir: "${POOLS_ROOT}/teacher_b24/ab_v4_wide_50k"
+    mode: evalraw_npz
+    pool_id: TEACHER-ab-v4-wide-b24
+
+raw_mcts_sources:
+  - name: mcts_v3_gold
+    src_dir: "${POOLS_ROOT}/mcts_v3_gold"
+    pool_id: MCTS-v3-gold
+  - name: mcts_v5_tight_w1
+    src_dir: "${POOLS_ROOT}/mcts_v5_tight/w1"
+    pool_id: MCTS-v5-tight
+  - name: mcts_v5_tight_w2
+    src_dir: "${POOLS_ROOT}/mcts_v5_tight/w2"
+    pool_id: MCTS-v5-tight
+  - name: mcts_v5_tight_w3
+    src_dir: "${POOLS_ROOT}/mcts_v5_tight/w3"
+    pool_id: MCTS-v5-tight
+
+raw_ab_sources:
+  - name: ab_v4_wide_50k
+    src_dir: "${POOLS_ROOT}/ab_v4_wide_50k"
+    default_version: 2
+    pool_id: AB-v4-wide-50k

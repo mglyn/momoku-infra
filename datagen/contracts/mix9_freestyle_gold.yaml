@@ -24,10 +24,14 @@ rules:
     max: 0
     severity: error
     description: Exact zero-tolerance check that policy top-1 move never falls on an occupied square.
-  - metric: integrity.odd_own_gt_opp_frac
-    max: 0.25
+  - metric: integrity.invalid_stone_parity_rows
+    max: 0
     severity: error
-    description: Guard against own/opp plane swap while allowing KataGomo pass/startPoses parity.
+    description: Exact zero-tolerance guard against illegal handicap/pass stone parity (own - opp must be 0 or -1).
+  - metric: integrity.odd_own_gt_opp_frac
+    max: 0.0
+    severity: error
+    description: Zero odd-stone rows with own > opp (blocks own/opp plane swap and KataGomo PL[W] handicap bugs).
   - metric: global.top1_dist_le2_frac
     min: 0.96
     severity: error

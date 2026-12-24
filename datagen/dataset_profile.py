@@ -601,6 +601,7 @@ def profile_npz_arrays(
             "macro": {b[0]: _BandAccum() for b in MACRO_PLY_BANDS},
             "odd_stone_rows": 0,
             "odd_own_gt_opp_rows": 0,
+            "invalid_stone_parity_rows": 0,
             "bad_wld_rows": 0,
             "zero_pol_rows": 0,
             "missing_pol_rows": 0,
@@ -623,6 +624,8 @@ def profile_npz_arrays(
     odd_mask = (ply & 1) == 1
     odd_stone_rows = int(odd_mask.sum())
     odd_own_gt_opp_rows = int((odd_mask & (own_cnt > opp_cnt)).sum())
+    stone_diff = own_cnt - opp_cnt
+    invalid_stone_parity_rows = int(((stone_diff != 0) & (stone_diff != -1)).sum())
 
     w = wld[:, 0].astype(np.float64)
     l = wld[:, 1].astype(np.float64)
@@ -770,6 +773,7 @@ def profile_npz_arrays(
         "macro": macro_accs,
         "odd_stone_rows": odd_stone_rows,
         "odd_own_gt_opp_rows": odd_own_gt_opp_rows,
+        "invalid_stone_parity_rows": invalid_stone_parity_rows,
         "bad_wld_rows": bad_wld_rows,
         "zero_pol_rows": zero_pol_rows,
         "missing_pol_rows": missing_pol_rows,
@@ -1156,6 +1160,7 @@ def finalize_npz_results(
     macro_accs = {b[0]: _BandAccum() for b in MACRO_PLY_BANDS}
     odd_stone_rows = 0
     odd_own_gt_opp_rows = 0
+    invalid_stone_parity_rows = 0
     bad_wld_rows = 0
     zero_pol_rows = 0
     missing_pol_rows = 0
@@ -1180,6 +1185,7 @@ def finalize_npz_results(
             macro_accs[lbl].merge(r["macro"][lbl])
         odd_stone_rows += r["odd_stone_rows"]
         odd_own_gt_opp_rows += r["odd_own_gt_opp_rows"]
+        invalid_stone_parity_rows += int(r.get("invalid_stone_parity_rows", 0))
         bad_wld_rows += r["bad_wld_rows"]
         zero_pol_rows += r["zero_pol_rows"]
         missing_pol_rows += r["missing_pol_rows"]
@@ -1251,6 +1257,8 @@ def finalize_npz_results(
             "odd_stone_rows": odd_stone_rows,
             "odd_own_gt_opp_rows": odd_own_gt_opp_rows,
             "odd_own_gt_opp_frac": round(odd_own_gt_opp_rows / max(odd_stone_rows, 1), 6) if odd_stone_rows else 0.0,
+            "invalid_stone_parity_rows": invalid_stone_parity_rows,
+            "invalid_stone_parity_frac": round(invalid_stone_parity_rows / max(total_rows, 1), 6) if total_rows else 0.0,
             "pol_sum_min": round(pol_sum_min, 3) if pol_sum_n else None,
             "pol_sum_max": round(pol_sum_max, 3) if pol_sum_n else None,
             "pol_sum_mean": round(pol_sum_total / pol_sum_n, 3) if pol_sum_n else None,

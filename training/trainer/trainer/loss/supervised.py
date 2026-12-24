@@ -36,6 +36,58 @@ def value_loss_mse(value, value_target):
         return F.mse_loss(winrate, winrate_target)
 
 
+def value_direction_loss(value, value_target, min_decisive=0.25, reduction="mean"):
+    """Weighted conditional Bernoulli KL on Win vs Loss direction: m(q) * KL(r_q || sigma(z_W - z_L)).
+
+    Prevents high-draw balanced targets (q_D ~ 0.45-0.60) from suppressing the W-vs-L
+    directional gradient in 3-class WLD KL training.
+    """
+    if value.ndim != 2 or value.shape[1] != 3 or value_target.ndim != 2 or value_target.shape[1] != 3:
+        raise ValueError(
+            f"value_direction_loss requires 3-class WLD tensors of shape (B, 3), "
+            f"got value={tuple(value.shape)} target={tuple(value_target.shape)}"
+        )
+    min_dec = float(min_decisive)
+    if not (min_dec > 0.0):
+        raise ValueError(f"value_direction_min_decisive must be > 0, got {min_decisive!r}")
+
+    dz = (value[:, 0] - value[:, 1]).float()
+    qw = torch.clamp(value_target[:, 0].float(), min=0.0)
+    ql = torch.clamp(value_target[:, 1].float(), min=0.0)
+    s = qw + ql
+    mask_w = torch.clamp(s / min_dec, min=0.0, max=1.0)
+    rq = torch.where(s > 1e-8, qw / torch.clamp(s, min=1e-8), torch.full_like(s, 0.5))
+    rq = torch.clamp(rq, min=0.0, max=1.0)
+
+    # Numerically stable Bernoulli KL:
+    # KL(rq || sigma(dz)) = rq * (log(rq) - log_sigmoid(dz)) + (1 - rq) * (log(1 - rq) - log_sigmoid(-dz))
+    log_p = F.logsigmoid(dz)
+    log_1mp = F.logsigmoid(-dz)
+    term_w = torch.where(rq > 0.0, rq * (torch.log(torch.clamp(rq, min=1e-12)) - log_p), torch.zeros_like(rq))
+    term_l = torch.where(
+        rq < 1.0, (1.0 - rq) * (torch.log(torch.clamp(1.0 - rq, min=1e-12)) - log_1mp), torch.zeros_like(rq)
+    )
+    kl_bern = torch.clamp(term_w + term_l, min=0.0)
+    per_row = mask_w * kl_bern
+    if reduction == "none":
+        return per_row
+    if reduction == "sum":
+        return per_row.sum()
+    return per_row.mean()
+
+
+def _parse_value_direction_args(extra_args):
+    raw_lam = extra_args.get("value_direction_lambda", 0.0)
+    dir_lambda = float(raw_lam) if raw_lam is not None else 0.0
+    if dir_lambda < 0.0:
+        raise ValueError(f"value_direction_lambda must be >= 0, got {raw_lam!r}")
+    raw_min_dec = extra_args.get("value_direction_min_decisive", 0.25)
+    min_dec = float(raw_min_dec) if raw_min_dec is not None else 0.25
+    if not (min_dec > 0.0):
+        raise ValueError(f"value_direction_min_decisive must be > 0, got {raw_min_dec!r}")
+    return dir_lambda, min_dec
+
+
 # ==================== Policy losses ====================
 
 
@@ -614,6 +666,13 @@ def _compute_evaluation_terms(
         "policy_loss": policy_stat,
     }
 
+    dir_lambda, dir_min_dec = _parse_value_direction_args(extra_args)
+    if dir_lambda > 0.0:
+        dir_values = value_direction_loss(v, vt, min_decisive=dir_min_dec, reduction="none")
+        dir_stat = _sum_count(dir_values)
+        terms.append((dir_stat, True, value_lambda * dir_lambda))
+        loss_dict["value_dir_loss"] = dir_stat
+
     if float(policy_reg_lambda) > 0:
         reg_stat = _policy_regularizer_stat(policy, board_mask)
         terms.append((reg_stat, False, float(policy_reg_lambda)))
@@ -894,6 +953,12 @@ def _compute_loss_terms(
     policy_lambda = 2 / (value_policy_ratio + 1)
     terms = [(value_lambda * v_loss + policy_lambda * p_loss, True)]
     loss_dict = {"value_loss": v_loss.detach(), "policy_loss": p_loss.detach()}
+
+    dir_lambda, dir_min_dec = _parse_value_direction_args(extra_args)
+    if dir_lambda > 0.0:
+        v_dir_loss = value_direction_loss(v, vt, min_decisive=dir_min_dec, reduction="mean")
+        terms.append((value_lambda * dir_lambda * v_dir_loss, True))
+        loss_dict["value_dir_loss"] = v_dir_loss.detach()
 
     # policy regularization (target-independent)
     if float(policy_reg_lambda) > 0:

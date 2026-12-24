@@ -1,0 +1,32 @@
+schema_version: 1
+experiment_id: exp14a_clean16m_parity_base
+hypothesis: >
+  Clean 16M mainline baseline (8M parity-filtered MCTS-v3-gold/v5-tight + 8M AB-v4-wide-50k)
+  removing 100% of KataGomo PL[W] illegal 2-stone handicap rows (mcts_parity_policy=drop_invalid)
+  and restoring balanced AB draw retention (ab_draw_keep_prob=0.78, ab_draw_cap_policy=drop_all),
+  with ab_bestmove_policy_weight=0.0 and value_direction_lambda=0.0 as the strict control baseline.
+dataset_config: dataset.yaml
+stage1_config: stage1.yaml
+stage2_config: stage2.yaml
+pool_validations:
+  - name: ab_v4_wide_50k
+    pool_dir: "${POOLS_ROOT}/ab_v4_wide_50k"
+    kind: ab
+    max_shards: 16
+    max_invalid_parity_frac: 0.0
+    max_early_near_mate: 0.25
+    momoku_crosscheck: true
+  - name: mcts_v3_gold_raw
+    pool_dir: "${POOLS_ROOT}/mcts_v3_gold"
+    kind: mcts
+    max_shards: 8
+    max_invalid_parity_frac: 0.20
+    max_early_near_mate: 0.65
+    momoku_crosscheck: true
+  - name: mcts_v5_tight_raw
+    pool_dir: "${POOLS_ROOT}/mcts_v5_tight"
+    kind: mcts
+    max_shards: 8
+    max_invalid_parity_frac: 0.22
+    max_early_near_mate: 0.65
+    momoku_crosscheck: true
