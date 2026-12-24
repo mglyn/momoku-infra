@@ -1,7 +1,7 @@
 schema_version: 1
 experiment_id: lab5m_05_ab400v
 hypothesis: >
-  Single-variable AB teacher upgrade on 5M lab scale: replace 0v b24 8-sym evalraw teacher on the AB half with pure 400v noise-free KataGomo b24 MCTS teacher (TEACHER-ab-v4-400v-s350, mode: pure_b24_npz) paired with the exact matching IID game-shard slice [0, 350) of AB-v4-wide-50k (zero duplicate-opening amplification bias, zero AB value double-blending, MCTS half bit-identical to lab5m_00_base). All other dataset and S1/S2 training settings match lab5m_00_base identically.
+  Single-variable AB teacher upgrade on 5M lab scale: replace 0v b24 8-sym evalraw teacher on the AB half with pure 400v noise-free KataGomo b24 MCTS teacher (TEACHER-ab-v4-400v-s350, mode: pure_b24_npz, target_scope: ab) paired with the exact matching IID game-shard slice [0, 350) of AB-v4-wide-50k (zero duplicate-opening amplification bias, zero AB value double-blending, strict teacher scope isolation so MCTS uses only 0v MCTS teachers and AB uses only the 400v teacher even on shared openings). MCTS sources/teachers/quotas and all other dataset and S1/S2 training settings match lab5m_00_base identically.
 dataset_config: dataset.yaml
 stage1_config: stage1.yaml
 stage2_config: stage2.yaml
