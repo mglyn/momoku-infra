@@ -10,7 +10,7 @@ model_args:
 data_pipelines: {}
 dataset_type: gpu_katago_tensor
 train_datas:
-  - "${DATASETS_ROOT}/ds_exp14a_clean16m_parity_base"
+  - "${DATASETS_ROOT}/ds_exp14b_clean15m_parity_abbm10"
 dataset_args:
   rules:
     - freestyle
@@ -36,7 +36,8 @@ loss_type: KL+KL
 loss_args:
   policy_reg_lambda: 0.001
   value_policy_ratio: 2
-  value_direction_lambda: 0.0
+  value_direction_lambda: 0.10
+  value_direction_min_decisive: 0.25
 batch_size: 2048
 optim_type: adamw
 learning_rate: 0.001

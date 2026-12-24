@@ -1,10 +1,10 @@
 schema_version: 1
-experiment_id: exp14b_clean16m_parity_abbm10
+experiment_id: exp14b_clean15m_parity_abbm10
 hypothesis: >
-  Single-variable Astra Exp 1 on clean 16M parity-filtered mainline data:
+  Single-variable Astra Exp 1 on clean 15M parity-filtered mainline data:
   restore credible non-mate AB 50k bestmove soft policy supervision
   (ab_bestmove_policy_weight=0.10: P = 0.90 * S_0.65(B_p) + 0.10 * onehot(a_AB))
-  versus exp14a_clean16m_parity_base (ab_bestmove_policy_weight=0.0).
+  versus exp14a_clean15m_parity_base (ab_bestmove_policy_weight=0.0).
 dataset_config: dataset.yaml
 stage1_config: stage1.yaml
 stage2_config: stage2.yaml
