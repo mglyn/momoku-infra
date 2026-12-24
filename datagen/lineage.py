@@ -111,7 +111,12 @@ def _validate_measured_stats(pool_id: str, raw_ms: Any) -> dict[str, Any]:
                     raise ValueError(
                         f"Registry entry {pool_id!r} measured_stats.ply_bands_mean_d[{bk!r}] must be in [0, 1], got {bv!r}"
                     )
-                bands_out[bk.strip()] = round(fbv, 5)
+                norm_bk = bk.strip()
+                if norm_bk in bands_out:
+                    raise ValueError(
+                        f"Registry entry {pool_id!r} measured_stats.ply_bands_mean_d has duplicate normalized band key {norm_bk!r}"
+                    )
+                bands_out[norm_bk] = round(fbv, 5)
             out[k] = bands_out
     return out
 
