@@ -124,10 +124,15 @@ def _make_audited_source_dataset(
 
 
 class _ExactCoordFakeMomokuUci:
-    """Mock Momoku UCI `eval` subprocess keyed by EXACT reconstructed move sequence (R1-09)."""
+    """Mock Momoku UCI `eval` (+ optional `policy`) subprocess keyed by EXACT reconstructed move sequence (R1-09)."""
 
-    def __init__(self, wdl_by_moves: dict[tuple[str, ...], tuple[int, int, int]]):
+    def __init__(
+        self,
+        wdl_by_moves: dict[tuple[str, ...], tuple[int, int, int]],
+        policy_by_moves: dict[tuple[str, ...], list[tuple[str, int]]] | None = None,
+    ):
         self.wdl_by_moves = wdl_by_moves
+        self.policy_by_moves = policy_by_moves or {}
         self._out: list[str] = []
         self._moves: tuple[str, ...] = ()
         self.seen_moves: list[tuple[str, ...]] = []
@@ -146,10 +151,16 @@ class _ExactCoordFakeMomokuUci:
                         self.parent.seen_moves.append(self.parent._moves)
                     elif ln == "eval":
                         if self.parent._moves not in self.parent.wdl_by_moves:
-                            self.parent._out.append(f"info eval cp 0 wdl 0 0 0 nnue 0\n")
+                            self.parent._out.append("info eval cp 0 wdl 0 0 0 nnue 0\n")
                         else:
                             w, d, l = self.parent.wdl_by_moves[self.parent._moves]
                             self.parent._out.append(f"info eval cp 0 wdl {w} {d} {l} nnue 1\n")
+                    elif ln == "policy":
+                        if self.parent._moves not in self.parent.policy_by_moves:
+                            self.parent._out.append("info policy nnue 0\n")
+                        else:
+                            toks = " ".join(f"{c}:{pm}" for c, pm in self.parent.policy_by_moves[self.parent._moves])
+                            self.parent._out.append(f"info policy nnue 1 {toks}\n")
 
             def flush(self):
                 pass
@@ -468,6 +479,185 @@ class TestNnueValueRelabel(unittest.TestCase):
                     )
                 m_ver.assert_called_once()
                 m_cmd.assert_not_called()
+
+    def test_value_and_policy_relabel_and_dual_uci_crosscheck(self):
+        """Covers Value+Policy relabeling (policy_beta=1.0 & 0.5), quantization, dual UCI cross-check, and fail-closed guards."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_dir = root / "ds_src"
+            dst_full = root / "ds_vp_full"
+            dst_half = root / "ds_vp_half"
+            w_path = root / "official.bin.lz4"
+            w_path.write_bytes(b"fake-official-weight-vp")
+            _make_audited_source_dataset(src_dir, two_shards=True)
+
+            mv_even = ("0,0", "14,14")
+            mv_odd = ("7,0", "2,1", "14,14")
+            wld_even = np.array([[0.75, 0.15, 0.10]], dtype=np.float32)
+            wld_odd = np.array([[0.20, 0.30, 0.50]], dtype=np.float32)
+            # Row 0 empty legal cells: (7,7)=112 and (7,6)=97; Row 1 empty legal cells: (8,8)=128 and (6,6)=96
+            pol_even = np.zeros((1, bd.HW), dtype=np.float32)
+            pol_even[0, 112] = 0.60
+            pol_even[0, 97] = 0.40
+            pol_odd = np.zeros((1, bd.HW), dtype=np.float32)
+            pol_odd[0, 128] = 0.80
+            pol_odd[0, 96] = 0.20
+
+            def _eval_vp(own_opp: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+                unp = np.unpackbits(own_opp, axis=2, bitorder="big")[:, :, : bd.HW]
+                plys = unp.sum(axis=(1, 2))
+                wlds = np.concatenate([wld_even if p == 2 else wld_odd for p in plys], axis=0)
+                pols = np.concatenate([pol_even if p == 2 else pol_odd for p in plys], axis=0)
+                return wlds, pols
+
+            good_wdl = {mv_even: (750, 100, 150), mv_odd: (200, 500, 300)}
+            good_pol = {
+                mv_even: [("7,7", 600), ("7,6", 400)],
+                mv_odd: [("8,8", 800), ("6,6", 200)],
+            }
+
+            # 1. Full 100% Value + Policy relabel
+            fake_uci = _ExactCoordFakeMomokuUci(good_wdl, good_pol)
+            with mock.patch.object(vr.subprocess, "Popen", return_value=fake_uci):
+                mf = vr.relabel_dataset_values(
+                    src_dataset=src_dir,
+                    dst_dataset=dst_full,
+                    weight_path=w_path,
+                    beta=1.0,
+                    policy_beta=1.0,
+                    shard_prefix="vp",
+                    evaluator=_eval_vp,
+                    engine_path=root / "fake_momoku",
+                    crosscheck_samples=10,
+                    overwrite=False,
+                )
+            self.assertTrue(mf["audit_pass"])
+            cc = mf["value_relabel"]["crosscheck"]
+            self.assertTrue(cc["pass"])
+            self.assertTrue(cc["policy_pass"])
+            self.assertEqual(cc["policy_checked"], 2)
+            self.assertLessEqual(cc["policy_max_abs_diff"], 0.0025)
+            self.assertEqual(mf["value_relabel"]["policy_beta"], 1.0)
+            self.assertAlmostEqual(mf["value_relabel"]["new_mean_top1"], 0.70, places=4)
+
+            with np.load(dst_full / "vp_0000.npz") as z0, np.load(dst_full / "vp_0001.npz") as z1:
+                self.assertEqual(int(z0["policyTargetsNCMove"][0, 0, : bd.HW].sum()), 30000)
+                self.assertEqual(int(z0["policyTargetsNCMove"][0, 0, 112]), 18000)
+                self.assertEqual(int(z0["policyTargetsNCMove"][0, 0, 97]), 12000)
+                self.assertEqual(int(z0["policyTargetsNCMove"][0, 0, bd.HW]), 0)
+                self.assertEqual(int(z1["policyTargetsNCMove"][0, 0, 128]), 24000)
+                self.assertEqual(int(z1["policyTargetsNCMove"][0, 0, 96]), 6000)
+
+            # 2. Reuse check MUST enforce policy_beta equality and pass when matched
+            exp_vr = {
+                "diagnostic_only": True,
+                "beta": 1.0,
+                "policy_beta": 1.0,
+                "weight": str(w_path),
+                "source_dataset": str(src_dir),
+            }
+            runner._verify_reusable_dataset(dst_full, expected_cfg=None, verify_hashes=True, expected_value_relabel=exp_vr)
+            with self.assertRaisesRegex(RuntimeError, "value_relabel.policy_beta"):
+                runner._verify_reusable_dataset(
+                    dst_full,
+                    expected_cfg=None,
+                    verify_hashes=False,
+                    expected_value_relabel={**exp_vr, "policy_beta": 0.0},
+                )
+
+            # 3. 50/50 blended Policy relabel (row 0 old had cell 127=20000, cell 97=10000)
+            fake_uci_half = _ExactCoordFakeMomokuUci(good_wdl, good_pol)
+            with mock.patch.object(vr.subprocess, "Popen", return_value=fake_uci_half):
+                vr.relabel_dataset_values(
+                    src_dataset=src_dir,
+                    dst_dataset=dst_half,
+                    weight_path=w_path,
+                    beta=0.5,
+                    policy_beta=0.5,
+                    shard_prefix="vph",
+                    evaluator=_eval_vp,
+                    engine_path=root / "fake_momoku",
+                    crosscheck_samples=10,
+                    overwrite=False,
+                )
+            with np.load(dst_half / "vph_0000.npz") as z0:
+                self.assertEqual(int(z0["policyTargetsNCMove"][0, 0, : bd.HW].sum()), 30000)
+                self.assertEqual(int(z0["policyTargetsNCMove"][0, 0, 127]), 10000)
+                self.assertEqual(int(z0["policyTargetsNCMove"][0, 0, 112]), 9000)
+                self.assertEqual(int(z0["policyTargetsNCMove"][0, 0, 97]), 11000)
+
+            # 4. Mismatched UCI policy MUST fail closed
+            bad_pol = {mv_even: [("7,7", 400), ("7,6", 600)], mv_odd: [("8,8", 800), ("6,6", 200)]}
+            with mock.patch.object(vr.subprocess, "Popen", return_value=_ExactCoordFakeMomokuUci(good_wdl, bad_pol)):
+                with self.assertRaisesRegex(RuntimeError, "policy cross-check FAILED"):
+                    vr.relabel_dataset_values(
+                        src_dataset=src_dir,
+                        dst_dataset=root / "ds_bad_pol_cc",
+                        weight_path=w_path,
+                        beta=1.0,
+                        policy_beta=1.0,
+                        shard_prefix="badp",
+                        evaluator=_eval_vp,
+                        engine_path=root / "fake_momoku",
+                        crosscheck_samples=10,
+                        overwrite=True,
+                    )
+
+            # 5. Occupied-cell policy mass from evaluator MUST fail closed
+            def _eval_occ(own_opp: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+                wlds, pols = _eval_vp(own_opp)
+                pols[:, 224] = 0.5  # cell (14,14) is occupied on both rows!
+                pols /= pols.sum(axis=1, keepdims=True)
+                return wlds, pols
+
+            with self.assertRaisesRegex(RuntimeError, "occupied cell"):
+                vr.relabel_dataset_values(
+                    src_dataset=src_dir,
+                    dst_dataset=root / "ds_occ_pol",
+                    weight_path=w_path,
+                    beta=1.0,
+                    policy_beta=1.0,
+                    shard_prefix="occ",
+                    evaluator=_eval_occ,
+                    engine_path=root / "fake_momoku",
+                    crosscheck_samples=10,
+                    overwrite=True,
+                )
+
+            # 6. Invalid policy_beta values & (0, 0) pair MUST fail closed
+            for bad_pb in (-0.1, 1.1, float("nan"), True):
+                with self.assertRaises(ValueError):
+                    vr._validate_beta(1.0, policy_beta=bad_pb)
+            with self.assertRaises(ValueError):
+                vr._validate_beta(0.0, policy_beta=0.0)
+
+    def test_distill_15m_off_vp_spec_parity(self):
+        base_dir = ROOT / "experiments" / "exp14b_clean15m_parity_abbm10"
+        cand_dir = ROOT / "experiments" / "distill_15m_off_vp"
+        spec = runner.load_experiment_spec(cand_dir / "experiment.yaml")
+        self.assertEqual(spec["experiment_id"], "distill_15m_off_vp")
+        self.assertEqual(spec["dataset_mode"], "value_relabel")
+        self.assertTrue(spec["value_relabel"]["diagnostic_only"])
+        self.assertEqual(spec["value_relabel"]["beta"], 1.0)
+        self.assertEqual(spec["value_relabel"]["policy_beta"], 1.0)
+        self.assertEqual(spec["value_relabel"]["source_dataset"], "${DATASETS_ROOT}/ds_exp14b_clean15m_parity_abbm10")
+        self.assertEqual(spec["value_relabel"]["source_dataset_build_id"], "20261224T052222Z_c45c192e")
+
+        base_ds = bd.load_yaml_strict((base_dir / "dataset.yaml").read_text(encoding="utf-8"))
+        cand_ds = bd.load_yaml_strict((cand_dir / "dataset.yaml").read_text(encoding="utf-8"))
+        ignore = {"output_dir", "shard_prefix"}
+        self.assertEqual(
+            {k: v for k, v in cand_ds.items() if k not in ignore},
+            {k: v for k, v in base_ds.items() if k not in ignore},
+        )
+        for stage_file in ("stage1.yaml", "stage2.yaml"):
+            s_base = bd.load_yaml_strict((base_dir / stage_file).read_text(encoding="utf-8"))
+            s_cand = bd.load_yaml_strict((cand_dir / stage_file).read_text(encoding="utf-8"))
+            self.assertEqual(s_cand["train_datas"], ["${DATASETS_ROOT}/ds_distill_15m_off_vp"])
+            self.assertEqual(
+                {k: v for k, v in s_cand.items() if k != "train_datas"},
+                {k: v for k, v in s_base.items() if k != "train_datas"},
+            )
 
 
 if __name__ == "__main__":
