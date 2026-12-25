@@ -338,14 +338,19 @@ def evaluate_official_reference(
     *,
     device: torch.device,
     batch_size: int = 4096,
+    move_idx: np.ndarray | None = None,
+    ab_policy_blend: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Evaluate exact OFFICIAL static WLD [N, 3] and quantized empty-only policy [N, 2, 226] int16.
 
-    Quantizing policy per batch avoids holding a full [N, 225] float32/float64 matrix in RAM (P3-03).
+    When `ab_policy_blend > 0` and `move_idx` is supplied, mixes `(1 - alpha) * P_official +
+    alpha * one_hot(ab_bestmove)` inside each batch before int16 quantization, injecting deep-AB
+    tactical move supervision while keeping occupied cells strictly 0 and RAM bounded (P3-03).
     """
     n = int(own_u8.shape[0])
     wld_out = np.empty((n, 3), dtype=np.float32)
     pol_i16_out = np.empty((n, 2, HW + 1), dtype=np.int16)
+    alpha = float(ab_policy_blend)
 
     for start in range(0, n, batch_size):
         end = min(start + batch_size, n)
@@ -361,6 +366,14 @@ def evaluate_official_reference(
         probs = torch.softmax(logits, dim=1)
         probs = probs.masked_fill(occ, 0.0)
         probs = probs / probs.sum(dim=1, keepdim=True).clamp(min=1e-12)
+        if alpha > 0.0 and move_idx is not None:
+            bm = torch.as_tensor(move_idx[start:end], dtype=torch.long, device=device)
+            ar = torch.arange(bm.shape[0], device=device)
+            if bool(occ[ar, bm].any()):
+                raise ValueError("ab_policy_blend encountered an occupied move_idx")
+            probs = probs * (1.0 - alpha)
+            probs[ar, bm] += alpha
+            probs = probs / probs.sum(dim=1, keepdim=True).clamp(min=1e-12)
 
         wld_out[start:end] = wld.cpu().numpy()
         pol_i16_out[start:end] = quantize_policy_probs_i16(probs.cpu().numpy())
@@ -401,6 +414,7 @@ def extract_ab_positions(
     ply_list: list[int] = []
     y_game_list: list[float] = []
     gid_list: list[int] = []
+    mv_list: list[int] = []
 
     stats = {
         "files_scanned": 0,
@@ -498,7 +512,7 @@ def extract_ab_positions(
                                 else:
                                     yg = 0.0
                                 cand_rows.append(
-                                    (own_v, opp_v, -1 if stm_is_black else 1, score_val, int(dp[k]), ply, yg)
+                                    (own_v, opp_v, -1 if stm_is_black else 1, score_val, int(dp[k]), ply, yg, idx)
                                 )
 
                     color = 1 if (ply & 1) == 0 else 2
@@ -531,7 +545,7 @@ def extract_ab_positions(
                     cand_rows = filtered
 
                 gkey = _game_content_key([str(m) for m in mv])
-                for own_v, opp_v, stm_v, score_v, depth_v, ply_v, yg_v in cand_rows:
+                for own_v, opp_v, stm_v, score_v, depth_v, ply_v, yg_v, mv_v in cand_rows:
                     own_list.append(own_v)
                     opp_list.append(opp_v)
                     stm_list.append(stm_v)
@@ -540,6 +554,7 @@ def extract_ab_positions(
                     ply_list.append(ply_v)
                     y_game_list.append(yg_v)
                     gid_list.append(gkey)
+                    mv_list.append(mv_v)
                     stats["rows_kept"] += 1
                     if max_positions > 0 and stats["rows_kept"] >= max_positions:
                         stop_early = True
@@ -557,6 +572,7 @@ def extract_ab_positions(
         "ply": np.asarray(ply_list, dtype=np.int16),
         "y_game": np.asarray(y_game_list, dtype=np.float32),
         "game_id": np.asarray(gid_list, dtype=np.int64),
+        "move_idx": np.asarray(mv_list, dtype=np.int16),
     }
     return arrays, stats
 
@@ -785,6 +801,7 @@ def build_calibrated_ab_dataset(
     max_positions: int = 0,
     cp_scale: str = "auto-off",
     ab_blend: float = 1.0,
+    ab_policy_blend: float = 0.0,
     outcome_weight: float = 0.0,
     max_draw_ratio: float = 0.9995,
     max_draw_cap: float = 0.9995,
@@ -802,6 +819,8 @@ def build_calibrated_ab_dataset(
     """Run full P2 calibrated AB dataset pipeline and return calibration_report dict."""
     if not (0.0 <= ab_blend <= 1.0):
         raise ValueError(f"ab_blend must be in [0, 1], got {ab_blend}")
+    if not (0.0 <= ab_policy_blend <= 1.0):
+        raise ValueError(f"ab_policy_blend must be in [0, 1], got {ab_policy_blend}")
     if not (0.0 <= outcome_weight <= 1.0):
         raise ValueError(f"outcome_weight must be in [0, 1], got {outcome_weight}")
     if not (0.0 < max_draw_ratio <= 1.0):
@@ -846,7 +865,13 @@ def build_calibrated_ab_dataset(
     device = torch.device("cuda" if (not use_cpu and torch.cuda.is_available()) else "cpu")
     off_model = load_official_dict_model(official_weight, device)
     wld_off, pol_all = evaluate_official_reference(
-        off_model, arrays["own"], arrays["opp"], device=device, batch_size=batch_size
+        off_model,
+        arrays["own"],
+        arrays["opp"],
+        device=device,
+        batch_size=batch_size,
+        move_idx=arrays["move_idx"],
+        ab_policy_blend=ab_policy_blend,
     )
 
     # Content-keyed game-grouped split so identical games never cross train/val (P1-04)
@@ -1022,6 +1047,7 @@ def build_calibrated_ab_dataset(
             "T_cp_median_diag": round(t_cp_median, 3) if t_cp_median is not None else None,
             "T_used": round(t_used, 3),
             "ab_blend": ab_blend,
+            "ab_policy_blend": ab_policy_blend,
             "outcome_weight": outcome_weight,
             "max_draw_ratio": max_draw_ratio,
             "max_draw_cap": max_draw_cap,
@@ -1061,6 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-positions", type=int, default=0, help="Optional cap on extracted AB rows (0=unlimited)")
     ap.add_argument("--cp-scale", default="auto-off", help="auto-off | auto-game | auto-geo | <float cp>")
     ap.add_argument("--ab-blend", type=float, default=1.0, help="Blend weight on calibrated AB q vs OFFICIAL q (default 1.0)")
+    ap.add_argument("--ab-policy-blend", type=float, default=0.0, help="Optional soft residual blend onto exact AB bestmove one-hot (0=pure OFFICIAL policy)")
     ap.add_argument("--outcome-weight", type=float, default=0.0, help="Optional hard game-outcome weight (default 0.0)")
     ap.add_argument("--max-draw-ratio", type=float, default=0.9995, help="Max D / D_max(q) ratio on shifted non-mate rows")
     ap.add_argument("--max-draw-cap", type=float, default=0.9995, help="Max draw probability cap on shifted non-mate rows")
@@ -1089,6 +1116,7 @@ def main(argv: list[str] | None = None) -> int:
         max_positions=args.max_positions,
         cp_scale=args.cp_scale,
         ab_blend=args.ab_blend,
+        ab_policy_blend=args.ab_policy_blend,
         outcome_weight=args.outcome_weight,
         max_draw_ratio=args.max_draw_ratio,
         max_draw_cap=args.max_draw_cap,

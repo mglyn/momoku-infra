@@ -293,6 +293,7 @@ class TestP2CalibratedAbDataset(unittest.TestCase):
                 max_rows_per_game=6,
                 decided_keep_prob=1.0,
                 cp_scale="auto-off",
+                ab_policy_blend=0.20,
                 val_frac=0.20,
                 replay_dir=rep_dir,
                 replay_ratio=0.25,
