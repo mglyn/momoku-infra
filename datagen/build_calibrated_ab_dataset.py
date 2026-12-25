@@ -273,8 +273,8 @@ def reconstruct_wld_preserving_draw(
     s = w_tgt + l_tgt + d_tgt
     out = np.stack([w_tgt / s, l_tgt / s, d_tgt / s], axis=1)
 
-    # Exact identity rows (non-mate and unshifted q) preserve normalized OFFICIAL WLD directly
-    is_identity = (~mate) & (np.abs(q_in - q_off) <= 1e-12)
+    # Exact identity rows (non-mate and unshifted q within FP32 rounding) preserve normalized OFFICIAL WLD directly
+    is_identity = (~mate) & (np.abs(q_in - q_off) <= 1e-7)
     if np.any(is_identity):
         out[is_identity] = off_norm[is_identity]
     return out.astype(np.float32)
