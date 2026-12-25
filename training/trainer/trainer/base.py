@@ -4138,7 +4138,9 @@ class BaseTrainer:
                     f"L2-SP shrinkage factor lr*lambda={alpha:.6g} >= 1.0 (unstable)"
                 )
             if alpha > 0.0:
-                p.mul_(1.0 - alpha).add_(anchor, alpha=alpha)
+                # lerp_(anchor, alpha) computes p + alpha * (anchor - p), keeping
+                # p == anchor an exact FP32 fixed point with zero rounding drift.
+                p.lerp_(anchor, alpha)
 
     @torch.no_grad()
     def _l2sp_distance_metrics(self) -> dict[str, torch.Tensor]:

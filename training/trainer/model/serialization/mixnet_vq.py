@@ -341,6 +341,14 @@ class Mix9sVQDictionaryNetSerializer(Mix9svqNetSerializer):
             raise ValueError("Mix9sVQDictionaryNet export requires evaluation mode")
         if model.num_codebooks != 1:
             raise ValueError("Mix9sVQDictionaryNet export requires one index per mapping")
+        if model.input_type != "basicns":
+            raise ValueError(
+                f"Mix9sVQDictionaryNet export requires input_type='basicns' for Momoku compatibility, got {model.input_type!r}"
+            )
+        if model.codebook_size != 65536:
+            raise ValueError(
+                f"Mix9sVQDictionaryNet export requires codebook_size=65536 for Momoku compatibility, got {model.codebook_size}"
+            )
         model.validate_dictionary()
 
     @torch.no_grad()
