@@ -173,11 +173,11 @@ Zero-training diagnostic cleanly partitioning the `~100 Elo` gap between `P11_cl
 | **Pure Policy Gap** (`Val=OFF + Pol=P11` vs `OFF+OFF`) | Policy head only | **`-22.27 ± 22.99`** (`154/160/186`, `-0.08`, `-3.5%`, `75532e99fe4f`) | **`-32.05 ± 17.58`** (`68/318/114`, `-0.47`, `-3.8%`, `4b74bb2854ca`) |
 | **Sum (`Value + Policy`)** | — | `-131.34` | **`-96.00`** |
 | *Reference full swap (`P11_clean17m` vs `OFFICIAL`)* | *Value + Policy* | *`-99.20 ± 25.26`* | *`-106.01 ± 18.81`* |
-| **Value share (by point estimate)** | — | **~83% (dominant bottleneck)** | **~67% (dominant bottleneck)** |
+| **Value share (normalized single-swap estimate)** | — | **~83%** (`-109.1 / -131.3`) | **~67%** (`-64.0 / -96.0`) |
 
-*(Pentanomials `[LL, LD, DD/WL, WD, WW]`: `wb6_val_gap [75, 58, 78, 25, 14]`; `def_val_gap [22, 92, 102, 29, 5]`; `wb6_pol_gap [30, 54, 99, 52, 15]`; `def_pol_gap [9, 76, 121, 41, 3]`.)*
+*(Pentanomials `[LL, LD, DD/WL, WD, WW]`: `wb6_val_gap [71, 58, 81, 32, 8]`; `def_val_gap [25, 77, 113, 34, 1]`; `wb6_pol_gap [30, 54, 99, 52, 15]`; `def_pol_gap [9, 77, 120, 39, 5]`.)*
 
-**Strategic Conclusion**: **67%–83% of the remaining `~100 Elo` gap vs `OFFICIAL` resides in the Value head** (`-109.1` WB6 / `-64.0` Default), whereas the Policy head is already within `-22.3 ± 23.0` WB6 (95% CI straddling zero) and `-32.1 ± 17.6` Default even without `ab_bestmove_policy_weight=0.10`. Next priority is directly diagnosing whether the Value bottleneck is driven by **Value teacher/label quality** vs **board coverage/scale** (`lab5m_09_offval100` diagnostic ceiling test).
+**Strategic Conclusion**: Across both tracks, swapping the Value head alone accounts for the majority of the single-swap Elo drop (`-109.1` WB6 / `-64.0` Default; normalized single-swap shares `~83%` WB6 and `~67%` Default, noting full-swap interaction and sampling noise remain unseparated because full-swap references `-99.20 / -106.01` come from separate matches), whereas the Policy head alone is within `-22.3 ± 23.0` WB6 (95% CI straddling zero) and `-32.1 ± 17.6` Default even without `ab_bestmove_policy_weight=0.10`. Value is therefore the primary optimization bottleneck; the next step (`lab5m_09_offval100`) tests whether this Value bottleneck is dominated by **Value teacher/label quality** vs **board coverage/scale**.
 
 ### 2.1 Two-Track 50,000-Node White-Box AB Ladder (2026-12-21)
 

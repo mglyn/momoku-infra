@@ -6,11 +6,12 @@ and blends ONLY `globalTargetsNC[:, slot:slot+3]` (slots 0, 4, 8, 12, 16) with:
     wld_new = (1 - beta) * wld_old + beta * wld_nnue
 
 Enforces:
-- Strict source/destination non-overlap (never mutates the source dataset).
-- Mandatory Momoku UCI `eval` cross-check on sampled even-ply & odd-ply boards before publish
+- Strict source/destination non-overlap and fail-closed source SHA-256 verification.
+- Mandatory Momoku UCI `eval` cross-check across even-ply & odd-ply boards before publish
   (catches any WDL/WLD channel swap or coordinate/color inversion fail-closed).
-- Atomic same-FS staging + full shard SHA-256 verification + `manifest.json`/`audit.json`/`profile.json`
-  explicitly tagged `value_relabel.diagnostic_only = True`.
+- Independent reload-from-disk `audit_dataset_from_disk()` before publishing.
+- Locked, transactional `_publish_staged_with_rollback()` preserving any prior dataset on error,
+  with `manifest.json`, `audit.json`, and `profile.json` explicitly tagged `diagnostic_only = True`.
 """
 from __future__ import annotations
 
@@ -38,15 +39,20 @@ if str(REPO_ROOT) not in sys.path:
 from datagen.build_dataset import (  # noqa: E402
     AUDIT_FILENAME,
     BOARD_SIZE,
+    DatasetAuditError,
     HW,
     MANIFEST_FILENAME,
     PACKED_BYTES,
     PROFILE_FILENAME,
-    _atomic_write_json,
+    _build_lock,
+    _managed_top_level_shards,
+    _publish_staged_with_rollback,
     _save_npz_fast,
+    audit_dataset_from_disk,
     sha256_file,
 )
-from datagen.dataset_profile import finalize_npz_results, profile_npz_arrays  # noqa: E402
+from datagen.dataset_profile import finalize_npz_results  # noqa: E402
+from training.models.mix9.preflight import validate_dataset_audit  # noqa: E402
 
 TD_VALUE_SLOTS: tuple[int, ...] = (0, 4, 8, 12, 16)
 _EVAL_LINE_RE = re.compile(r"^info eval cp (-?\d+) wdl (\d+) (\d+) (\d+) nnue ([01])$")
@@ -73,7 +79,6 @@ def _find_momoku_root_from_engine(engine_path: Path) -> tuple[Path, Path]:
     ep = engine_path.resolve()
     for parent in ep.parents:
         if (parent / "src" / "nnue" / "nnue_accumulator.cpp").is_file():
-            # Locate liblz4.a inside the same build tree
             build_dir = ep.parent
             while build_dir != parent and not (build_dir / "third_party" / "lz4" / "liblz4.a").is_file():
                 build_dir = build_dir.parent
@@ -84,16 +89,39 @@ def _find_momoku_root_from_engine(engine_path: Path) -> tuple[Path, Path]:
     raise FileNotFoundError(f"Could not locate Momoku source root (src/nnue/nnue_accumulator.cpp) above {ep}")
 
 
+def _build_eval_compile_cmd(momoku_root: Path, lz4_a: Path, src_cpp: Path, out_bin: Path) -> tuple[list[Path], list[str]]:
+    nnue_srcs = [
+        momoku_root / "src" / "nnue" / "network.cpp",
+        momoku_root / "src" / "nnue" / "nnue_accumulator.cpp",
+        momoku_root / "src" / "nnue" / "weights.cpp",
+        momoku_root / "src" / "nnue" / "weight_stream.cpp",
+        momoku_root / "src" / "nnue" / "backends" / "backend_avx2.cpp",
+    ]
+    cmd = [
+        "g++", "-O3", "-DNDEBUG", "-std=c++20",
+        "-msse4.1", "-mavx2", "-mfma", "-ffp-contract=off", "-pthread",
+        "-DNOMINMAX", "-DUSE_AVX2", "-DUSE_SSE",
+        f"-I{momoku_root / 'src'}",
+        f"-I{momoku_root / 'third_party' / 'lz4' / 'include'}",
+        str(src_cpp),
+        *[str(p) for p in nnue_srcs],
+        str(lz4_a),
+        "-o", str(out_bin),
+    ]
+    return nnue_srcs, cmd
+
+
 def ensure_batch_eval_binary(engine_path: Path, cache_dir: Path) -> Path:
-    """Compile datagen/nnue_batch_eval.cpp against Momoku's NNUE sources (cached by SHA-256)."""
+    """Compile datagen/nnue_batch_eval.cpp against Momoku's NNUE + AVX2 backend sources (cached by SHA-256)."""
     src_cpp = REPO_ROOT / "datagen" / "nnue_batch_eval.cpp"
     if not src_cpp.is_file():
         raise FileNotFoundError(f"Missing evaluator source: {src_cpp}")
     momoku_root, lz4_a = _find_momoku_root_from_engine(engine_path)
-    nnue_srcs = [
-        momoku_root / "src" / "nnue" / name
-        for name in ("network.cpp", "nnue_accumulator.cpp", "weights.cpp", "weight_stream.cpp")
-    ]
+    nnue_srcs, _ = _build_eval_compile_cmd(momoku_root, lz4_a, src_cpp, cache_dir / "placeholder")
+    for p in nnue_srcs:
+        if not p.is_file():
+            raise FileNotFoundError(f"Missing Momoku NNUE source required for linking: {p}")
+
     h = hashlib.sha256()
     for p in [src_cpp, *nnue_srcs, lz4_a]:
         h.update(sha256_file(p).encode("ascii"))
@@ -104,17 +132,7 @@ def ensure_batch_eval_binary(engine_path: Path, cache_dir: Path) -> Path:
         return out_bin
 
     tmp_bin = cache_dir / f".nnue_batch_eval_{tag}.{os.getpid()}.tmp"
-    cmd = [
-        "g++", "-O3", "-DNDEBUG", "-std=c++20",
-        "-msse4.1", "-mavx2", "-mfma", "-ffp-contract=off", "-pthread",
-        "-DNOMINMAX", "-DUSE_AVX2", "-DUSE_SSE",
-        f"-I{momoku_root / 'src'}",
-        f"-I{momoku_root / 'third_party' / 'lz4' / 'include'}",
-        str(src_cpp),
-        *[str(p) for p in nnue_srcs],
-        str(lz4_a),
-        "-o", str(tmp_bin),
-    ]
+    _, cmd = _build_eval_compile_cmd(momoku_root, lz4_a, src_cpp, tmp_bin)
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         tmp_bin.unlink(missing_ok=True)
@@ -204,6 +222,8 @@ def crosscheck_with_momoku_uci(
     sample_boards: np.ndarray,
     sample_wlds: np.ndarray,
     *,
+    require_even: bool = False,
+    require_odd: bool = False,
     max_abs_tol: float = 0.0025,
 ) -> dict[str, Any]:
     """Verify batch WLD predictions against Momoku UCI `eval` (converts Momoku WDL -> KataGo WLD)."""
@@ -266,6 +286,10 @@ def crosscheck_with_momoku_uci(
 
     if checked == 0:
         raise RuntimeError("Cross-check evaluated 0 legal positions")
+    if require_even and even_checked == 0:
+        raise RuntimeError("Cross-check failed to cover any even-ply (Black-to-move) positions")
+    if require_odd and odd_checked == 0:
+        raise RuntimeError("Cross-check failed to cover any odd-ply (White-to-move) positions")
     if max_abs_diff > max_abs_tol:
         raise RuntimeError(
             f"NNUE batch vs Momoku UCI eval cross-check FAILED: max_abs_diff={max_abs_diff:.6f} > tol={max_abs_tol} "
@@ -281,6 +305,26 @@ def crosscheck_with_momoku_uci(
     }
 
 
+def _preflight_dst_dir(dst_dir: Path, shard_prefix: str, overwrite: bool) -> None:
+    """Reject foreign or differently prefixed .npz shards in dst_dir (prevents stale orphan shards)."""
+    if not dst_dir.exists():
+        return
+    if not dst_dir.is_dir():
+        raise ValueError(f"Destination path exists and is not a directory: {dst_dir}")
+    all_npzs = sorted(p for p in dst_dir.rglob("*.npz") if p.is_file())
+    if not overwrite:
+        if any(dst_dir.iterdir()):
+            raise FileExistsError(f"Destination dataset directory already non-empty (pass --overwrite): {dst_dir}")
+        return
+    managed = set(_managed_top_level_shards(dst_dir, shard_prefix))
+    unmanaged = [p for p in all_npzs if p not in managed]
+    if unmanaged:
+        raise DatasetAuditError(
+            f"Refusing --overwrite on {dst_dir}: found {len(unmanaged)} unmanaged or foreign-prefix .npz file(s) "
+            f"(e.g. {unmanaged[0].name}); clean directory or match shard_prefix={shard_prefix!r}"
+        )
+
+
 def relabel_dataset_values(
     *,
     src_dataset: Path,
@@ -289,10 +333,11 @@ def relabel_dataset_values(
     beta: float,
     shard_prefix: str,
     evaluator: Callable[[np.ndarray], np.ndarray],
-    engine_path: Path | None = None,
+    engine_path: Path | None,
     crosscheck_samples: int = 200,
     compress_level: int = 1,
     overwrite: bool = False,
+    audit_workers: int = 1,
 ) -> dict[str, Any]:
     t0 = time.time()
     src_dir = Path(src_dataset).resolve()
@@ -301,10 +346,20 @@ def relabel_dataset_values(
     beta_f = _validate_beta(beta)
     if not shard_prefix or not re.fullmatch(r"[A-Za-z0-9._-]+", shard_prefix):
         raise ValueError(f"Invalid shard_prefix: {shard_prefix!r}")
+    if crosscheck_samples < 1:
+        raise ValueError(f"crosscheck_samples must be >= 1 (mandatory UCI cross-check), got {crosscheck_samples!r}")
+    if engine_path is None:
+        raise ValueError("engine_path is required for mandatory Momoku UCI eval cross-check")
     _check_non_overlapping(src_dir, dst_dir)
     if not wp.is_file():
         raise FileNotFoundError(f"Weight file not found: {wp}")
 
+    # Fail-closed full source audit including per-shard SHA-256 verification (R1-03)
+    src_audit_errors = validate_dataset_audit(src_dir, verify_hashes=True)
+    if src_audit_errors:
+        raise DatasetAuditError(
+            f"Source dataset audit verification failed for {src_dir}:\n  - " + "\n  - ".join(src_audit_errors)
+        )
     src_mf_p = src_dir / MANIFEST_FILENAME
     src_aud_p = src_dir / AUDIT_FILENAME
     if not src_mf_p.is_file() or not src_aud_p.is_file():
@@ -312,209 +367,238 @@ def relabel_dataset_values(
     src_mf = json.loads(src_mf_p.read_text(encoding="utf-8"))
     src_aud = json.loads(src_aud_p.read_text(encoding="utf-8"))
     if src_mf.get("audit_pass") is not True or src_aud.get("pass") is not True:
-        raise RuntimeError(f"Source dataset is not audit_pass=True: {src_dir}")
+        raise DatasetAuditError(f"Source dataset is not audit_pass=True: {src_dir}")
+    src_bid = str(src_mf.get("build_id") or "")
+    if not src_bid or src_bid != str(src_aud.get("build_id") or ""):
+        raise DatasetAuditError(f"Source manifest/audit build_id mismatch in {src_dir}")
+    expected_total = int(src_aud.get("total_rows") or 0)
+    if expected_total <= 0 or expected_total != int(src_mf.get("total_written") or 0):
+        raise DatasetAuditError(f"Source manifest/audit row count mismatch in {src_dir}")
 
     src_shas = src_aud.get("shard_sha256s") or {}
     if not isinstance(src_shas, dict) or not src_shas:
-        raise RuntimeError(f"Source audit.json missing shard_sha256s: {src_aud_p}")
+        raise DatasetAuditError(f"Source audit.json missing shard_sha256s: {src_aud_p}")
     src_shards = [src_dir / name for name in sorted(src_shas.keys())]
-    for sp in src_shards:
-        if not sp.is_file():
-            raise FileNotFoundError(f"Missing source shard: {sp}")
-
-    if dst_dir.exists() and any(dst_dir.iterdir()) and not overwrite:
-        raise FileExistsError(f"Destination dataset directory already non-empty (pass --overwrite): {dst_dir}")
-
-    build_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + hashlib.sha256(
-        f"{src_mf.get('build_id')}:{wp}:{beta_f}:{time.time_ns()}".encode("utf-8")
-    ).hexdigest()[:8]
-    stage_dir = dst_dir.parent / f".stage_valrelabel_{build_id}"
-    stage_dir.mkdir(parents=True, exist_ok=False)
 
     weight_sha = sha256_file(wp)
     src_mf_sha = sha256_file(src_mf_p)
     src_aud_sha = sha256_file(src_aud_p)
+    src_cfg = src_mf.get("config") or {}
+    policy_sum = int(src_cfg.get("policy_sum", 30000))
+    require_parity = src_cfg.get("mcts_parity_policy") != "allow_legacy"
 
-    old_wld_sum = np.zeros(3, dtype=np.float64)
-    nnue_wld_sum = np.zeros(3, dtype=np.float64)
-    new_wld_sum = np.zeros(3, dtype=np.float64)
-    total_rows = 0
-    new_shard_shas: dict[str, str] = {}
-    profile_chunks: list[dict[str, Any]] = []
-    d4_rng = np.random.default_rng(42)
-    expected_total = int(src_aud.get("total_rows") or 1)
-    d4_keep_prob = min(1.0, 500_000.0 / float(max(expected_total, 1)))
-    d4_mode = "exact" if d4_keep_prob >= 1.0 else "sampled"
+    build_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + hashlib.sha256(
+        f"{src_bid}:{wp}:{beta_f}:{time.time_ns()}".encode("utf-8")
+    ).hexdigest()[:8]
 
-    cc_boards: list[np.ndarray] = []
-    cc_wlds: list[np.ndarray] = []
+    dst_dir.parent.mkdir(parents=True, exist_ok=True)
+    with _build_lock(dst_dir):
+        _preflight_dst_dir(dst_dir, shard_prefix, overwrite)
+        stage_dir = dst_dir.parent / f".stage_valrelabel_{build_id}"
+        stage_dir.mkdir(parents=True, exist_ok=False)
 
-    try:
-        for idx, sp in enumerate(src_shards):
-            with np.load(sp) as z:
-                bn = z["binaryInputNCHWPacked"].copy()
-                gi = z["globalInputNC"].copy()
-                gt = z["globalTargetsNC"].copy()
-                pt = z["policyTargetsNCMove"].copy()
-            n = int(bn.shape[0])
-            if n == 0:
-                continue
-            own_opp = bn[:, 1:3, :]
-            nnue_wld = np.asarray(evaluator(own_opp), dtype=np.float32)
-            if nnue_wld.shape != (n, 3):
-                raise RuntimeError(f"Evaluator returned shape {nnue_wld.shape}, expected {(n, 3)}")
-            if not np.all(np.isfinite(nnue_wld)) or np.any(nnue_wld < -1e-6):
-                raise RuntimeError(f"Evaluator returned non-finite or negative WLD in {sp.name}")
-            nnue_wld = np.clip(nnue_wld, 0.0, 1.0)
-            nnue_sums = nnue_wld.sum(axis=1, keepdims=True)
-            if np.any(nnue_sums < 0.99) or np.any(nnue_sums > 1.01):
-                raise RuntimeError(f"Evaluator WLD row sum out of [0.99, 1.01] in {sp.name}")
-            nnue_wld /= nnue_sums
+        old_wld_sum = np.zeros(3, dtype=np.float64)
+        nnue_wld_sum = np.zeros(3, dtype=np.float64)
+        new_wld_sum = np.zeros(3, dtype=np.float64)
+        total_rows = 0
+        new_shard_shas: dict[str, str] = {}
 
-            if len(cc_boards) < crosscheck_samples and idx == 0:
-                take = min(crosscheck_samples, n)
-                step = max(1, n // take)
-                sel = np.arange(0, n, step)[:take]
-                cc_boards.append(own_opp[sel].copy())
-                cc_wlds.append(nnue_wld[sel].copy())
+        # Balanced across-shard UCI cross-check reservoir (guarantees even-ply & odd-ply coverage, R1-05)
+        even_target = max(1, crosscheck_samples // 2)
+        odd_target = max(1, crosscheck_samples - even_target)
+        cc_even_b: list[np.ndarray] = []
+        cc_even_w: list[np.ndarray] = []
+        cc_odd_b: list[np.ndarray] = []
+        cc_odd_w: list[np.ndarray] = []
+        saw_even = False
+        saw_odd = False
 
-            old_wld = gt[:, 0:3].astype(np.float32, copy=False)
-            new_wld = ((1.0 - beta_f) * old_wld + beta_f * nnue_wld).astype(np.float32)
-            new_wld /= np.maximum(new_wld.sum(axis=1, keepdims=True), 1e-12)
-            for slot in TD_VALUE_SLOTS:
-                gt[:, slot : slot + 3] = new_wld
+        try:
+            for idx, sp in enumerate(src_shards):
+                with np.load(sp) as z:
+                    bn = z["binaryInputNCHWPacked"].copy()
+                    gi = z["globalInputNC"].copy()
+                    gt = z["globalTargetsNC"].copy()
+                    pt = z["policyTargetsNCMove"].copy()
+                n = int(bn.shape[0])
+                if n == 0:
+                    continue
+                own_opp = bn[:, 1:3, :]
+                nnue_wld = np.asarray(evaluator(own_opp), dtype=np.float32)
+                if nnue_wld.shape != (n, 3):
+                    raise RuntimeError(f"Evaluator returned shape {nnue_wld.shape}, expected {(n, 3)}")
+                if not np.all(np.isfinite(nnue_wld)) or np.any(nnue_wld < -1e-6):
+                    raise RuntimeError(f"Evaluator returned non-finite or negative WLD in {sp.name}")
+                nnue_wld = np.clip(nnue_wld, 0.0, 1.0)
+                nnue_sums = nnue_wld.sum(axis=1, keepdims=True)
+                if np.any(nnue_sums < 0.99) or np.any(nnue_sums > 1.01):
+                    raise RuntimeError(f"Evaluator WLD row sum out of [0.99, 1.01] in {sp.name}")
+                nnue_wld /= nnue_sums
 
-            old_wld_sum += old_wld.astype(np.float64).sum(axis=0)
-            nnue_wld_sum += nnue_wld.astype(np.float64).sum(axis=0)
-            new_wld_sum += new_wld.astype(np.float64).sum(axis=0)
-            total_rows += n
+                # Collect balanced even-ply and odd-ply samples across shards for UCI cross-check
+                if len(cc_even_b) < even_target or len(cc_odd_b) < odd_target:
+                    unp = np.unpackbits(own_opp, axis=2, bitorder="big")[:, :, :HW]
+                    own_cnt = unp[:, 0, :].sum(axis=1)
+                    opp_cnt = unp[:, 1, :].sum(axis=1)
+                    plys = own_cnt + opp_cnt
+                    even_idx = np.flatnonzero((plys > 0) & (own_cnt == opp_cnt))
+                    odd_idx = np.flatnonzero((plys > 0) & (own_cnt + 1 == opp_cnt))
+                    if len(even_idx) > 0:
+                        saw_even = True
+                        need_e = even_target - len(cc_even_b)
+                        if need_e > 0:
+                            step = max(1, len(even_idx) // need_e)
+                            for r_i in even_idx[::step][:need_e]:
+                                cc_even_b.append(own_opp[int(r_i)].copy())
+                                cc_even_w.append(nnue_wld[int(r_i)].copy())
+                    if len(odd_idx) > 0:
+                        saw_odd = True
+                        need_o = odd_target - len(cc_odd_b)
+                        if need_o > 0:
+                            step = max(1, len(odd_idx) // need_o)
+                            for r_i in odd_idx[::step][:need_o]:
+                                cc_odd_b.append(own_opp[int(r_i)].copy())
+                                cc_odd_w.append(nnue_wld[int(r_i)].copy())
 
-            profile_chunks.append(
-                profile_npz_arrays(
-                    bn[:, 1, :],
-                    bn[:, 2, :],
-                    new_wld,
-                    pt[:, 0, :HW].astype(np.float32, copy=False),
-                    td0_valid=np.ones(n, dtype=bool),
-                    td0_draw=(new_wld[:, 2] > 0.5),
-                    d4_keep_prob=d4_keep_prob,
-                    rng=d4_rng,
-                    kind="katago_npz",
+                # Copy old_wld BEFORE in-place overwrite of gt[:, slot:slot+3] (R1-06)
+                old_wld = gt[:, 0:3].astype(np.float32, copy=True)
+                new_wld = ((1.0 - beta_f) * old_wld + beta_f * nnue_wld).astype(np.float32)
+                new_wld /= np.maximum(new_wld.sum(axis=1, keepdims=True), 1e-12)
+                for slot in TD_VALUE_SLOTS:
+                    gt[:, slot : slot + 3] = new_wld
+
+                old_wld_sum += old_wld.astype(np.float64).sum(axis=0)
+                nnue_wld_sum += nnue_wld.astype(np.float64).sum(axis=0)
+                new_wld_sum += new_wld.astype(np.float64).sum(axis=0)
+                total_rows += n
+
+                out_name = f"{shard_prefix}_{idx:04d}.npz"
+                out_path = stage_dir / out_name
+                _save_npz_fast(
+                    out_path,
+                    {
+                        "binaryInputNCHWPacked": bn,
+                        "globalInputNC": gi,
+                        "globalTargetsNC": gt,
+                        "policyTargetsNCMove": pt,
+                    },
+                    compress_level,
                 )
+                new_shard_shas[out_name] = sha256_file(out_path)
+
+            if total_rows != expected_total:
+                raise DatasetAuditError(f"Row count mismatch: relabeled {total_rows} != source {expected_total}")
+
+            # Mandatory Momoku UCI eval cross-check (R1-05)
+            sb_list = cc_even_b + cc_odd_b
+            sw_list = cc_even_w + cc_odd_w
+            if not sb_list:
+                raise DatasetAuditError("Could not sample any legal non-empty positions for Momoku UCI cross-check")
+            crosscheck_res = crosscheck_with_momoku_uci(
+                Path(engine_path),
+                wp,
+                np.stack(sb_list, axis=0),
+                np.stack(sw_list, axis=0),
+                require_even=saw_even,
+                require_odd=saw_odd,
             )
 
-            out_name = f"{shard_prefix}_{idx:04d}.npz"
-            out_path = stage_dir / out_name
-            _save_npz_fast(
-                out_path,
-                {
-                    "binaryInputNCHWPacked": bn,
-                    "globalInputNC": gi,
-                    "globalTargetsNC": gt,
-                    "policyTargetsNCMove": pt,
-                },
-                compress_level,
+            # Independent reload-from-disk audit BEFORE publishing (R1-03)
+            d4_keep_prob = min(1.0, 500_000.0 / float(max(total_rows, 1)))
+            d4_mode = "exact" if d4_keep_prob >= 1.0 else "sampled"
+            audit_payload = audit_dataset_from_disk(
+                stage_dir,
+                expected_total_rows=expected_total,
+                max_row_deficit=0,
+                policy_sum=policy_sum,
+                exclude_keys=None,
+                expected_shard_sha256s=new_shard_shas,
+                require_valid_stone_parity=require_parity,
+                workers=max(1, int(audit_workers)),
+                collect_profile_chunks=True,
+                profile_d4_keep_prob=d4_keep_prob,
+                profile_seed=int(src_cfg.get("seed", 42)),
             )
-            new_shard_shas[out_name] = sha256_file(out_path)
+            audit_profile_chunks = audit_payload.pop("_profile_chunks", None)
+            if not audit_payload["pass"]:
+                raise DatasetAuditError(
+                    "Staged reload-from-disk audit FAILED on relabeled dataset (existing output left untouched):\n  - "
+                    + "\n  - ".join(audit_payload["violations"])
+                )
 
-        if total_rows != expected_total:
-            raise RuntimeError(f"Row count mismatch: relabeled {total_rows} != source {expected_total}")
+            new_mean_wld = [round(float(x / total_rows), 5) for x in new_wld_sum]
+            old_mean_wld = [round(float(x / total_rows), 5) for x in old_wld_sum]
+            nnue_mean_wld = [round(float(x / total_rows), 5) for x in nnue_wld_sum]
 
-        crosscheck_res: dict[str, Any] | None = None
-        if engine_path is not None and crosscheck_samples > 0:
-            sb = np.concatenate(cc_boards, axis=0)
-            sw = np.concatenate(cc_wlds, axis=0)
-            crosscheck_res = crosscheck_with_momoku_uci(Path(engine_path), wp, sb, sw)
+            relabel_meta = {
+                "diagnostic_only": True,
+                "source_dataset_dir": str(src_dir),
+                "source_dataset_build_id": src_bid,
+                "source_manifest_sha256": src_mf_sha,
+                "source_audit_sha256": src_aud_sha,
+                "weight_path": str(wp),
+                "weight_name": wp.name,
+                "weight_sha256": weight_sha,
+                "beta": beta_f,
+                "td_value_slots": list(TD_VALUE_SLOTS),
+                "old_mean_wld": old_mean_wld,
+                "nnue_mean_wld": nnue_mean_wld,
+                "new_mean_wld": new_mean_wld,
+                "crosscheck": crosscheck_res,
+            }
 
-        new_mean_wld = [round(float(x / total_rows), 5) for x in new_wld_sum]
-        old_mean_wld = [round(float(x / total_rows), 5) for x in old_wld_sum]
-        nnue_mean_wld = [round(float(x / total_rows), 5) for x in nnue_wld_sum]
+            audit_payload["build_id"] = build_id
+            audit_payload["value_relabel"] = relabel_meta
 
-        profile_payload = finalize_npz_results(
-            profile_chunks,
-            name=dst_dir.name,
-            dataset_dir=str(dst_dir),
-            num_shards=len(new_shard_shas),
-            shards_discovered=len(new_shard_shas),
-            is_partial=False,
-            d4_mode=d4_mode,
-            elapsed_s=round(time.time() - t0, 2),
-        )
+            new_cfg = json.loads(json.dumps(src_cfg))
+            new_cfg["output_dir"] = str(dst_dir)
+            new_cfg["shard_prefix"] = shard_prefix
 
-        new_cfg = json.loads(json.dumps(src_mf.get("config") or {}))
-        new_cfg["output_dir"] = str(dst_dir)
-        new_cfg["shard_prefix"] = shard_prefix
+            manifest_payload = {
+                "schema_version": 1,
+                "build_id": build_id,
+                "config": new_cfg,
+                "pool_lineage": src_mf.get("pool_lineage"),
+                "mcts": src_mf.get("mcts"),
+                "ab": src_mf.get("ab"),
+                "value_relabel": relabel_meta,
+                "audit_pass": True,
+                "total_written": int(audit_payload["total_rows"]),
+                "num_shards": int(audit_payload["num_shards"]),
+                "ply_bands": audit_payload.get("ply_bands"),
+                "mean_wld": audit_payload.get("mean_wld"),
+                "elapsed_total_s": round(time.time() - t0, 2),
+            }
 
-        relabel_meta = {
-            "diagnostic_only": True,
-            "source_dataset_dir": str(src_dir),
-            "source_dataset_build_id": src_mf.get("build_id"),
-            "source_manifest_sha256": src_mf_sha,
-            "source_audit_sha256": src_aud_sha,
-            "weight_path": str(wp),
-            "weight_name": wp.name,
-            "weight_sha256": weight_sha,
-            "beta": beta_f,
-            "td_value_slots": list(TD_VALUE_SLOTS),
-            "old_mean_wld": old_mean_wld,
-            "nnue_mean_wld": nnue_mean_wld,
-            "new_mean_wld": new_mean_wld,
-            "crosscheck": crosscheck_res,
-        }
+            assert audit_profile_chunks is not None
+            profile_payload = finalize_npz_results(
+                audit_profile_chunks,
+                name=dst_dir.name,
+                dataset_dir=str(dst_dir),
+                num_shards=int(audit_payload["num_shards"]),
+                shards_discovered=int(audit_payload["num_shards"]),
+                is_partial=False,
+                d4_mode=d4_mode,
+                elapsed_s=round(time.time() - t0, 2),
+            )
+            profile_payload.setdefault("provenance", {})["value_relabel"] = relabel_meta
 
-        audit_payload = {
-            "schema_version": 1,
-            "build_id": build_id,
-            "pass": True,
-            "violations": [],
-            "total_rows": total_rows,
-            "num_shards": len(new_shard_shas),
-            "shard_sha256s": new_shard_shas,
-            "mean_wld": new_mean_wld,
-            "ply_bands": src_aud.get("ply_bands"),
-            "invariants": {
-                "non_standard_parity_rows": int((src_aud.get("invariants") or {}).get("non_standard_parity_rows", 0)),
-                "bad_wld_rows": int(profile_payload["integrity"]["bad_wld_rows"]),
-                "zero_pol_rows": int(profile_payload["integrity"]["zero_pol_rows"]),
-                "top1_on_occ_rows": int(profile_payload["integrity"]["top1_on_occ_rows"]),
-            },
-            "value_relabel": relabel_meta,
-        }
-
-        manifest_payload = {
-            "schema_version": 1,
-            "build_id": build_id,
-            "config": new_cfg,
-            "pool_lineage": src_mf.get("pool_lineage"),
-            "mcts": src_mf.get("mcts"),
-            "ab": src_mf.get("ab"),
-            "value_relabel": relabel_meta,
-            "audit_pass": True,
-            "total_written": total_rows,
-            "num_shards": len(new_shard_shas),
-            "ply_bands": src_mf.get("ply_bands"),
-            "mean_wld": new_mean_wld,
-            "elapsed_total_s": round(time.time() - t0, 2),
-        }
-
-        _atomic_write_json(stage_dir / AUDIT_FILENAME, audit_payload)
-        _atomic_write_json(stage_dir / MANIFEST_FILENAME, manifest_payload)
-        _atomic_write_json(stage_dir / PROFILE_FILENAME, profile_payload)
-
-        # Atomic publish into dst_dir
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        if overwrite:
-            for existing in list(dst_dir.glob(f"{shard_prefix}_*.npz")):
-                existing.unlink()
-            for meta_fn in (AUDIT_FILENAME, MANIFEST_FILENAME, PROFILE_FILENAME):
-                (dst_dir / meta_fn).unlink(missing_ok=True)
-        for staged in sorted(stage_dir.iterdir()):
-            os.replace(staged, dst_dir / staged.name)
-        stage_dir.rmdir()
-        return manifest_payload
-    except BaseException:
-        shutil.rmtree(stage_dir, ignore_errors=True)
-        raise
+            # Transactional same-FS publish with full rollback on error (R1-02)
+            _publish_staged_with_rollback(
+                stage_dir,
+                dst_dir,
+                build_id=build_id,
+                shard_prefix=shard_prefix,
+                expected_shas=new_shard_shas,
+                audit_payload=audit_payload,
+                manifest_payload=manifest_payload,
+                overwrite=overwrite,
+                allow_hardlink=True,
+                profile_payload=profile_payload,
+            )
+            return manifest_payload
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -524,7 +608,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--weight", required=True)
     ap.add_argument("--beta", type=float, default=1.0)
     ap.add_argument("--shard-prefix", required=True)
-    ap.add_argument("--engine", default="", help="Momoku binary for mandatory UCI eval cross-check & auto-building evaluator")
+    ap.add_argument("--engine", required=True, help="Momoku binary for mandatory UCI eval cross-check (& auto-building evaluator)")
     ap.add_argument("--eval-bin", default="", help="Optional precompiled nnue_batch_eval binary")
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--crosscheck-samples", type=int, default=200)
@@ -532,12 +616,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--overwrite", action="store_true")
     args = ap.parse_args(argv)
 
-    engine_p = Path(args.engine).resolve() if args.engine else None
+    engine_p = Path(args.engine).resolve()
     if args.eval_bin:
         eval_bin = Path(args.eval_bin).resolve()
     else:
-        if engine_p is None:
-            raise ValueError("Either --eval-bin or --engine (inside Momoku repo) is required")
         eval_bin = ensure_batch_eval_binary(engine_p, Path(args.dst_dataset).resolve().parent / ".cache_nnue_batch_eval")
 
     ev = SubprocessBatchEvaluator(eval_bin, Path(args.weight).resolve(), threads=args.threads)
@@ -553,6 +635,7 @@ def main(argv: list[str] | None = None) -> int:
             crosscheck_samples=args.crosscheck_samples,
             compress_level=args.compress_level,
             overwrite=args.overwrite,
+            audit_workers=min(8, max(1, int(args.threads))),
         )
     finally:
         ev.close()

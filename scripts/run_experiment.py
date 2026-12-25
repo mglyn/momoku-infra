@@ -377,6 +377,41 @@ def _verify_reusable_dataset(
                 raise RuntimeError(
                     f"Dataset {dataset_dir} value_relabel.weight_sha256={got_vr.get('weight_sha256')!r} != expected={exp_w_sha!r}"
                 )
+        cc = got_vr.get("crosscheck")
+        if not isinstance(cc, dict) or cc.get("pass") is not True or int(cc.get("checked") or 0) < 1:
+            raise RuntimeError(
+                f"Dataset {dataset_dir} value_relabel is missing passing Momoku UCI crosscheck record: {cc!r}"
+            )
+        pinned_src_bid = str(expected_value_relabel.get("source_dataset_build_id") or "").strip()
+        if pinned_src_bid and str(got_vr.get("source_dataset_build_id") or "") != pinned_src_bid:
+            raise RuntimeError(
+                f"Dataset {dataset_dir} value_relabel.source_dataset_build_id={got_vr.get('source_dataset_build_id')!r} "
+                f"!= pinned {pinned_src_bid!r}"
+            )
+        src_ds_raw = str(expected_value_relabel.get("source_dataset") or "").strip()
+        if src_ds_raw:
+            src_ds_p = Path(src_ds_raw).resolve()
+            src_mf_p = src_ds_p / "manifest.json"
+            src_aud_p = src_ds_p / "audit.json"
+            if src_mf_p.is_file() and src_aud_p.is_file():
+                src_mf_cur = json.loads(src_mf_p.read_text(encoding="utf-8"))
+                cur_src_bid = str(src_mf_cur.get("build_id") or "")
+                cur_src_mf_sha = _sha256_file(src_mf_p)
+                cur_src_aud_sha = _sha256_file(src_aud_p)
+                if (
+                    str(got_vr.get("source_dataset_build_id") or "") != cur_src_bid
+                    or str(got_vr.get("source_manifest_sha256") or "") != cur_src_mf_sha
+                    or str(got_vr.get("source_audit_sha256") or "") != cur_src_aud_sha
+                ):
+                    raise RuntimeError(
+                        f"Dataset {dataset_dir} value_relabel source provenance mismatch vs current source dataset {src_ds_p}: "
+                        f"recorded build_id={got_vr.get('source_dataset_build_id')!r} vs current={cur_src_bid!r}"
+                    )
+            elif not pinned_src_bid:
+                raise RuntimeError(
+                    f"Cannot verify value_relabel source identity for {dataset_dir}: "
+                    f"source_dataset {src_ds_p} is absent and source_dataset_build_id is not pinned"
+                )
 
     return {
         "build_id": m_bid,

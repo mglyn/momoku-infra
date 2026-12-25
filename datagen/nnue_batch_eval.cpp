@@ -12,6 +12,7 @@
 //       -I<momoku>/src -I<momoku>/third_party/lz4/include \
 //       datagen/nnue_batch_eval.cpp \
 //       <momoku>/src/nnue/{network,nnue_accumulator,weights,weight_stream}.cpp \
+//       <momoku>/src/nnue/backends/backend_avx2.cpp \
 //       <momoku>/build/cmake/linux-nnue-avx2/third_party/lz4/liblz4.a \
 //       -o nnue_batch_eval
 
