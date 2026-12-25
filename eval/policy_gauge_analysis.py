@@ -485,12 +485,18 @@ def moves_to_own_opp(moves: list[str]) -> tuple[np.ndarray, np.ndarray]:
 
 
 def unpack_packed_boards(packed_nchw: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Unpack KataGo binaryInputNCHWPacked [N, >=2, 29] -> (own[N,15,15], opp[N,15,15]) uint8."""
+    """Unpack KataGo binaryInputNCHWPacked [N, C, 29] -> (own[N,15,15], opp[N,15,15]) uint8.
+
+    Production 3+ channel KataGo shards store ch0=board_mask, ch1=own, ch2=opp
+    (matching datagen/dataset_profile.py and datagen/nnue_value_relabel.py).
+    Legacy 2-channel inputs store ch0=own, ch1=opp.
+    """
     arr = np.asarray(packed_nchw, dtype=np.uint8)
     if arr.ndim != 3 or arr.shape[1] < 2 or arr.shape[2] != PACKED_BYTES:
         raise ValueError(f"Expected binaryInputNCHWPacked [N, >=2, 29], got {arr.shape}")
-    own = np.unpackbits(arr[:, 0, :], axis=1, bitorder="big")[:, :HW].reshape(-1, BOARD_SIZE, BOARD_SIZE)
-    opp = np.unpackbits(arr[:, 1, :], axis=1, bitorder="big")[:, :HW].reshape(-1, BOARD_SIZE, BOARD_SIZE)
+    planes = arr[:, 1:3, :] if arr.shape[1] >= 3 else arr[:, :2, :]
+    own = np.unpackbits(planes[:, 0, :], axis=1, bitorder="big")[:, :HW].reshape(-1, BOARD_SIZE, BOARD_SIZE)
+    opp = np.unpackbits(planes[:, 1, :], axis=1, bitorder="big")[:, :HW].reshape(-1, BOARD_SIZE, BOARD_SIZE)
     return own, opp
 
 
@@ -734,15 +740,23 @@ def _momoku_policy_prune_mask(move_scores: np.ndarray, depth: int) -> np.ndarray
 
 
 def _momoku_lmr_reduction_halfplies(move_scores: np.ndarray, depth: int, move_count: int) -> np.ndarray:
-    """Exact Momoku `compute_lmr_reduction` (zero history, non-ttPv, non-cut, improving, non-threat) in 0.25-half-ply units."""
-    log_d = max(0.0, math.log(float(depth)) - 0.69314718)
-    log_m = math.log(float(move_count))
-    r2d = (DEFAULT_POLICY_LMR_2D_SLOPE / 100.0) * log_d * log_m
-    scaled = move_scores.astype(np.float64) * (0.1 / float(DEFAULT_NNUE_POLICY_WEIGHT))
-    base_bias = DEFAULT_POLICY_LMR_BIAS * 0.01 - 1.44
-    max_ply = DEFAULT_POLICY_LMR_MAX * 0.01 + (DEFAULT_POLICY_LMR_MAX_SLOPE / 100.0) * r2d
-    r_ply = np.clip(base_bias + r2d - (DEFAULT_POLICY_LMR_SCALE * 0.01) * scaled, 0.0, max_ply)
-    raw_hp = np.maximum(0.0, 2.0 * r_ply)
+    """Exact Momoku `origin/master` `compute_lmr_reduction` + zero-history `compute_history_lmr_delta_ply` in 0.25-half-ply units.
+
+    Matches src/search.cpp (non-ttPv, non-cut, improving, non-threat, zero mainHistory):
+      statScore = -3108, denom = (depth > 10.6f ? 15568.0f : 11472.0f),
+      histDeltaPly = 3108.0f / denom,
+      rawHalfPlies = max(0.0, 2.0 * double(rPly) + 2.0 * double(histDeltaPly)).
+    """
+    log_d = np.float32(max(0.0, math.log(float(depth)) - 0.69314718))
+    log_m = np.float32(math.log(float(move_count)))
+    r2d = np.float32(DEFAULT_POLICY_LMR_2D_SLOPE / 100.0) * log_d * log_m
+    scaled = move_scores.astype(np.float32) * np.float32(0.1 / float(DEFAULT_NNUE_POLICY_WEIGHT))
+    base_bias = np.float32(DEFAULT_POLICY_LMR_BIAS * 0.01 - 1.44)
+    max_ply = np.float32(DEFAULT_POLICY_LMR_MAX * 0.01) + np.float32(DEFAULT_POLICY_LMR_MAX_SLOPE / 100.0) * r2d
+    r_ply = np.clip(base_bias + r2d - np.float32(DEFAULT_POLICY_LMR_SCALE * 0.01) * scaled, np.float32(0.0), max_ply)
+    denom = np.float32(15568.0) if float(depth) > 10.6 else np.float32(11472.0)
+    hist_delta_ply = np.float32(3108.0) / denom
+    raw_hp = np.maximum(0.0, 2.0 * r_ply.astype(np.float64) + 2.0 * float(hist_delta_ply))
     return np.floor(raw_hp * 4.0 + 0.5) * 0.25
 
 
@@ -1094,14 +1108,32 @@ def cmd_fit_gauge(args: argparse.Namespace) -> int:
         raise FileNotFoundError(f"No .npz shards found in {ds_dir}")
     manifest_path = ds_dir / "manifest.json"
     dataset_build_id = None
+    label_teacher_sha: str | None = None
     if manifest_path.is_file():
-        dataset_build_id = json.loads(manifest_path.read_text(encoding="utf-8")).get("build_id")
+        mf_obj = json.loads(manifest_path.read_text(encoding="utf-8"))
+        dataset_build_id = mf_obj.get("build_id")
+        vr = mf_obj.get("value_relabel")
+        if isinstance(vr, dict) and vr.get("weight_sha256"):
+            label_teacher_sha = str(vr["weight_sha256"])
+
+    if label_teacher_sha and label_teacher_sha != teacher.sha256 and not args.allow_cross_teacher:
+        raise ValueError(
+            f"Dataset policyLseN teacher SHA-256 ({label_teacher_sha[:12]}) does not match "
+            f"--teacher ({teacher.sha256[:12]}). Pass --allow-cross-teacher to allow cross-teacher evaluation."
+        )
 
     rng = np.random.default_rng(int(args.seed))
     shard_order = list(shards)
     rng.shuffle(shard_order)
 
     max_samples = int(args.max_samples)
+    per_shard_cap = int(args.max_per_shard)
+    # When multiple shards are available, ensure at least 2 shards are sampled so
+    # train/val split never silently collapses to single-shard row fallback.
+    if len(shard_order) >= 2 and per_shard_cap > 0 and max_samples <= per_shard_cap:
+        eff_per_shard_cap = max(1, max_samples // 2)
+    else:
+        eff_per_shard_cap = per_shard_cap
     l0_chunks, l1_chunks, y_chunks, shard_id_chunks = [], [], [], []
     total_kept = 0
     total_excluded_d4 = 0
@@ -1136,8 +1168,7 @@ def cmd_fit_gauge(args: argparse.Namespace) -> int:
             continue
 
         remaining = max_samples - total_kept
-        per_shard_cap = int(args.max_per_shard)
-        take = remaining if per_shard_cap <= 0 else min(remaining, per_shard_cap)
+        take = remaining if eff_per_shard_cap <= 0 else min(remaining, eff_per_shard_cap)
         if keep_idx.size > take:
             keep_idx = rng.choice(keep_idx, size=take, replace=False)
             keep_idx.sort()
@@ -1166,18 +1197,23 @@ def cmd_fit_gauge(args: argparse.Namespace) -> int:
     y_all = np.concatenate(y_chunks, axis=0)
     sid_all = np.concatenate(shard_id_chunks, axis=0)
 
-    # Shard-grouped train/val split (avoid game leakage across splits)
+    # Shard-grouped train/val split (note: build_dataset randomly assigns rows across
+    # shards, so shard-grouped splitting separates shards cleanly without guaranteeing
+    # full game-level isolation; true out-of-distribution evaluation uses held-out Oracle).
     uniq_sids = np.unique(sid_all)
     if uniq_sids.size >= 2:
         n_val_shards = max(1, int(round(0.10 * uniq_sids.size)))
         val_sids = set(uniq_sids[-n_val_shards:].tolist())
         val_mask = np.isin(sid_all, list(val_sids))
         train_mask = ~val_mask
+        split_mode = "shard_grouped"
     else:
         split = int(0.90 * total_kept)
         train_mask = np.zeros(total_kept, dtype=bool)
         train_mask[:split] = True
         val_mask = ~train_mask
+        split_mode = "row_fallback_single_shard"
+        print("WARNING: only 1 valid shard sampled; falling back to 90/10 row split.", file=sys.stderr)
 
     # 3. Evaluate frozen teacher & student on held-out Oracle
     ora_t = teacher.forward_policy(ora_own, ora_opp, batch_size=args.batch_size, device=args.device)
@@ -1278,7 +1314,9 @@ def cmd_fit_gauge(args: argparse.Namespace) -> int:
             "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "base_weight_sha256": student.sha256,
             "base_weight_name": student.weight_path.name,
-            "teacher_weight_sha256": teacher.sha256,
+            "label_teacher_weight_sha256": label_teacher_sha,
+            "eval_teacher_weight_sha256": teacher.sha256,
+            "teacher_weight_sha256": label_teacher_sha or teacher.sha256,
             "feature_source": feat_src,
             "input_dim": int(best_w.shape[0]),
             "param_count": int(best_w.shape[0] + 1),
@@ -1322,6 +1360,9 @@ def cmd_fit_gauge(args: argparse.Namespace) -> int:
         "dataset": {
             "path": str(ds_dir),
             "build_id": dataset_build_id,
+            "label_teacher_weight_sha256": label_teacher_sha,
+            "eval_teacher_weight_sha256": teacher.sha256,
+            "split_mode": split_mode,
             "shards_used": used_shards,
             "total_kept": total_kept,
             "train_count": int(train_mask.sum()),
@@ -1387,6 +1428,7 @@ def build_parser() -> argparse.ArgumentParser:
     c2.add_argument("--batch-eval-bin", default=None, help="Optional C++ nnue_batch_eval binary for exact LSE+prob parity check")
     c2.add_argument("--max-samples", type=int, default=200000, help="Max non-excluded rows to fit (default: 200000)")
     c2.add_argument("--max-per-shard", type=int, default=10000, help="Max rows sampled per shard for shard diversity (0 = uncapped)")
+    c2.add_argument("--allow-cross-teacher", action="store_true", help="Allow dataset policyLseN teacher SHA to differ from --teacher")
     c2.add_argument("--seed", type=int, default=20261226, help="Deterministic RNG seed")
     c2.add_argument("--device", default="cpu", help="Inference device: cpu or cuda (default: cpu)")
     c2.add_argument("--batch-size", type=int, default=1024, help="Forward batch size (default: 1024)")

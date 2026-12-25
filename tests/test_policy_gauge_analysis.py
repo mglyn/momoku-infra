@@ -34,6 +34,7 @@ from eval.policy_gauge_analysis import (
     POLICY_PWCONV_DIM,
     _EMPTY_BORDER_TABLE,
     _momoku_integer_move_scores,
+    _momoku_lmr_reduction_halfplies,
     _momoku_policy_prune_mask,
     build_excluded_d4_keys,
     compute_empty_lse,
@@ -45,6 +46,7 @@ from eval.policy_gauge_analysis import (
     pack_own_opp_boards,
     predict_ridge,
     unpack_codebook_10bit,
+    unpack_packed_boards,
 )
 
 try:
@@ -235,7 +237,7 @@ class TestPolicyGaugeAnalysis(unittest.TestCase):
                 np.testing.assert_array_equal(got_t["layer1"], got["layer1"])
                 np.testing.assert_allclose(got_t["raw_logits"], got["raw_logits"], atol=1e-6, rtol=0.0)
 
-    def test_momoku_integer_policy_prune_boundaries(self) -> None:
+    def test_momoku_integer_policy_prune_and_lmr_boundaries(self) -> None:
         # Exact boundaries from origin/master src/search.cpp:
         # d=2 -> min passing 527; d=4 -> 449; d=8 -> 293
         scores = np.array([[526, 527, 448, 449, 292, 293]], dtype=np.int64)
@@ -248,15 +250,48 @@ class TestPolicyGaugeAnalysis(unittest.TestCase):
         m = _momoku_integer_move_scores(z)
         self.assertEqual(m[0].tolist(), [526, 527, -103])
 
+        # Verify zero-history PolicyLmr matches origin/master src/search.cpp
+        # (including compute_history_lmr_delta_ply(0, 0, depth) = +3108 / denom):
+        # depth=8 (denom=11472), moveCount=3: scores 532 and 552 both quantize to 3.50 half-plies
+        r_d8 = _momoku_lmr_reduction_halfplies(np.array([532, 552, 0], dtype=np.int64), depth=8, move_count=3)
+        self.assertEqual(r_d8[:2].tolist(), [3.5, 3.5])
+        self.assertAlmostEqual(float(r_d8[2]), 8.75, places=6)
+        # depth=12 > 10.6 uses denom=15568 (histDeltaPly = 3108 / 15568)
+        r_d12 = _momoku_lmr_reduction_halfplies(np.array([532, 572], dtype=np.int64), depth=12, move_count=3)
+        self.assertEqual(r_d12.tolist(), [3.75, 3.5])
+
+    def test_unpack_packed_boards_supports_3ch_production_and_2ch_legacy(self) -> None:
+        o, p = moves_to_own_opp(["7,7", "8,6", "9,5"])
+        ob, pb = pack_own_opp_boards(o[None], p[None])
+        ones_bits = np.packbits(
+            np.concatenate([np.ones((1, 225), dtype=np.uint8), np.zeros((1, 7), dtype=np.uint8)], axis=1),
+            axis=1,
+            bitorder="big",
+        )
+        # 3-channel production KataGo layout: [board_mask, own, opp]
+        packed_3ch = np.stack([ones_bits, ob, pb], axis=1)
+        o3, p3 = unpack_packed_boards(packed_3ch)
+        np.testing.assert_array_equal(o3[0], o)
+        np.testing.assert_array_equal(p3[0], p)
+        # 2-channel legacy layout: [own, opp]
+        packed_2ch = np.stack([ob, pb], axis=1)
+        o2, p2 = unpack_packed_boards(packed_2ch)
+        np.testing.assert_array_equal(o2[0], o)
+        np.testing.assert_array_equal(p2[0], p)
+
     def test_d4_symmetry_exclusion_catches_all_8_transforms(self) -> None:
         with tempfile.TemporaryDirectory() as td:
+            # Asymmetric 4-ply opening whose 8 D4 transforms produce 8 distinct boards
+            asym_moves = ["7,7", "8,6", "9,5", "6,5"]
             book_p = Path(td) / "book.json"
-            book_p.write_text(json.dumps({"openings": [{"moves": ["7,7", "8,6", "9,7"]}]}), encoding="utf-8")
+            book_p.write_text(json.dumps({"openings": [{"moves": asym_moves + ["10,8"]}]}), encoding="utf-8")
             ora_rows = [{"moves": ["3,4", "5,6"], "oracle_wdl_stm": [0.5, 0.3, 0.2], "oracle_mcts_policy": [["7,7", 1.0]]}]
             excluded = build_excluded_d4_keys(ora_rows, [book_p])
 
-            # All 8 D4 transforms of the 2-ply prefix ["7,7", "8,6"] must be excluded
-            o0, p0 = moves_to_own_opp(["7,7", "8,6"])
+            o0, p0 = moves_to_own_opp(asym_moves)
+            distinct_boards = set()
+            from datagen.dataset_profile import _d4_canonical_keys_58
+
             for k in range(4):
                 for flip in (False, True):
                     ot = np.rot90(o0, k)
@@ -264,8 +299,7 @@ class TestPolicyGaugeAnalysis(unittest.TestCase):
                     if flip:
                         ot = np.fliplr(ot)
                         pt = np.fliplr(pt)
-                    from datagen.dataset_profile import _d4_canonical_keys_58
-
+                    distinct_boards.add((ot.tobytes(), pt.tobytes()))
                     key = bytes(
                         _d4_canonical_keys_58(
                             (ot.reshape(1, 225) != 0).astype(np.uint8),
@@ -273,6 +307,7 @@ class TestPolicyGaugeAnalysis(unittest.TestCase):
                         )[0]
                     )
                     self.assertIn(key, excluded)
+            self.assertEqual(len(distinct_boards), 8)
 
     def test_ridge_recovers_exact_planted_linear_gauge_and_cli_e2e(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -283,15 +318,19 @@ class TestPolicyGaugeAnalysis(unittest.TestCase):
             _make_synthetic_mix9svq(w_teacher, seed=101, bias_offset=1.25)
 
             model_s = Mix9sVQPolicyModel(w_student)
+            model_t = Mix9sVQPolicyModel(w_teacher)
 
-            # Build 2 synthetic shards (300 rows each) with planted linear dLSE = X_l0 @ w_true + b_true
+            # Build 2 synthetic 3-channel production shards (200 rows each) with planted linear dLSE = X_l0 @ w_true + b_true
             rng = np.random.default_rng(999)
             w_true = rng.normal(0.0, 0.5, size=(64,)).astype(np.float64)
             b_true = 1.25
 
             ds_dir = root / "ds"
             ds_dir.mkdir()
-            (ds_dir / "manifest.json").write_text(json.dumps({"build_id": "test_build_001"}), encoding="utf-8")
+            (ds_dir / "manifest.json").write_text(
+                json.dumps({"build_id": "test_build_001", "value_relabel": {"weight_sha256": model_t.sha256}}),
+                encoding="utf-8",
+            )
 
             # Oracle: 24 boards (ply 2..10), plus include 1 rotated oracle board inside shard 0 to verify D4 exclusion
             oracle_path = root / "oracle.jsonl"
@@ -333,11 +372,8 @@ class TestPolicyGaugeAnalysis(unittest.TestCase):
                         continue
                     k = int(rng.integers(2, 20))
                     cs = rng.choice(225, size=k, replace=False)
-                    for j, c in enumerate(cs):
-                        if j % 2 == 0:
-                            owns[r, c // 15, c % 15] = 1
-                        else:
-                            opps[r, c // 15, c % 15] = 1
+                    mvs_r = [f"{int(c % 15)},{int(c // 15)}" for c in cs]
+                    owns[r], opps[r] = moves_to_own_opp(mvs_r)
                 out_s = model_s.forward_policy_numpy(owns, opps)
                 occ = (owns.reshape(n_rows, 225) != 0) | (opps.reshape(n_rows, 225) != 0)
                 empty = ~occ
@@ -346,7 +382,13 @@ class TestPolicyGaugeAnalysis(unittest.TestCase):
                 tgt_lse = (raw_lse + X_l0 @ w_true + b_true).astype(np.float32)
 
                 ob, pb = pack_own_opp_boards(owns, opps)
-                packed = np.stack([ob, pb], axis=1)
+                ones_bits = np.packbits(
+                    np.concatenate([np.ones((n_rows, 225), dtype=np.uint8), np.zeros((n_rows, 7), dtype=np.uint8)], axis=1),
+                    axis=1,
+                    bitorder="big",
+                )
+                # Production 3-channel KataGo layout: [board_mask, own, opp]
+                packed = np.stack([ones_bits, ob, pb], axis=1)
                 np.savez(ds_dir / f"shard_{s_idx:04d}.npz", binaryInputNCHWPacked=packed, policyLseN=tgt_lse)
 
             # Test counterfactual CLI
@@ -382,8 +424,43 @@ class TestPolicyGaugeAnalysis(unittest.TestCase):
             )
             self.assertEqual(rc2, 0)
             rep = json.loads((fit_dir / "fit_gauge_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["dataset"]["split_mode"], "shard_grouped")
+            self.assertEqual(rep["dataset"]["label_teacher_weight_sha256"], model_t.sha256)
             self.assertGreaterEqual(rep["dataset"]["excluded_d4_matches"], 1)
             self.assertGreaterEqual(rep["dataset"]["skipped_invalid_rows"], 1)
+
+            # Teacher SHA mismatch must fail closed unless --allow-cross-teacher is passed
+            with self.assertRaises(ValueError):
+                cli_main(
+                    [
+                        "fit-gauge",
+                        "--student", str(w_student),
+                        "--teacher", str(w_student),
+                        "--dataset", str(ds_dir),
+                        "--oracle", str(oracle_path),
+                        "--max-samples", "500",
+                        "--output-dir", str(root / "fit_mismatch"),
+                    ]
+                )
+
+            # Small --max-samples <= --max-per-shard on >=2 shards must still stay shard_grouped
+            small_dir = root / "fit_small"
+            rc_small = cli_main(
+                [
+                    "fit-gauge",
+                    "--student", str(w_student),
+                    "--teacher", str(w_teacher),
+                    "--dataset", str(ds_dir),
+                    "--oracle", str(oracle_path),
+                    "--max-samples", "120",
+                    "--max-per-shard", "10000",
+                    "--output-dir", str(small_dir),
+                ]
+            )
+            self.assertEqual(rc_small, 0)
+            rep_small = json.loads((small_dir / "fit_gauge_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_small["dataset"]["split_mode"], "shard_grouped")
+            self.assertGreaterEqual(len(rep_small["dataset"]["shards_used"]), 2)
 
             # Linear l0 model should recover the exact planted linear relationship on val shard
             l0_res = rep["fitted_models"]["layer0_i8_div128"]
