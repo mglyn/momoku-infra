@@ -272,6 +272,8 @@ def _verify_reusable_dataset(
         legacy_zero_defaults: dict[str, Any] = {
             "mcts_td0_weight": 0.0,
             "ab_td0_weight": 0.0,
+            "ab_aux_val_weight": 0.0,
+            "ab_aux_pol_weight": 0.0,
         }
         mismatches: list[str] = []
         # Compare every semantic DatasetBuildConfig field (auto-covers ab_cp_temp, ab_bd_policy, ply bounds, etc.)

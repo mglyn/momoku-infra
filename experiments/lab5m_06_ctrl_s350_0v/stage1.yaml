@@ -1,0 +1,53 @@
+rundir: "${RUN_DIR}/mix9s"
+model_type: mix9s
+model_args:
+  dim_middle: 128
+  dim_feature: 64
+  dim_policy: 32
+  dim_value: 64
+  dim_dwconv: 32
+  input_type: basicns
+data_pipelines: {}
+dataset_type: gpu_katago_tensor
+train_datas:
+  - "${DATASETS_ROOT}/ds_lab5m_06_ctrl_s350_0v"
+dataset_args:
+  rules:
+    - freestyle
+  rule: freestyle
+  boardsizes: 15
+  apply_symmetry: true
+  value_td_level: 4
+val_datas:
+  - "${POOLS_ROOT}/vdata/vdata_mcts"
+  - "${POOLS_ROOT}/vdata/vdata_ab"
+val_dataset_type: batched_katago_numpy
+val_dataset_args:
+  rules:
+    - freestyle
+  rule: freestyle
+  boardsizes: 15
+  apply_symmetry: false
+  value_td_level: 4
+cuda_prefetch_batches: 0
+performance_level: 2
+num_worker: 0
+loss_type: KL+KL
+loss_args:
+  policy_reg_lambda: 0.001
+  value_policy_ratio: 2
+  value_direction_lambda: 0.0
+batch_size: 2048
+optim_type: adamw
+learning_rate: 0.001
+weight_decay: 1.0e-07
+clip_grad_norm: 1.0
+lr_scheduler_type: cosine
+iterations: 140000
+log_interval: 2000
+show_interval: 2000
+val_interval: 140000
+save_interval: 140000
+temp_save_interval: 140000
+ema_decay: 0.9999
+random_seed: 42

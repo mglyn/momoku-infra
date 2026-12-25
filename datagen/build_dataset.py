@@ -221,8 +221,8 @@ DEFAULT_NPZ_COMPRESS_LEVEL = 1
 _FINE_PLY_BAND_MAP: dict[str, tuple[int, int]] = {lbl: (lo, hi) for lbl, lo, hi in FINE_PLY_BANDS}
 
 VALID_TEACHER_MODES = ("paired_teacher", "pure_b24_npz", "evalraw_npz")
-VALID_TEACHER_SCOPES = ("both", "mcts", "ab")
-_TEACHER_SCOPE_TO_MASK = {"mcts": 1, "ab": 2, "both": 3}
+VALID_TEACHER_SCOPES = ("both", "mcts", "ab", "ab_aux")
+_TEACHER_SCOPE_TO_MASK = {"mcts": 1, "ab": 2, "both": 3, "ab_aux": 4}
 VALID_AB_BD_POLICIES = ("strict_empty", "include_fallback_e")
 VALID_AB_DRAW_CAP_POLICIES = ("keep", "drop_endgame", "drop_all")
 VALID_MCTS_PARITY_POLICIES = ("drop_invalid", "reject", "allow_legacy")
@@ -529,6 +529,8 @@ class DatasetBuildConfig:
     mcts_td0_weight: float = 0.0
     ab_val_kd_alpha: float | None = None
     ab_wm_kd_alpha: float | None = None
+    ab_aux_val_weight: float = 0.0
+    ab_aux_pol_weight: float = 0.0
     ab_td0_weight: float = 0.0
     ab_bestmove_policy_weight: float = 0.0
     ab_policy_temp: float = 1.0
@@ -998,6 +1000,8 @@ def validate_build_config(cfg: DatasetBuildConfig) -> None:
             )
     cfg.ab_val_kd_alpha = _strict_optional_real("ab_val_kd_alpha", cfg.ab_val_kd_alpha, lo=0.0, hi=1.0)
     cfg.ab_wm_kd_alpha = _strict_optional_real("ab_wm_kd_alpha", cfg.ab_wm_kd_alpha, lo=0.0, hi=1.0)
+    cfg.ab_aux_val_weight = _strict_real_value("ab_aux_val_weight", cfg.ab_aux_val_weight, lo=0.0, hi=1.0)
+    cfg.ab_aux_pol_weight = _strict_real_value("ab_aux_pol_weight", cfg.ab_aux_pol_weight, lo=0.0, hi=1.0)
     cfg.mcts_td0_weight = _strict_real_value("mcts_td0_weight", cfg.mcts_td0_weight, lo=0.0, hi=1.0)
     cfg.ab_td0_weight = _strict_real_value("ab_td0_weight", cfg.ab_td0_weight, lo=0.0, hi=1.0)
     cfg.ab_bestmove_policy_weight = _strict_real_value(
@@ -1118,6 +1122,23 @@ def validate_build_config(cfg: DatasetBuildConfig) -> None:
                     f"Teacher source {ts.name!r} (paired_teacher) missing teacher_dir: {ts.teacher_dir}"
                 )
             protected_dirs.append(ts.teacher_dir)
+
+    has_ab_aux_teacher = any(ts.target_scope == "ab_aux" for ts in cfg.teacher_sources)
+    uses_ab_aux = (cfg.ab_aux_val_weight > 0.0) or (cfg.ab_aux_pol_weight > 0.0)
+    if uses_ab_aux and not has_ab_aux_teacher:
+        raise ValueError(
+            "ab_aux_val_weight / ab_aux_pol_weight > 0 requires at least one teacher_source with target_scope='ab_aux'"
+        )
+    if has_ab_aux_teacher and not uses_ab_aux:
+        raise ValueError(
+            "teacher_source with target_scope='ab_aux' requires ab_aux_val_weight > 0 or ab_aux_pol_weight > 0 (refusing silent no-op)"
+        )
+    if uses_ab_aux and cfg.ab_rows == 0:
+        raise ValueError("ab_aux_val_weight / ab_aux_pol_weight > 0 requires ab_rows > 0")
+    if uses_ab_aux and not any(ts.target_scope in ("ab", "both") for ts in cfg.teacher_sources):
+        raise ValueError(
+            "ab_aux_val_weight / ab_aux_pol_weight > 0 requires at least one primary AB teacher_source (target_scope='ab' or 'both')"
+        )
 
     seen_mcts: set[str] = set()
     for ms in cfg.raw_mcts_sources:
@@ -1562,7 +1583,7 @@ def _compute_teacher_cache_fingerprint(cfg: DatasetBuildConfig) -> str:
 
 
 def _dedup_and_hash_one_teacher_bucket(bucket_path: Path) -> tuple[str, int, int, str]:
-    """Deduplicate a teacher bucket keeping exact first-occurrence order per scope bit (mcts=1, ab=2)."""
+    """Deduplicate a teacher bucket keeping exact first-occurrence order per scope bit (mcts=1, ab=2, ab_aux=4)."""
     arr = np.fromfile(bucket_path, dtype=TEA_DTYPE)
     n = len(arr)
     if n > 1:
@@ -1571,6 +1592,7 @@ def _dedup_and_hash_one_teacher_bucket(bucket_path: Path) -> tuple[str, int, int
         masks = arr["scope_mask"]
         seen_mcts: set[bytes] = set()
         seen_ab: set[bytes] = set()
+        seen_ab_aux: set[bytes] = set()
         keep_idx: list[int] = []
         keep_masks: list[int] = []
         step = BOARD_KEY_BYTES
@@ -1585,6 +1607,9 @@ def _dedup_and_hash_one_teacher_bucket(bucket_path: Path) -> tuple[str, int, int
             if (sm & 2) and k not in seen_ab:
                 seen_ab.add(k)
                 new_sm |= 2
+            if (sm & 4) and k not in seen_ab_aux:
+                seen_ab_aux.add(k)
+                new_sm |= 4
             if new_sm:
                 keep_idx.append(i)
                 keep_masks.append(new_sm)
@@ -2518,6 +2543,8 @@ def _count_bucket_teacher_hits(
     a_mid_av = [0] * cfg.num_buckets
     a_end_av = [0] * cfg.num_buckets
 
+    ab_aux_active = (cfg.ab_aux_val_weight > 0.0) or (cfg.ab_aux_pol_weight > 0.0)
+
     def _count_one_bucket(b: int) -> tuple[int, int, int, int, int]:
         tea_arr = np.fromfile(eff_tea_dir / f"tea_b{b:02d}.bin", dtype=TEA_DTYPE)
         tea_raw = np.ascontiguousarray(tea_arr["board"]).reshape(len(tea_arr), BOARD_KEY_BYTES).tobytes()
@@ -2525,6 +2552,7 @@ def _count_bucket_teacher_hits(
         step_b = BOARD_KEY_BYTES
         tea_set_mcts: set[bytes] = set()
         tea_set_ab: set[bytes] = set()
+        tea_set_ab_aux: set[bytes] = set()
         for i in range(len(tea_arr)):
             k = tea_raw[i * step_b : (i + 1) * step_b]
             sm = int(tea_masks[i])
@@ -2532,6 +2560,8 @@ def _count_bucket_teacher_hits(
                 tea_set_mcts.add(k)
             if sm & 2:
                 tea_set_ab.add(k)
+            if ab_aux_active and (sm & 4):
+                tea_set_ab_aux.add(k)
         del tea_arr, tea_raw, tea_masks
         mm = me = am = ae = 0
         if cfg.mcts_rows > 0:
@@ -2548,15 +2578,26 @@ def _count_bucket_teacher_hits(
         if cfg.ab_rows > 0:
             a_arr = np.fromfile(work_dir / f"raw_ab_b{b:02d}.bin", dtype=RAW_AB_DTYPE)
             a_raw = np.ascontiguousarray(a_arr["board"]).reshape(len(a_arr), BOARD_KEY_BYTES).tobytes()
-            hit = np.fromiter(
-                (a_raw[i * step_b : (i + 1) * step_b] in tea_set_ab for i in range(len(a_arr))),
-                dtype=bool,
-                count=len(a_arr),
-            )
+            if ab_aux_active:
+                hit = np.fromiter(
+                    (
+                        (a_raw[i * step_b : (i + 1) * step_b] in tea_set_ab)
+                        and (a_raw[i * step_b : (i + 1) * step_b] in tea_set_ab_aux)
+                        for i in range(len(a_arr))
+                    ),
+                    dtype=bool,
+                    count=len(a_arr),
+                )
+            else:
+                hit = np.fromiter(
+                    (a_raw[i * step_b : (i + 1) * step_b] in tea_set_ab for i in range(len(a_arr))),
+                    dtype=bool,
+                    count=len(a_arr),
+                )
             am = int((hit & (a_arr["ply"] < 55)).sum())
             ae = int((hit & (a_arr["ply"] >= 55)).sum())
             del a_arr, a_raw, hit
-        del tea_set_mcts, tea_set_ab
+        del tea_set_mcts, tea_set_ab, tea_set_ab_aux
         return b, mm, me, am, ae
 
     eff_w = min(max(1, int(workers)), cfg.num_buckets)
@@ -2629,10 +2670,13 @@ def _phase3_and_4_blend_and_write(
 
     ab_raw_wld_sum = np.zeros(3, dtype=np.float64)
     ab_tea_wld_sum = np.zeros(3, dtype=np.float64)
+    ab_pri_tea_wld_sum = np.zeros(3, dtype=np.float64)
+    ab_aux_tea_wld_sum = np.zeros(3, dtype=np.float64)
     ab_blend_wld_sum = np.zeros(3, dtype=np.float64)
     ab_raw_abs_v_sum = 0.0
     ab_blend_abs_v_sum = 0.0
     ab_blend_soft_draw = 0
+    ab_aux_active = (cfg.ab_aux_val_weight > 0.0) or (cfg.ab_aux_pol_weight > 0.0)
 
     stats = {
         "mcts_total_in": 0,
@@ -2642,6 +2686,8 @@ def _phase3_and_4_blend_and_write(
         "mcts_unique_boards": 0,
         "ab_total_in": 0,
         "ab_tea_hit": 0,
+        "ab_pri_tea_hit": 0,
+        "ab_aux_tea_hit": 0,
         "ab_mid_kept": 0,
         "ab_end_kept": 0,
         "ab_unique_boards": 0,
@@ -2657,6 +2703,7 @@ def _phase3_and_4_blend_and_write(
             tea_masks = tea_arr["scope_mask"]
             tea_map_mcts: dict[bytes, int] = {}
             tea_map_ab: dict[bytes, int] = {}
+            tea_map_ab_aux: dict[bytes, int] = {}
             for i in range(len(tea_arr)):
                 k = tea_raw[i * step_b : (i + 1) * step_b]
                 sm = int(tea_masks[i])
@@ -2664,6 +2711,8 @@ def _phase3_and_4_blend_and_write(
                     tea_map_mcts[k] = i
                 if (sm & 2) and k not in tea_map_ab:
                     tea_map_ab[k] = i
+                if ab_aux_active and (sm & 4) and k not in tea_map_ab_aux:
+                    tea_map_ab_aux[k] = i
             del tea_raw, tea_masks
             tea_wld = tea_arr["wld"]
             tea_pol = tea_arr["pol_u16"]
@@ -2802,7 +2851,18 @@ def _phase3_and_4_blend_and_write(
                     dtype=np.int32,
                     count=len(a_arr),
                 )
-                hit = t_idx >= 0
+                if ab_aux_active:
+                    t_aux_idx = np.fromiter(
+                        (tea_map_ab_aux.get(a_raw[i * step_b : (i + 1) * step_b], -1) for i in range(len(a_arr))),
+                        dtype=np.int32,
+                        count=len(a_arr),
+                    )
+                    stats["ab_pri_tea_hit"] += int((t_idx >= 0).sum())
+                    stats["ab_aux_tea_hit"] += int((t_aux_idx >= 0).sum())
+                    hit = (t_idx >= 0) & (t_aux_idx >= 0)
+                else:
+                    t_aux_idx = None
+                    hit = t_idx >= 0
                 stats["ab_tea_hit"] += int(hit.sum())
                 mid_idx = np.nonzero(hit & (a_arr["ply"] < 55))[0]
                 end_idx = np.nonzero(hit & (a_arr["ply"] >= 55))[0]
@@ -2816,7 +2876,21 @@ def _phase3_and_4_blend_and_write(
                     for cs in range(0, len(sel), 50000):
                         sl = sel[cs:cs + 50000]
                         ti = t_idx[sl]
-                        bw = tea_wld[ti]
+                        bw_pri = tea_wld[ti]
+                        bw = bw_pri
+                        pol = tea_pol[ti].astype(np.float32) * (1.0 / POL_SCALE)
+                        bw_aux = None
+                        if ab_aux_active:
+                            assert t_aux_idx is not None
+                            ti_aux = t_aux_idx[sl]
+                            bw_aux = tea_wld[ti_aux]
+                            if cfg.ab_aux_val_weight > 0.0:
+                                w_av = float(cfg.ab_aux_val_weight)
+                                bw = (1.0 - w_av) * bw_pri + w_av * bw_aux
+                            if cfg.ab_aux_pol_weight > 0.0:
+                                w_ap = float(cfg.ab_aux_pol_weight)
+                                pol_aux = tea_pol[ti_aux].astype(np.float32) * (1.0 / POL_SCALE)
+                                pol = (1.0 - w_ap) * pol + w_ap * pol_aux
                         aw = a_arr["wld"][sl]
                         ab_val_alpha = cfg.kd_alpha if cfg.ab_val_kd_alpha is None else cfg.ab_val_kd_alpha
                         wld = ab_val_alpha * bw + (1.0 - ab_val_alpha) * aw
@@ -2825,7 +2899,6 @@ def _phase3_and_4_blend_and_write(
                             ow = _OUTCOME_WLD_LUT[a_arr["outcome_code"][sl]]
                             wld = (1.0 - w_ab_td0) * wld + w_ab_td0 * ow
                         wld /= np.maximum(wld.sum(axis=1, keepdims=True), 1e-12)
-                        pol = tea_pol[ti].astype(np.float32) * (1.0 / POL_SCALE)
                         wmc = a_arr["win_mate_cell"][sl]
                         has_wm = wmc < HW
                         if np.any(has_wm):
@@ -2851,6 +2924,9 @@ def _phase3_and_4_blend_and_write(
                             bl_k = wld[keep].astype(np.float64, copy=False)
                             ab_raw_wld_sum += aw_k.sum(axis=0)
                             ab_tea_wld_sum += bw_k.sum(axis=0)
+                            if bw_aux is not None:
+                                ab_pri_tea_wld_sum += bw_pri[keep].astype(np.float64, copy=False).sum(axis=0)
+                                ab_aux_tea_wld_sum += bw_aux[keep].astype(np.float64, copy=False).sum(axis=0)
                             ab_blend_wld_sum += bl_k.sum(axis=0)
                             ab_raw_abs_v_sum += float(np.abs(aw_k[:, 0] - aw_k[:, 1]).sum())
                             bl_abs_v = np.abs(bl_k[:, 0] - bl_k[:, 1])
@@ -2869,9 +2945,9 @@ def _phase3_and_4_blend_and_write(
                                 ik = int(i_k)
                                 emitted_keys.add(a_raw[ik * step_b : (ik + 1) * step_b])
                     stats["ab_unique_boards"] += len(emitted_keys)
-                del a_arr, a_raw, t_idx
+                del a_arr, a_raw, t_idx, t_aux_idx
 
-            del tea_arr, tea_map_mcts, tea_map_ab, tea_wld, tea_pol
+            del tea_arr, tea_map_mcts, tea_map_ab, tea_map_ab_aux, tea_wld, tea_pol
             if not cfg.keep_temp:
                 if eff_tea_dir == work_dir:
                     (work_dir / f"tea_b{b:02d}.bin").unlink(missing_ok=True)
@@ -2985,6 +3061,8 @@ def _phase3_and_4_blend_and_write(
         "ab_stats": {
             "raw_in": stats["ab_total_in"],
             "teacher_hit": stats["ab_tea_hit"],
+            "primary_teacher_hit": stats["ab_pri_tea_hit"] if ab_aux_active else None,
+            "aux_teacher_hit": stats["ab_aux_tea_hit"] if ab_aux_active else None,
             "hit_rate": round(stats["ab_tea_hit"] / max(stats["ab_total_in"], 1), 5),
             "mid_kept": stats["ab_mid_kept"],
             "end_kept": stats["ab_end_kept"],
@@ -2993,6 +3071,8 @@ def _phase3_and_4_blend_and_write(
             "natural_dup_factor": round(ab_total_kept / max(stats["ab_unique_boards"], 1), 4),
             "raw_mean_wld": [round(float(x / ab_total_kept), 5) for x in ab_raw_wld_sum] if ab_total_kept > 0 else None,
             "teacher_mean_wld": [round(float(x / ab_total_kept), 5) for x in ab_tea_wld_sum] if ab_total_kept > 0 else None,
+            "primary_teacher_mean_wld": [round(float(x / ab_total_kept), 5) for x in ab_pri_tea_wld_sum] if (ab_aux_active and ab_total_kept > 0) else None,
+            "aux_teacher_mean_wld": [round(float(x / ab_total_kept), 5) for x in ab_aux_tea_wld_sum] if (ab_aux_active and ab_total_kept > 0) else None,
             "blended_mean_wld": [round(float(x / ab_total_kept), 5) for x in ab_blend_wld_sum] if ab_total_kept > 0 else None,
             "raw_mean_abs_v": round(ab_raw_abs_v_sum / ab_total_kept, 5) if ab_total_kept > 0 else None,
             "blended_mean_abs_v": round(ab_blend_abs_v_sum / ab_total_kept, 5) if ab_total_kept > 0 else None,
@@ -3848,6 +3928,8 @@ def load_build_config(path: str | Path) -> DatasetBuildConfig:
         mcts_td0_weight=_strict_real_value("mcts_td0_weight", raw.get("mcts_td0_weight", 0.0), lo=0.0, hi=1.0),
         ab_val_kd_alpha=_strict_optional_real("ab_val_kd_alpha", raw.get("ab_val_kd_alpha"), lo=0.0, hi=1.0),
         ab_wm_kd_alpha=_strict_optional_real("ab_wm_kd_alpha", raw.get("ab_wm_kd_alpha"), lo=0.0, hi=1.0),
+        ab_aux_val_weight=_strict_real_value("ab_aux_val_weight", raw.get("ab_aux_val_weight", 0.0), lo=0.0, hi=1.0),
+        ab_aux_pol_weight=_strict_real_value("ab_aux_pol_weight", raw.get("ab_aux_pol_weight", 0.0), lo=0.0, hi=1.0),
         ab_td0_weight=_strict_real_value("ab_td0_weight", raw.get("ab_td0_weight", 0.0), lo=0.0, hi=1.0),
         ab_bestmove_policy_weight=_strict_real_value(
             "ab_bestmove_policy_weight", raw.get("ab_bestmove_policy_weight", 0.0), lo=0.0, hi=1.0
@@ -3915,6 +3997,8 @@ def main(argv: list[str] | None = None) -> int:
     bp.add_argument("--mcts-td0-weight", type=float, default=None, help="Optional game-outcome (td0) WLD blend weight on MCTS rows (default: 0.0)")
     bp.add_argument("--ab-val-kd-alpha", type=float, default=None, help="Decoupled AB value KD alpha (default: inherit kd_alpha)")
     bp.add_argument("--ab-wm-kd-alpha", type=float, default=None, help="Decoupled AB winning-mate policy KD alpha (default: inherit kd_alpha)")
+    bp.add_argument("--ab-aux-val-weight", type=float, default=None, help="Nested auxiliary AB teacher (target_scope=ab_aux) weight on AB teacher value (default: 0.0)")
+    bp.add_argument("--ab-aux-pol-weight", type=float, default=None, help="Nested auxiliary AB teacher (target_scope=ab_aux) weight on AB teacher policy (default: 0.0)")
     bp.add_argument("--ab-td0-weight", type=float, default=None, help="Optional explicit game-outcome WLD blend weight on AB rows (default: 0.0)")
     bp.add_argument("--ab-bestmove-policy-weight", type=float, default=None, help="Soft policy weight for credible non-mate AB bestmove (0.0 disables)")
     bp.add_argument("--ab-policy-temp", type=float, default=None, help="AB policy target temperature scaling (default: 1.0)")
@@ -3968,6 +4052,10 @@ def main(argv: list[str] | None = None) -> int:
                 cfg.ab_val_kd_alpha = args.ab_val_kd_alpha
             if args.ab_wm_kd_alpha is not None:
                 cfg.ab_wm_kd_alpha = args.ab_wm_kd_alpha
+            if args.ab_aux_val_weight is not None:
+                cfg.ab_aux_val_weight = args.ab_aux_val_weight
+            if args.ab_aux_pol_weight is not None:
+                cfg.ab_aux_pol_weight = args.ab_aux_pol_weight
             if args.ab_td0_weight is not None:
                 cfg.ab_td0_weight = args.ab_td0_weight
             if args.ab_bestmove_policy_weight is not None:

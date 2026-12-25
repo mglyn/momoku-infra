@@ -1122,6 +1122,8 @@ def extract_manifest_provenance(m: Mapping[str, Any]) -> dict[str, Any]:
         "mcts_pol_late_temp": cfg_m.get("mcts_pol_late_temp"),
         "ab_val_kd_alpha": cfg_m.get("ab_val_kd_alpha"),
         "ab_wm_kd_alpha": cfg_m.get("ab_wm_kd_alpha"),
+        "ab_aux_val_weight": cfg_m.get("ab_aux_val_weight"),
+        "ab_aux_pol_weight": cfg_m.get("ab_aux_pol_weight"),
         "ab_bestmove_policy_weight": cfg_m.get("ab_bestmove_policy_weight"),
         "mcts_td0_weight": cfg_m.get("mcts_td0_weight"),
         "ab_td0_weight": cfg_m.get("ab_td0_weight"),
