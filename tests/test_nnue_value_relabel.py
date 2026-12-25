@@ -300,7 +300,7 @@ class TestNnueValueRelabel(unittest.TestCase):
                 plys = unp.sum(axis=(1, 2))
                 return np.concatenate([wld_even if p == 2 else wld_odd for p in plys], axis=0)
 
-            def _run_ok(out_d: Path, prefix: str = "rel", beta: float = 1.0):
+            def _run_ok(out_d: Path, prefix: str = "rel", beta: float = 1.0, overwrite: bool = True):
                 fake_uci = _ExactCoordFakeMomokuUci({mv_even: (700, 100, 200), mv_odd: (300, 300, 400)})
                 with mock.patch.object(vr.subprocess, "Popen", return_value=fake_uci):
                     return vr.relabel_dataset_values(
@@ -312,12 +312,20 @@ class TestNnueValueRelabel(unittest.TestCase):
                         evaluator=_eval,
                         engine_path=root / "fake_momoku",
                         crosscheck_samples=10,
-                        overwrite=True,
+                        overwrite=overwrite,
                     )
 
-            # 1. Build valid relabeled 2-shard dataset
-            mf1 = _run_ok(dst_dir, prefix="rel", beta=1.0)
+            # 0. R2-01 + R2-03: fresh directory MUST succeed with overwrite=False (ignoring .build.lock),
+            #    re-running without overwrite MUST fail; overlap & invalid beta MUST fail closed.
+            mf1 = _run_ok(dst_dir, prefix="rel", beta=1.0, overwrite=False)
             orig_bid = mf1["build_id"]
+            with self.assertRaisesRegex(FileExistsError, "already non-empty"):
+                _run_ok(dst_dir, prefix="rel", beta=1.0, overwrite=False)
+            with self.assertRaisesRegex(ValueError, "overlaps"):
+                _run_ok(src_dir, prefix="rel", beta=1.0, overwrite=True)
+            for bad_b in (0.0, -0.1, 1.1, float("nan"), True):
+                with self.assertRaises(ValueError):
+                    _run_ok(root / "ds_bad_beta", prefix="rel", beta=bad_b, overwrite=True)
 
             # 2. R1-02: unmanaged/foreign .npz MUST fail closed without modifying dst_dir;
             #    while changing shard_prefix on a clean managed dir cleanly removes old-prefix shards.
@@ -356,7 +364,14 @@ class TestNnueValueRelabel(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "cannot be reused by a non-relabel experiment"):
                 runner._verify_reusable_dataset(dst_dir, expected_cfg=None, verify_hashes=True, expected_value_relabel=None)
 
-            # 5. R1-09: Weight SHA-256 mismatch MUST fail reuse!
+            # 5. R1-09 + R2-03: Weight SHA-256 mismatch & beta mismatch MUST fail reuse!
+            with self.assertRaisesRegex(RuntimeError, "value_relabel.beta"):
+                runner._verify_reusable_dataset(
+                    dst_dir,
+                    expected_cfg=None,
+                    verify_hashes=False,
+                    expected_value_relabel={**exp_vr, "beta": 0.5},
+                )
             w_path.write_bytes(b"different-official-weight-v2")
             with self.assertRaisesRegex(RuntimeError, "weight_sha256"):
                 runner._verify_reusable_dataset(dst_dir, expected_cfg=None, verify_hashes=False, expected_value_relabel=exp_vr)
@@ -411,6 +426,48 @@ class TestNnueValueRelabel(unittest.TestCase):
                 {k: v for k, v in s_cand.items() if k != "train_datas"},
                 {k: v for k, v in s_base.items() if k != "train_datas"},
             )
+
+    def test_runner_value_relabel_checks_pinned_source_build_id_before_overwrite(self):
+        """R2-02: Stage 2 value_relabel must fail on pinned source_dataset_build_id mismatch BEFORE calling relabeler."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ds_root = root / "datasets"
+            src_dir = ds_root / "ds_lab5m_00_base"
+            _make_audited_source_dataset(src_dir, two_shards=True, build_id="20261224T103811Z_actual00")
+            # Minimal valid experiment spec dir pointing to a mismatched source_dataset_build_id.
+            exp_dir = root / "exp_r202"
+            exp_dir.mkdir(parents=True)
+            base_dir = ROOT / "experiments" / "lab5m_09_offval100"
+            for fn in ("dataset.yaml", "stage1.yaml", "stage2.yaml"):
+                (exp_dir / fn).write_text((base_dir / fn).read_text(encoding="utf-8"), encoding="utf-8")
+            spec_obj = bd.load_yaml_strict((base_dir / "experiment.yaml").read_text(encoding="utf-8"))
+            spec_obj["value_relabel"]["source_dataset_build_id"] = "20261224T103811Z_expected"
+            spec_p = exp_dir / "experiment.yaml"
+            import yaml
+            spec_p.write_text(yaml.safe_dump(spec_obj, sort_keys=False), encoding="utf-8")
+
+            with mock.patch.object(runner, "check_git_clean", return_value={"commit": "deadbeef", "dirty": False, "branch": "test"}), \
+                 mock.patch.object(runner, "_verify_reusable_dataset", return_value={"build_id": "20261224T103811Z_actual00"}) as m_ver, \
+                 mock.patch.object(runner, "_run_cmd") as m_cmd:
+                with self.assertRaisesRegex(RuntimeError, "pinned value_relabel.source_dataset_build_id"):
+                    runner.run_experiment(
+                        spec_path=spec_p,
+                        pools_root=root / "pools",
+                        datasets_root=ds_root,
+                        runs_root=root / "runs",
+                        assets_root=root / "assets",
+                        engine_path=None,
+                        python_bin=sys.executable,
+                        accelerate_bin=None,
+                        use_canhazgpu=False,
+                        stages=["build"],
+                        allow_dirty=True,
+                        reuse_dataset=False,
+                        momoku_samples=0,
+                        dry_run=False,
+                    )
+                m_ver.assert_called_once()
+                m_cmd.assert_not_called()
 
 
 if __name__ == "__main__":

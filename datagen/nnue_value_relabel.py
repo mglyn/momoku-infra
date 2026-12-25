@@ -39,6 +39,7 @@ if str(REPO_ROOT) not in sys.path:
 from datagen.build_dataset import (  # noqa: E402
     AUDIT_FILENAME,
     BOARD_SIZE,
+    BUILD_LOCK_FILENAME,
     DatasetAuditError,
     HW,
     MANIFEST_FILENAME,
@@ -313,7 +314,8 @@ def _preflight_dst_dir(dst_dir: Path, shard_prefix: str, overwrite: bool) -> Non
         raise ValueError(f"Destination path exists and is not a directory: {dst_dir}")
     all_npzs = sorted(p for p in dst_dir.rglob("*.npz") if p.is_file())
     if not overwrite:
-        if any(dst_dir.iterdir()):
+        non_lock = [p for p in dst_dir.iterdir() if p.name != BUILD_LOCK_FILENAME]
+        if non_lock:
             raise FileExistsError(f"Destination dataset directory already non-empty (pass --overwrite): {dst_dir}")
         return
     managed = set(_managed_top_level_shards(dst_dir, shard_prefix))

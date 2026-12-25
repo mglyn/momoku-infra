@@ -705,8 +705,16 @@ def run_experiment(
             env = dict(os.environ)
             env["PYTHONPATH"] = str(_REPO_ROOT)
             src_ds_dir = Path(str(value_relabel_resolved["source_dataset"])).resolve()
-            # Fail closed: source dataset MUST already be a clean, audited non-relabel dataset matching dataset.yaml.
-            _verify_reusable_dataset(src_ds_dir, expected_build_cfg_dict, verify_hashes=True, expected_value_relabel=None)
+            # Fail closed BEFORE launching relabeler --overwrite: source dataset MUST be audited & match any pinned build_id (R2-02).
+            src_ver = _verify_reusable_dataset(
+                src_ds_dir, expected_build_cfg_dict, verify_hashes=True, expected_value_relabel=None
+            )
+            pinned_src_bid = str(value_relabel_resolved.get("source_dataset_build_id") or "").strip()
+            if pinned_src_bid and str(src_ver.get("build_id") or "") != pinned_src_bid:
+                raise RuntimeError(
+                    f"Source dataset {src_ds_dir} build_id={src_ver.get('build_id')!r} != pinned "
+                    f"value_relabel.source_dataset_build_id={pinned_src_bid!r} (refusing to overwrite {dataset_dir})"
+                )
             rcmd = [
                 python_bin,
                 str(_REPO_ROOT / "datagen" / "nnue_value_relabel.py"),
