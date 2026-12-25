@@ -1,0 +1,28 @@
+schema_version: 1
+experiment_id: distill_15m_off_vp_lse
+dataset_mode: value_relabel
+hypothesis: >
+  Step 1b single-variable Default-parity test on top of distill_15m_off_vp (which already
+  achieved +2.08 +/- 22.78 Elo in True WB6 and -6.25 +/- 19.61 Elo in C1_ValuePrune, while
+  lagging -32.05 in Default and -37.67 in C2_PolicyLogit due to +2.24 opening / +1.57 mid-bal
+  raw policy logit gauge drift under shift-invariant KL + batch-mean policy_reg). Saves
+  OFFICIAL's exact per-position empty-cell logsumexp (`policyLseN`) during relabeling and
+  replaces batch-mean `policy_reg_lambda=0.001` with orthogonal per-position
+  `policy_lse_lambda=0.02` MSE(LSE_empty(z), LSE_OFF(x)), pinning every empty cell's raw logit
+  to OFFICIAL's exact gauge while preserving per-position sharpness encoding (`only_move` vs
+  flat) for Momoku PolicyLmr + PolicyPrune.
+dataset_config: dataset.yaml
+stage1_config: stage1.yaml
+stage2_config: stage2.yaml
+value_relabel:
+  diagnostic_only: true
+  source_dataset: "${DATASETS_ROOT}/ds_exp14b_clean15m_parity_abbm10"
+  source_dataset_build_id: "20261224T052222Z_c45c192e"
+  weight: "${ASSETS_ROOT}/mix9svqfreestyle_bsmix.bin.lz4"
+  beta: 1.0
+  policy_beta: 1.0
+  save_policy_lse: true
+  shard_prefix: distill_15m_off_vp_lse
+  eval_threads: 16
+  crosscheck_samples: 200
+pool_validations: []

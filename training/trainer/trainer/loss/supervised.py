@@ -134,6 +134,56 @@ def policy_reg_loss(policy, mask=None):
     return policy_mean.square()
 
 
+def _parse_policy_lse_args(extra_args):
+    raw_lam = extra_args.get("policy_lse_lambda", 0.0)
+    if isinstance(raw_lam, bool):
+        raise ValueError(f"policy_lse_lambda must be a real number, got bool {raw_lam!r}")
+    lse_lambda = float(raw_lam) if raw_lam is not None else 0.0
+    if not (math.isfinite(lse_lambda) and lse_lambda >= 0.0):
+        raise ValueError(f"policy_lse_lambda must be finite and >= 0, got {raw_lam!r}")
+    return lse_lambda
+
+
+def policy_lse_loss(policy, target_lse, board_input, board_mask=None, reduction="mean"):
+    """Per-position Policy raw-logit gauge anchor: MSE(logsumexp_{empty}(z), target_lse).
+
+    Orthogonal to shift-invariant KL(softmax(z) || p): preserves per-position sharpness
+    encoding while pinning raw policy logits to the teacher's exact additive gauge.
+    Excludes empty-board (ply 0) and non-finite rows without host-device syncs.
+    """
+    p = torch.flatten(policy, start_dim=1).float()  # [B, HW]
+    if board_input.ndim != 4 or board_input.shape[1] < 2:
+        raise ValueError(f"policy_lse_loss requires board_input (B, >=2, H, W), got {tuple(board_input.shape)}")
+    occ = (board_input[:, 0] != 0) | (board_input[:, 1] != 0)  # [B, H, W]
+    occ_flat = torch.flatten(occ, start_dim=1)  # [B, HW]
+    if occ_flat.shape != p.shape:
+        raise ValueError(
+            f"policy_lse_loss shape mismatch: policy={tuple(p.shape)} vs board={tuple(occ_flat.shape)}"
+        )
+    empty = ~occ_flat
+    if board_mask is not None:
+        bm_flat = torch.flatten(board_mask, start_dim=1) != 0
+        if bm_flat.shape != p.shape:
+            raise ValueError(f"policy_lse_loss board_mask shape {tuple(bm_flat.shape)} != {tuple(p.shape)}")
+        empty = empty & bm_flat
+
+    tgt = target_lse.reshape(-1).to(dtype=p.dtype, device=p.device)
+    if tgt.shape[0] != p.shape[0]:
+        raise ValueError(f"policy_lse_loss target_lse length {tgt.shape[0]} != batch size {p.shape[0]}")
+
+    has_stones = occ_flat.any(dim=1)
+    has_empty = empty.any(dim=1)
+    valid = has_stones & has_empty & torch.isfinite(tgt)
+    p_masked = torch.where(empty, p, torch.full_like(p, -1e9))
+    pred_lse = torch.logsumexp(p_masked, dim=1)
+    diff = torch.where(valid, pred_lse - tgt, torch.zeros_like(pred_lse))
+    sq = diff.square()
+    if reduction == "none":
+        return sq, valid
+    denom = valid.to(p.dtype).sum().clamp_min(1.0)
+    return sq.sum() / denom
+
+
 # ==================== Uncertainty losses ====================
 
 
@@ -684,6 +734,17 @@ def _compute_evaluation_terms(
         terms.append((reg_stat, False, float(policy_reg_lambda)))
         loss_dict["policy_reg"] = reg_stat
 
+    lse_lambda = _parse_policy_lse_args(extra_args)
+    if lse_lambda > 0.0 and kd_results is None and "policy_lse" in data:
+        lse_tgt = _selected(data["policy_lse"], mask)
+        b_in = _selected(data["board_input"], mask)
+        sq, valid = policy_lse_loss(policy, lse_tgt, b_in, board_mask=board_mask, reduction="none")
+        n_valid = int(valid.sum().item())
+        if n_valid > 0:
+            lse_stat = SumCount("global_batch", sq.sum(), n_valid)
+            terms.append((lse_stat, True, lse_lambda))
+            loss_dict["policy_lse_loss"] = lse_stat
+
     aux_losses = results.get("aux_losses")
     if aux_losses:
         for aux_name, aux_loss in aux_losses.items():
@@ -971,6 +1032,22 @@ def _compute_loss_terms(
         p_reg = policy_reg_loss(policy, mask=board_mask)
         terms.append((float(policy_reg_lambda) * p_reg, False))
         loss_dict["policy_reg"] = p_reg.detach()
+
+    # per-position policy LSE gauge anchor (target-dependent, orthogonal to softmax KL)
+    lse_lambda = _parse_policy_lse_args(extra_args)
+    if lse_lambda > 0.0 and kd_results is None:
+        if "policy_lse" not in data:
+            raise KeyError(
+                "policy_lse_lambda > 0 requires 'policy_lse' in training batch "
+                "(relabel dataset with --save-policy-lse / value_relabel.save_policy_lse: true)"
+            )
+        if "board_input" not in data:
+            raise KeyError("policy_lse_lambda > 0 requires 'board_input' in training batch")
+        p_lse = policy_lse_loss(
+            policy, data["policy_lse"], data["board_input"], board_mask=board_mask, reduction="mean"
+        )
+        terms.append((lse_lambda * p_lse, True))
+        loss_dict["policy_lse_loss"] = p_lse.detach()
 
     # ── aux losses ────────────────────────────────────────────
     _apply_aux_losses(

@@ -251,7 +251,38 @@ Zero-training diagnostic cleanly partitioning the `~100 Elo` gap between `P11_cl
 
 **Milestone Conclusions**:
 1. **End-to-End Training/VQ/Export Pipeline Consistent with `0 Elo` Parity in True `WB6`**: On the exact `15M` board set of `exp14b` with identical S1 `440k` / S2 `32k` training hyperparameters and zero dataset-blending knobs, `distill_15m_off_vp` reaches **`+2.08 ± 22.78 Elo`** (approx. 95% CI `[-20.70, +24.86]`, `153/197/150`, `Δd = -0.02`, `NPS +0.1%`) vs `OFFICIAL` in True `WB6` (`+127.5` indirect point-estimate shift over `exp14b`'s `-125.39`). This strongly argues against trainer, optimizer, S1/S2 schedule, VQ quantization, exporter, or 15M board-coverage defects being the primary cause of the historical `~100 Elo` WB6 deficit.
-2. **All-Time Default Clock Record (`-32.05 ± 18.42`) & Remaining Default-vs-WB6 Gap**: Default Clock improved by `+108.6` indirect points over `exp14b` (`-140.62 → -32.05`) and `+56.7` over `lab5m_09_offval100` (`-88.74 → -32.05`). The remaining `-32.05 ± 18.42` Default gap (vs `+2.08 ± 22.78` WB6) coincides with `-0.86 ply` depth (`27.47 vs 28.33`), `-4.2%` NPS, `raw_logit_near_mean_shift = +0.840`, and `81.44%` Policy Top-1 agreement — establishing a clean diagnostic baseline for both Default logit-gauge alignment and Stockfish-style Step 2 progression (`Momoku@09167aa` AB search rescoring / L2-SP anchor fine-tuning / architecture upgrades).
+2. **All-Time Default Clock Record (`-32.05 ± 18.42`) & Remaining Default-vs-WB6 Gap**: Default Clock improved by `+108.6` indirect points over `exp14b` (`-140.62 → -32.05`) and `+56.7` over `lab5m_09_offval100` (`-88.74 → -32.05`). The remaining `-32.05 ± 18.42` Default gap (vs `+2.08 ± 22.78` WB6) is dissected causally in §2.0i below.
+
+### 2.0i `Default` vs `WB6` `-32 Elo` Causal Dissection: Post-Hoc Calibration Falsification, 2×2 Engine-Switch Factorial, and Per-Position Policy-LSE Root Cause (2026-12-25)
+
+To isolate why `distill_15m_off_vp` (`f0949d9bf091caa4`) matched `OFFICIAL` in True `WB6` (`+2.08 ± 22.78`, `Δd = -0.02`, `NPS +0.1%`) yet lagged **`-32.05 ± 18.42`** (`Δd = -0.86`, `NPS -4.2%`) in `Default`, we ran two zero-retraining real-clock `20+0.2` (`500g` = `250` pairs on `stc_tune_256.json`, `momoku@b7e8cc5`, `seed=20261221`, all `verify-games: PASS`) diagnostics:
+
+**Part 1 — Post-Hoc Global Policy Calibration (`eval/model_checkup.py calibrate`, `non_policy_bytes_identical: true`)**:
+
+| Variant | Calibration Applied | Default `20+0.2` vs `OFFICIAL` | `W / D / L` | Pentanomial | All `Δd` | `ply[0,15)` `Δd` | `ply[50+)` `Δd` | `NPS` | `gsha` |
+|---|---|---:|---|---|---:|---:|---:|---:|---|
+| **`RAW`** (`f0949d9b`) | None (`near_mean +0.840`) | **`-32.05 ± 18.42`** | `77/300/123` | `[15,68,119,44,4]` | `-0.86` | **`-1.95`** | `-0.59` | `-4.2%` | `8ccab2f8f87e` |
+| **`B1_shift`** (`c91aa823`) | `scale=1.0, bias -0.840` (bit-exact softmax) | **`-30.65 ± 15.91`** | `54/348/98` | `[9,62,147,28,4]` | **`-0.05`** | **`-0.90`** | **`+0.27`** | **`-6.0%`** (`50+`: `-8.8%`) | `b4bfd96e6ada` |
+| **`B2_affine`** (`40cb64ac`) | `scale=1.065382, bias -1.070015` | **`-51.09 ± 16.46`** | `49/329/122` | `[11,83,125,30,1]` | `-0.36` | `-1.27` | `-0.18` | `-5.1%` | `5e1d57bfe1e2` |
+
+**Part 2 — Exact 2×2 Engine-Switch Factorial (`distill_15m_off_vp` `RAW` vs `OFFICIAL`, `NNUEPolicyWeight=52` active in all 4 cells)**:
+
+Audit of `momoku@origin/master` confirmed `WB6` already keeps `NNUEPolicyWeight=52` active and differs from `Default` in strictly two parameter groups: **Group A** (`PolicyLmrMax=500`, `PolicyPruneMaxDepth=16`, the only two search consumers of un-normalized raw policy logits `nnueLogits[i]`) and **Group B** (`RazorMaxDepth=14`, `FutilityMaxDepth=24`, `AspirationMinDepth=5`, `AspirationDeltaBase=9`, Value pruning/window):
+
+| Cell | Group A (`PolicyLmr + PolicyPrune`) | Group B (`Razor + Futility + Asp`) | Elo vs `OFFICIAL` (±95%) | `W / D / L` | Pentanomial | `Δd` | `NPS` | `gsha` |
+|---|---|---|---|---:|---|---|---:|---:|---|
+| **`WB6`** | OFF | OFF | **`+2.08 ± 22.78`** | `153/197/150` | `[23,48,103,55,21]` | `-0.02` | `+0.1%` | `a1dce5957778` |
+| **`C1_valprune`** | OFF | ON | **`-6.25 ± 19.61`** | `128/235/137` | `[13,57,118,50,12]` | `-0.14` | `-0.3%` | `f90d982869a9` |
+| **`C2_pollogit`** | ON | OFF | **`-37.67 ± 17.24`** | `71/304/125` | `[12,74,121,42,1]` | **`-0.95`** | **`-3.3%`** | `bcac68c8650e` |
+| **`Default`** | ON | ON | **`-32.05 ± 18.42`** | `77/300/123` | `[15,68,119,44,4]` | **`-0.86`** | **`-4.2%`** | `8ccab2f8f87e` |
+
+- **Main effects**: Group A (`PolicyLmr + PolicyPrune` reading absolute raw policy logits) accounts for **`-32.8 Elo`** (`-39.75` at B=OFF, `-25.80` at B=ON) and the entire depth (`-0.9 ply`) and NPS (`-3.3% to -4.2%`) gap; Group B (Value pruning/Aspiration) is **`-1.4 Elo`** (statistically zero).
+
+**Root Cause (Ply- & Sharpness-Conditioned `probe_raw_logits` on `oracle_bench_1600.jsonl`)**:
+- Shift-invariant `KL(softmax(z), p)` plus batch-wide `policy_reg_loss` (`policy_reg_lambda=0.001`) leaves each position's additive logit gauge $c(x)$ unconstrained. Across all 12 self-trained models, `ply<=12` `near_mean` drifted `+1.4 to +3.3` above `OFFICIAL` (`2.54`).
+- In `distill_15m_off_vp` (`RAW`), `near_mean` drifted **`+2.24` at `ply<=12`** (`4.78 vs 2.54`) and **`+1.57` at `mid |v|<0.2`** (`3.87 vs 2.30`), while `late31-55` was already near `0.00` (`only=F`: `9.12/8.26/7.69` vs `OFFICIAL 9.01/8.15/7.56`). Consequently, global `B1_shift (-0.84)` left opening logits `+1.40` too high while crushing `ply>=56` `top1` to `10.00` — below Momoku's `depth=2` hard `should_policy_prune` cutoff (`10.125`, `break;`).
+- Crucially, `OFFICIAL` encodes tactical sharpness in its per-position gauge (`late31-55 only=T`: `top1=13.47, near=2.58` vs `only=F`: `top1=9.01, near=3.24`), which explains why both engine-side relative-logit/`log_softmax` changes and naive constant-`near_mean` pinning regress.
+- **Clean Solution (`distill_15m_off_vp_lse`)**: Store `OFFICIAL`'s exact per-position empty-cell `LSE_OFF(x) = logsumexp_{empty}(z_OFF(x))` (`policyLseN`) during relabeling and add orthogonal per-position `policy_lse_lambda * MSE(LSE_empty(z), LSE_OFF(x))` in training — pinning every empty cell's raw logit $z(a) = \log\mathrm{softmax}(z)_a + \mathrm{LSE}(z)$ to `OFFICIAL`'s exact scale while preserving sharpness encoding 100%.
 
 ### 2.1 Two-Track 50,000-Node White-Box AB Ladder (2026-12-21)
 

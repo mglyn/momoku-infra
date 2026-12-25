@@ -153,10 +153,21 @@ def ensure_batch_eval_binary(engine_path: Path, cache_dir: Path) -> Path:
 class SubprocessBatchEvaluator:
     """Persistent binary stdin/stdout session against `nnue_batch_eval`."""
 
-    def __init__(self, eval_bin: Path, weight_path: Path, threads: int = 16, *, with_policy: bool = False):
-        self.with_policy = bool(with_policy)
+    def __init__(
+        self,
+        eval_bin: Path,
+        weight_path: Path,
+        threads: int = 16,
+        *,
+        with_policy: bool = False,
+        with_policy_lse: bool = False,
+    ):
+        self.with_policy_lse = bool(with_policy_lse)
+        self.with_policy = bool(with_policy) or self.with_policy_lse
         cmd = [str(eval_bin), "--weight", str(weight_path), "--threads", str(max(1, int(threads)))]
-        if self.with_policy:
+        if self.with_policy_lse:
+            cmd.append("--with-policy-lse")
+        elif self.with_policy:
             cmd.append("--with-policy")
         self.proc = subprocess.Popen(
             cmd,
@@ -165,19 +176,21 @@ class SubprocessBatchEvaluator:
             stderr=subprocess.PIPE,
         )
 
-    def __call__(self, packed_own_opp: np.ndarray) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    def __call__(self, packed_own_opp: np.ndarray) -> np.ndarray | tuple[np.ndarray, ...]:
         arr = np.ascontiguousarray(packed_own_opp, dtype=np.uint8)
         if arr.ndim != 3 or arr.shape[1:] != (2, PACKED_BYTES):
             raise ValueError(f"Expected (N, 2, {PACKED_BYTES}) uint8, got {arr.shape}")
         n = int(arr.shape[0])
         if n == 0:
             empty_w = np.zeros((0, 3), dtype=np.float32)
+            if self.with_policy_lse:
+                return empty_w, np.zeros((0, HW), dtype=np.float32), np.zeros((0,), dtype=np.float32)
             return (empty_w, np.zeros((0, HW), dtype=np.float32)) if self.with_policy else empty_w
         assert self.proc.stdin is not None and self.proc.stdout is not None
         self.proc.stdin.write(struct.pack("<I", n))
         self.proc.stdin.write(arr.tobytes())
         self.proc.stdin.flush()
-        stride = (3 + HW) if self.with_policy else 3
+        stride = (3 + HW + 1) if self.with_policy_lse else ((3 + HW) if self.with_policy else 3)
         need = n * stride * 4
         chunks: list[bytes] = []
         got = 0
@@ -189,6 +202,8 @@ class SubprocessBatchEvaluator:
             chunks.append(buf)
             got += len(buf)
         mat = np.frombuffer(b"".join(chunks), dtype=np.float32).reshape(n, stride)
+        if self.with_policy_lse:
+            return mat[:, :3].copy(), mat[:, 3 : 3 + HW].copy(), mat[:, 3 + HW].copy()
         if self.with_policy:
             return mat[:, :3].copy(), mat[:, 3:].copy()
         return mat.copy()
@@ -418,6 +433,7 @@ def relabel_dataset_values(
     weight_path: Path,
     beta: float,
     policy_beta: float = 0.0,
+    save_policy_lse: bool = False,
     shard_prefix: str,
     evaluator: Callable[[np.ndarray], Any],
     engine_path: Path | None,
@@ -432,6 +448,10 @@ def relabel_dataset_values(
     wp = Path(weight_path).resolve()
     beta_f, pol_beta_f = _validate_beta(beta, policy_beta=policy_beta)
     use_policy = pol_beta_f > 0.0
+    if not isinstance(save_policy_lse, bool):
+        raise ValueError(f"save_policy_lse must be bool, got {save_policy_lse!r}")
+    if save_policy_lse and not use_policy:
+        raise ValueError("save_policy_lse=True requires policy_beta > 0")
     if not shard_prefix or not re.fullmatch(r"[A-Za-z0-9._-]+", shard_prefix):
         raise ValueError(f"Invalid shard_prefix: {shard_prefix!r}")
     if crosscheck_samples < 1:
@@ -476,7 +496,7 @@ def relabel_dataset_values(
     require_parity = src_cfg.get("mcts_parity_policy") != "allow_legacy"
 
     build_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + hashlib.sha256(
-        f"{src_bid}:{wp}:{beta_f}:{pol_beta_f}:{time.time_ns()}".encode("utf-8")
+        f"{src_bid}:{wp}:{beta_f}:{pol_beta_f}:{save_policy_lse}:{time.time_ns()}".encode("utf-8")
     ).hexdigest()[:8]
 
     dst_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -491,6 +511,10 @@ def relabel_dataset_values(
         old_top1_sum = 0.0
         nnue_top1_sum = 0.0
         new_top1_sum = 0.0
+        lse_sum = 0.0
+        lse_sq_sum = 0.0
+        lse_min = float("inf")
+        lse_max = float("-inf")
         total_rows = 0
         new_shard_shas: dict[str, str] = {}
 
@@ -519,8 +543,15 @@ def relabel_dataset_values(
                 own_opp = bn[:, 1:3, :]
                 ev_out = evaluator(own_opp)
                 nnue_pol: np.ndarray | None = None
-                if use_policy:
-                    if not isinstance(ev_out, tuple) or len(ev_out) != 2:
+                nnue_lse: np.ndarray | None = None
+                if save_policy_lse:
+                    if not isinstance(ev_out, tuple) or len(ev_out) != 3:
+                        raise RuntimeError("save_policy_lse=True requires evaluator to return (wld, policy, policy_lse) 3-tuple")
+                    nnue_wld = np.asarray(ev_out[0], dtype=np.float32)
+                    nnue_pol = np.asarray(ev_out[1], dtype=np.float32)
+                    nnue_lse = np.asarray(ev_out[2], dtype=np.float32)
+                elif use_policy:
+                    if not isinstance(ev_out, tuple) or len(ev_out) not in (2, 3):
                         raise RuntimeError("policy_beta > 0 requires evaluator to return (wld, policy) tuple")
                     nnue_wld = np.asarray(ev_out[0], dtype=np.float32)
                     nnue_pol = np.asarray(ev_out[1], dtype=np.float32)
@@ -552,6 +583,22 @@ def relabel_dataset_values(
                     if np.any(pol_sums < 0.99) or np.any(pol_sums > 1.01):
                         raise RuntimeError(f"Evaluator policy row sum out of [0.99, 1.01] in {sp.name}")
                     nnue_pol /= pol_sums
+                    if save_policy_lse:
+                        assert nnue_lse is not None
+                        if nnue_lse.shape != (n,):
+                            raise RuntimeError(f"Evaluator returned policy_lse shape {nnue_lse.shape}, expected {(n,)}")
+                        if not np.all(np.isfinite(nnue_lse)):
+                            raise RuntimeError(f"Evaluator returned non-finite policy_lse in {sp.name}")
+                        if np.any((nnue_lse < -50.0) | (nnue_lse > 50.0)):
+                            raise RuntimeError(
+                                f"Evaluator returned out-of-range policy_lse [{float(nnue_lse.min()):.3f}, "
+                                f"{float(nnue_lse.max()):.3f}] in {sp.name}"
+                            )
+                        lse_f64 = nnue_lse.astype(np.float64)
+                        lse_sum += float(lse_f64.sum())
+                        lse_sq_sum += float(np.square(lse_f64).sum())
+                        lse_min = min(lse_min, float(lse_f64.min()))
+                        lse_max = max(lse_max, float(lse_f64.max()))
 
                 # Collect balanced even-ply and odd-ply samples across shards for UCI cross-check
                 if len(cc_even_b) < even_target or len(cc_odd_b) < odd_target:
@@ -621,14 +668,18 @@ def relabel_dataset_values(
 
                 out_name = f"{shard_prefix}_{idx:04d}.npz"
                 out_path = stage_dir / out_name
+                out_arrays: dict[str, np.ndarray] = {
+                    "binaryInputNCHWPacked": bn,
+                    "globalInputNC": gi,
+                    "globalTargetsNC": gt,
+                    "policyTargetsNCMove": pt,
+                }
+                if save_policy_lse:
+                    assert nnue_lse is not None
+                    out_arrays["policyLseN"] = np.ascontiguousarray(nnue_lse, dtype=np.float32)
                 _save_npz_fast(
                     out_path,
-                    {
-                        "binaryInputNCHWPacked": bn,
-                        "globalInputNC": gi,
-                        "globalTargetsNC": gt,
-                        "policyTargetsNCMove": pt,
-                    },
+                    out_arrays,
                     compress_level,
                 )
                 new_shard_shas[out_name] = sha256_file(out_path)
@@ -690,6 +741,7 @@ def relabel_dataset_values(
                 "weight_sha256": weight_sha,
                 "beta": beta_f,
                 "policy_beta": pol_beta_f,
+                "save_policy_lse": save_policy_lse,
                 "td_value_slots": list(TD_VALUE_SLOTS),
                 "old_mean_wld": old_mean_wld,
                 "nnue_mean_wld": nnue_mean_wld,
@@ -700,6 +752,13 @@ def relabel_dataset_values(
                 relabel_meta["old_mean_top1"] = round(float(old_top1_sum / total_rows), 5)
                 relabel_meta["nnue_mean_top1"] = round(float(nnue_top1_sum / total_rows), 5)
                 relabel_meta["new_mean_top1"] = round(float(new_top1_sum / total_rows), 5)
+            if save_policy_lse:
+                lse_mean = lse_sum / total_rows
+                lse_var = max(0.0, (lse_sq_sum / total_rows) - lse_mean * lse_mean)
+                relabel_meta["policy_lse_mean"] = round(float(lse_mean), 5)
+                relabel_meta["policy_lse_std"] = round(float(math.sqrt(lse_var)), 5)
+                relabel_meta["policy_lse_min"] = round(float(lse_min), 5)
+                relabel_meta["policy_lse_max"] = round(float(lse_max), 5)
 
             audit_payload["build_id"] = build_id
             audit_payload["value_relabel"] = relabel_meta
@@ -762,6 +821,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--weight", required=True)
     ap.add_argument("--beta", type=float, default=1.0)
     ap.add_argument("--policy-beta", type=float, default=0.0)
+    ap.add_argument("--save-policy-lse", action="store_true")
     ap.add_argument("--shard-prefix", required=True)
     ap.add_argument("--engine", required=True, help="Momoku binary for mandatory UCI eval (+ policy) cross-check (& auto-building evaluator)")
     ap.add_argument("--eval-bin", default="", help="Optional precompiled nnue_batch_eval binary")
@@ -772,13 +832,21 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     _, pol_beta_f = _validate_beta(args.beta, policy_beta=args.policy_beta)
+    if args.save_policy_lse and pol_beta_f <= 0.0:
+        raise ValueError("--save-policy-lse requires --policy-beta > 0")
     engine_p = Path(args.engine).resolve()
     if args.eval_bin:
         eval_bin = Path(args.eval_bin).resolve()
     else:
         eval_bin = ensure_batch_eval_binary(engine_p, Path(args.dst_dataset).resolve().parent / ".cache_nnue_batch_eval")
 
-    ev = SubprocessBatchEvaluator(eval_bin, Path(args.weight).resolve(), threads=args.threads, with_policy=(pol_beta_f > 0.0))
+    ev = SubprocessBatchEvaluator(
+        eval_bin,
+        Path(args.weight).resolve(),
+        threads=args.threads,
+        with_policy=(pol_beta_f > 0.0),
+        with_policy_lse=bool(args.save_policy_lse),
+    )
     try:
         mf = relabel_dataset_values(
             src_dataset=Path(args.src_dataset),
@@ -786,6 +854,7 @@ def main(argv: list[str] | None = None) -> int:
             weight_path=Path(args.weight),
             beta=args.beta,
             policy_beta=pol_beta_f,
+            save_policy_lse=bool(args.save_policy_lse),
             shard_prefix=args.shard_prefix,
             evaluator=ev,
             engine_path=engine_p,

@@ -804,6 +804,19 @@ def run_oracle_xray(
     raw_logit_stats = (
         run_raw_logit_probe(raw_logit_probe, weight_path, rows) if raw_logit_probe is not None else None
     )
+    raw_logits_by_ply: dict[str, dict[str, Any]] | None = None
+    if raw_logit_probe is not None:
+        raw_logits_by_ply = {}
+        for bname, lo, hi in (
+            ("0-12", 0, 12),
+            ("13-24", 13, 24),
+            ("25-36", 25, 36),
+            ("37-55", 37, 55),
+            ("56+", 56, 999),
+        ):
+            brows = [r for r in rows if lo <= len(r["moves"]) <= hi]
+            if brows:
+                raw_logits_by_ply[bname] = run_raw_logit_probe(raw_logit_probe, weight_path, brows)
 
     oracle_block: dict[str, Any] = {
         "oracle_path": str(oracle_path),
@@ -819,6 +832,7 @@ def run_oracle_xray(
         "ply_bands": ply_bands,
         "diagnostic_slices": diagnostic_slices,
         "raw_logits": raw_logit_stats,
+        "raw_logits_by_ply": raw_logits_by_ply,
     }
     if return_top1_moves:
         return oracle_block, model_top1_moves
@@ -868,6 +882,17 @@ def compute_calibration_vs_reference(
             "bias_shift": round(aff_bias, 6),
         }
 
+    c_raw_ply = cand_profile["oracle"].get("raw_logits_by_ply") or {}
+    r_raw_ply = ref_profile["oracle"].get("raw_logits_by_ply") or {}
+    shift_by_ply: dict[str, float] = {}
+    for bname, c_b in c_raw_ply.items():
+        r_b = r_raw_ply.get(bname)
+        if isinstance(c_b, dict) and isinstance(r_b, dict) and "near_mean" in c_b and "near_mean" in r_b:
+            shift_by_ply[bname] = round(float(c_b["near_mean"]) - float(r_b["near_mean"]), 4)
+    ply_slope_drift: float | None = None
+    if "0-12" in shift_by_ply and "56+" in shift_by_ply:
+        ply_slope_drift = round(shift_by_ply["56+"] - shift_by_ply["0-12"], 4)
+
     agree = None
     if cand_top1_moves is not None and ref_top1_moves is not None and len(cand_top1_moves) == len(ref_top1_moves):
         if len(cand_top1_moves) > 0:
@@ -896,6 +921,16 @@ def compute_calibration_vs_reference(
             f"raw_logit_scale_drift: cand/ref gap1_5 ratio={gap15_ratio:.2f}x "
             f"(distorts Policy-LMR slope and policy-vs-history ordering ratio)"
         )
+    if shift_by_ply:
+        max_band_abs = max(abs(v) for v in shift_by_ply.values())
+        if max_band_abs > 0.50 or (ply_slope_drift is not None and abs(ply_slope_drift) > 0.75):
+            warnings.append(
+                f"raw_logit_ply_gauge_drift: near_mean shift by ply={shift_by_ply} "
+                f"(slope_drift={ply_slope_drift:+.3f}; global bias shift cannot fix per-ply drift, "
+                f"pin per-position policy_lse during training)"
+                if ply_slope_drift is not None
+                else f"raw_logit_ply_gauge_drift: near_mean shift by ply={shift_by_ply}"
+            )
 
     return {
         "ref_label": ref_profile.get("label", ref_profile["weight"]["name"]),
@@ -904,6 +939,8 @@ def compute_calibration_vs_reference(
         "cp_p90_ratio": round(cp_p90_ratio, 4) if cp_p90_ratio is not None else None,
         "recommended_nnue_value_scale": rec_val_scale,
         "raw_logit_near_mean_shift": logit_shift,
+        "raw_logit_near_mean_shift_by_ply": shift_by_ply or None,
+        "raw_logit_ply_slope_drift": ply_slope_drift,
         "raw_logit_gap1_5_ratio": gap15_ratio,
         "recommended_policy_lmr_bias": rec_lmr_bias,
         "recommended_policy_affine": rec_policy_affine,

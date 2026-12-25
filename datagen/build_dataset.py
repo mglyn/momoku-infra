@@ -3230,6 +3230,16 @@ def audit_dataset_from_disk(
                 gt_raw = z["globalTargetsNC"]
                 pt_raw = z["policyTargetsNCMove"]
                 validate_npz_shard_schema(bn_raw, gi_raw, gt_raw, pt_raw, rel_name)
+                if "policyLseN" in z.files:
+                    lse_raw = z["policyLseN"]
+                    if lse_raw.ndim != 1 or int(lse_raw.shape[0]) != int(bn_raw.shape[0]):
+                        raise ValueError(
+                            f"policyLseN shape {lse_raw.shape} != ({int(bn_raw.shape[0])},) in {rel_name}"
+                        )
+                    if not np.issubdtype(lse_raw.dtype, np.floating):
+                        raise ValueError(f"policyLseN dtype {lse_raw.dtype} is not floating in {rel_name}")
+                    if not np.all(np.isfinite(lse_raw)):
+                        raise ValueError(f"policyLseN contains non-finite values in {rel_name}")
                 bn = bn_raw[:, :3, :].astype(np.uint8, copy=False)
                 gi = gi_raw[:, 0].astype(np.int8, copy=False)
                 gt_all = gt_raw.astype(np.float32, copy=False)
