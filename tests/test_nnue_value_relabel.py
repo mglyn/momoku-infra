@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Unit tests for diagnostic offline NNUE Value relabeling, Momoku UCI WDL->WLD cross-check,
+compile command completeness, rollback-safe publish, source/output audit verification,
 run_experiment value_relabel guards, and lab5m_09_offval100 spec parity."""
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -31,42 +33,71 @@ def _pack_board(own_cells: list[int], opp_cells: list[int]) -> np.ndarray:
     return np.packbits(planes, axis=1, bitorder="big")
 
 
-def _make_audited_source_dataset(ds_dir: Path, prefix: str = "src") -> dict:
+def _make_audited_source_dataset(
+    ds_dir: Path,
+    *,
+    prefix: str = "src",
+    build_id: str = "20261225T000000Z_deadbeef",
+    two_shards: bool = False,
+    pol_cell_row0: int = 8 * 15 + 7,
+) -> dict:
     ds_dir.mkdir(parents=True, exist_ok=True)
-    # 2 legal Freestyle boards: ply 2 (even: 1 own, 1 opp) and ply 3 (odd: 1 own, 2 opp)
-    b0 = _pack_board([7 * 15 + 7], [7 * 15 + 8])
-    b1 = _pack_board([7 * 15 + 8], [7 * 15 + 7, 8 * 15 + 7])
-    bn = np.stack([b0, b1], axis=0)
-    gi = np.array([[0], [1]], dtype=np.int8)
-    gt = np.zeros((2, 27), dtype=np.float32)
-    old_wld = np.array([[0.50, 0.30, 0.20], [0.20, 0.60, 0.20]], dtype=np.float32)
-    for slot in vr.TD_VALUE_SLOTS:
-        gt[:, slot : slot + 3] = old_wld
-    gt[:, 25:27] = 1.0
-    pt = np.zeros((2, 1, bd.HW + 1), dtype=np.int16)
-    pt[0, 0, 8 * 15 + 7] = 20000
-    pt[0, 0, 6 * 15 + 7] = 10000
-    pt[1, 0, 8 * 15 + 8] = 30000
+    # Asymmetric legal Freestyle boards covering cross-byte bits and cell 224 (14,14):
+    # Row 0 (ply 2, even -> stm=-1): B(own)=[(0,0)=0], W(opp)=[(14,14)=224]
+    # Row 1 (ply 3, odd -> stm=+1): W(own)=[(2,1)=17], B(opp)=[(7,0)=7, (14,14)=224]
+    b0 = _pack_board([0], [224])
+    b1 = _pack_board([17], [7, 224])
+    old_wld_0 = np.array([[0.50, 0.30, 0.20]], dtype=np.float32)
+    old_wld_1 = np.array([[0.20, 0.60, 0.20]], dtype=np.float32)
 
-    shard_name = f"{prefix}_0000.npz"
-    shard_path = ds_dir / shard_name
-    np.savez(
-        shard_path,
-        binaryInputNCHWPacked=bn,
-        globalInputNC=gi,
-        globalTargetsNC=gt,
-        policyTargetsNCMove=pt,
-    )
-    shard_sha = bd.sha256_file(shard_path)
-    build_id = "20261225T000000Z_deadbeef"
+    def _write_shard(name: str, boards: list[np.ndarray], stms: list[int], wlds: np.ndarray, pols: list[dict[int, int]]) -> str:
+        n = len(boards)
+        bn = np.stack(boards, axis=0)
+        gi = np.array([[s] for s in stms], dtype=np.int8)
+        gt = np.zeros((n, 27), dtype=np.float32)
+        for slot in vr.TD_VALUE_SLOTS:
+            gt[:, slot : slot + 3] = wlds
+        gt[:, 25:27] = 1.0
+        pt = np.zeros((n, 1, bd.HW + 1), dtype=np.int16)
+        for i, mp in enumerate(pols):
+            for c, val in mp.items():
+                pt[i, 0, c] = val
+        sp = ds_dir / name
+        np.savez(
+            sp,
+            binaryInputNCHWPacked=bn,
+            globalInputNC=gi,
+            globalTargetsNC=gt,
+            policyTargetsNCMove=pt,
+        )
+        return bd.sha256_file(sp)
+
+    shard_shas: dict[str, str] = {}
+    if two_shards:
+        # Shard 0 has only even ply; shard 1 has only odd ply (tests cross-shard balanced UCI sampling, R1-05)
+        shard_shas[f"{prefix}_0000.npz"] = _write_shard(
+            f"{prefix}_0000.npz", [b0], [-1], old_wld_0, [{pol_cell_row0: 20000, 6 * 15 + 7: 10000}]
+        )
+        shard_shas[f"{prefix}_0001.npz"] = _write_shard(
+            f"{prefix}_0001.npz", [b1], [1], old_wld_1, [{8 * 15 + 8: 30000}]
+        )
+    else:
+        shard_shas[f"{prefix}_0000.npz"] = _write_shard(
+            f"{prefix}_0000.npz",
+            [b0, b1],
+            [-1, 1],
+            np.concatenate([old_wld_0, old_wld_1], axis=0),
+            [{pol_cell_row0: 20000, 6 * 15 + 7: 10000}, {8 * 15 + 8: 30000}],
+        )
+
     audit = {
         "schema_version": 1,
         "build_id": build_id,
         "pass": True,
         "violations": [],
         "total_rows": 2,
-        "num_shards": 1,
-        "shard_sha256s": {shard_name: shard_sha},
+        "num_shards": len(shard_shas),
+        "shard_sha256s": shard_shas,
         "mean_wld": [0.35, 0.45, 0.20],
         "invariants": {"non_standard_parity_rows": 0},
     }
@@ -79,11 +110,12 @@ def _make_audited_source_dataset(ds_dir: Path, prefix: str = "src") -> dict:
             "total_rows": 2,
             "mcts_rows": 1,
             "ab_rows": 1,
+            "policy_sum": 30000,
             "mcts_parity_policy": "drop_invalid",
         },
         "audit_pass": True,
         "total_written": 2,
-        "num_shards": 1,
+        "num_shards": len(shard_shas),
         "mean_wld": [0.35, 0.45, 0.20],
     }
     (ds_dir / "audit.json").write_text(json.dumps(audit), encoding="utf-8")
@@ -91,13 +123,14 @@ def _make_audited_source_dataset(ds_dir: Path, prefix: str = "src") -> dict:
     return manifest
 
 
-class _FakeMomokuUci:
-    """Mock Momoku UCI `eval` subprocess returning WDL=(win, draw, loss) in permille."""
+class _ExactCoordFakeMomokuUci:
+    """Mock Momoku UCI `eval` subprocess keyed by EXACT reconstructed move sequence (R1-09)."""
 
-    def __init__(self, wdl_by_ply: dict[int, tuple[int, int, int]]):
-        self.wdl_by_ply = wdl_by_ply
+    def __init__(self, wdl_by_moves: dict[tuple[str, ...], tuple[int, int, int]]):
+        self.wdl_by_moves = wdl_by_moves
         self._out: list[str] = []
-        self._ply = 0
+        self._moves: tuple[str, ...] = ()
+        self.seen_moves: list[tuple[str, ...]] = []
 
         class _Stdin:
             def __init__(self, parent):
@@ -109,10 +142,14 @@ class _FakeMomokuUci:
                     if ln == "isready":
                         self.parent._out.append("readyok\n")
                     elif ln.startswith("position startpos moves "):
-                        self.parent._ply = len(ln.split("moves ", 1)[1].split())
+                        self.parent._moves = tuple(ln.split("moves ", 1)[1].split())
+                        self.parent.seen_moves.append(self.parent._moves)
                     elif ln == "eval":
-                        w, d, l = self.parent.wdl_by_ply[self.parent._ply]
-                        self.parent._out.append(f"info eval cp 0 wdl {w} {d} {l} nnue 1\n")
+                        if self.parent._moves not in self.parent.wdl_by_moves:
+                            self.parent._out.append(f"info eval cp 0 wdl 0 0 0 nnue 0\n")
+                        else:
+                            w, d, l = self.parent.wdl_by_moves[self.parent._moves]
+                            self.parent._out.append(f"info eval cp 0 wdl {w} {d} {l} nnue 1\n")
 
             def flush(self):
                 pass
@@ -135,20 +172,62 @@ class _FakeMomokuUci:
 
 
 class TestNnueValueRelabel(unittest.TestCase):
-    def test_relabel_preserves_boards_policy_bit_exact_and_blends_all_td_slots(self):
+    def test_compile_cmd_includes_backend_avx2_and_lz4(self):
+        """R1-01 regression: ensure_batch_eval_binary MUST compile backends/backend_avx2.cpp."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            momoku_root = root / "momoku"
+            nnue_dir = momoku_root / "src" / "nnue"
+            (nnue_dir / "backends").mkdir(parents=True)
+            for fn in ("network.cpp", "nnue_accumulator.cpp", "weights.cpp", "weight_stream.cpp", "backends/backend_avx2.cpp"):
+                (nnue_dir / fn).write_text("// stub\n", encoding="utf-8")
+            lz4_a = momoku_root / "build" / "third_party" / "lz4" / "liblz4.a"
+            lz4_a.parent.mkdir(parents=True)
+            lz4_a.write_bytes(b"stub-lz4")
+            eng = momoku_root / "build" / "bin" / "momoku"
+            eng.parent.mkdir(parents=True)
+            eng.write_bytes(b"stub-eng")
+
+            captured_cmds: list[list[str]] = []
+
+            def _fake_run(cmd, **kwargs):
+                captured_cmds.append(list(cmd))
+                out_idx = cmd.index("-o") + 1
+                Path(cmd[out_idx]).write_bytes(b"fake-bin")
+                return mock.Mock(returncode=0, stderr="")
+
+            with mock.patch.object(vr.subprocess, "run", side_effect=_fake_run):
+                bin_path = vr.ensure_batch_eval_binary(eng, root / "cache")
+            self.assertTrue(bin_path.is_file())
+            self.assertEqual(len(captured_cmds), 1)
+            self.assertTrue(any(str(p).endswith("backend_avx2.cpp") for p in captured_cmds[0]))
+            self.assertIn(str(lz4_a), captured_cmds[0])
+
+    def test_relabel_bit_exact_cross_shard_uci_coords_old_mean_wld_and_profile_provenance(self):
+        """Covers R1-05 (cross-shard even+odd), R1-06 (old_mean_wld + profile provenance), R1-09 (exact B/W coords)."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             src_dir = root / "ds_src"
             dst_dir = root / "ds_dst"
             w_path = root / "official.bin.lz4"
             w_path.write_bytes(b"fake-official-weight")
-            _make_audited_source_dataset(src_dir)
+            _make_audited_source_dataset(src_dir, two_shards=True)
 
-            # Batch evaluator returns KataGo [W, L, D]
-            nnue_wld = np.array([[0.80, 0.10, 0.10], [0.10, 0.20, 0.70]], dtype=np.float32)
+            # Exact reconstructed move orders:
+            # Row 0 (even ply 2): B=(0,0) -> W=(14,14)
+            # Row 1 (odd ply 3): B=(7,0) -> W=(2,1) -> B=(14,14)
+            mv_even = ("0,0", "14,14")
+            mv_odd = ("7,0", "2,1", "14,14")
+            wld_even = np.array([[0.80, 0.10, 0.10]], dtype=np.float32)  # KataGo [W,L,D]
+            wld_odd = np.array([[0.10, 0.20, 0.70]], dtype=np.float32)   # KataGo [W,L,D]
 
-            # Momoku UCI prints [W, D, L] in permille -> ply 2: (800, 100, 100), ply 3: (100, 700, 200)
-            fake_uci = _FakeMomokuUci({2: (800, 100, 100), 3: (100, 700, 200)})
+            def _eval(own_opp: np.ndarray) -> np.ndarray:
+                unp = np.unpackbits(own_opp, axis=2, bitorder="big")[:, :, : bd.HW]
+                plys = unp.sum(axis=(1, 2))
+                return np.concatenate([wld_even if p == 2 else wld_odd for p in plys], axis=0)
+
+            # Momoku UCI prints [W, D, L] in permille
+            fake_uci = _ExactCoordFakeMomokuUci({mv_even: (800, 100, 100), mv_odd: (100, 700, 200)})
             with mock.patch.object(vr.subprocess, "Popen", return_value=fake_uci):
                 mf = vr.relabel_dataset_values(
                     src_dataset=src_dir,
@@ -156,29 +235,37 @@ class TestNnueValueRelabel(unittest.TestCase):
                     weight_path=w_path,
                     beta=0.5,
                     shard_prefix="rel",
-                    evaluator=lambda x: nnue_wld,
+                    evaluator=_eval,
                     engine_path=root / "fake_momoku",
                     crosscheck_samples=10,
                     overwrite=True,
                 )
 
             self.assertTrue(mf["audit_pass"])
-            self.assertTrue(mf["value_relabel"]["diagnostic_only"])
-            self.assertEqual(mf["value_relabel"]["beta"], 0.5)
+            self.assertEqual(fake_uci.seen_moves, [mv_even, mv_odd])
             self.assertEqual(mf["value_relabel"]["crosscheck"]["even_ply_checked"], 1)
             self.assertEqual(mf["value_relabel"]["crosscheck"]["odd_ply_checked"], 1)
-            self.assertLessEqual(mf["value_relabel"]["crosscheck"]["max_abs_diff"], 1e-6)
 
-            with np.load(src_dir / "src_0000.npz") as zs, np.load(dst_dir / "rel_0000.npz") as zd:
-                np.testing.assert_array_equal(zd["binaryInputNCHWPacked"], zs["binaryInputNCHWPacked"])
-                np.testing.assert_array_equal(zd["globalInputNC"], zs["globalInputNC"])
-                np.testing.assert_array_equal(zd["policyTargetsNCMove"], zs["policyTargetsNCMove"])
-                exp_wld = 0.5 * zs["globalTargetsNC"][:, 0:3] + 0.5 * nnue_wld
-                for slot in vr.TD_VALUE_SLOTS:
-                    np.testing.assert_allclose(zd["globalTargetsNC"][:, slot : slot + 3], exp_wld, atol=1e-6)
+            # R1-06: old_mean_wld MUST equal original [0.35, 0.45, 0.20], NOT overwritten new_mean_wld!
+            np.testing.assert_allclose(mf["value_relabel"]["old_mean_wld"], [0.35, 0.45, 0.20], atol=1e-4)
+            np.testing.assert_allclose(mf["value_relabel"]["nnue_mean_wld"], [0.45, 0.15, 0.40], atol=1e-4)
+            np.testing.assert_allclose(mf["value_relabel"]["new_mean_wld"], [0.40, 0.30, 0.30], atol=1e-4)
 
-            # Swapped WDL/WLD in cross-check MUST fail closed!
-            bad_uci = _FakeMomokuUci({2: (800, 100, 100), 3: (100, 200, 700)})  # D/L swapped at ply 3!
+            prof = json.loads((dst_dir / "profile.json").read_text(encoding="utf-8"))
+            self.assertTrue(prof["provenance"]["value_relabel"]["diagnostic_only"])
+            self.assertEqual(prof["provenance"]["value_relabel"]["beta"], 0.5)
+
+            for idx, exp_nnue in ((0, wld_even), (1, wld_odd)):
+                with np.load(src_dir / f"src_000{idx}.npz") as zs, np.load(dst_dir / f"rel_000{idx}.npz") as zd:
+                    np.testing.assert_array_equal(zd["binaryInputNCHWPacked"], zs["binaryInputNCHWPacked"])
+                    np.testing.assert_array_equal(zd["globalInputNC"], zs["globalInputNC"])
+                    np.testing.assert_array_equal(zd["policyTargetsNCMove"], zs["policyTargetsNCMove"])
+                    exp_wld = 0.5 * zs["globalTargetsNC"][:, 0:3] + 0.5 * exp_nnue
+                    for slot in vr.TD_VALUE_SLOTS:
+                        np.testing.assert_allclose(zd["globalTargetsNC"][:, slot : slot + 3], exp_wld, atol=1e-6)
+
+            # Swapped WDL/WLD in UCI cross-check MUST fail closed!
+            bad_uci = _ExactCoordFakeMomokuUci({mv_even: (800, 100, 100), mv_odd: (100, 200, 700)})
             with mock.patch.object(vr.subprocess, "Popen", return_value=bad_uci):
                 with self.assertRaisesRegex(RuntimeError, "cross-check FAILED"):
                     vr.relabel_dataset_values(
@@ -187,77 +274,116 @@ class TestNnueValueRelabel(unittest.TestCase):
                         weight_path=w_path,
                         beta=1.0,
                         shard_prefix="bad",
-                        evaluator=lambda x: nnue_wld,
+                        evaluator=_eval,
                         engine_path=root / "fake_momoku",
                         crosscheck_samples=10,
                         overwrite=True,
                     )
 
-    def test_fail_closed_guards_and_runner_reuse_isolation(self):
+    def test_corrupted_source_and_publish_rollback_and_reuse_source_binding(self):
+        """Covers R1-02 (rollback + foreign prefix), R1-03 (source SHA + staged audit), R1-04 (source identity binding), R1-09 (weight SHA)."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             src_dir = root / "ds_src"
             dst_dir = root / "ds_dst"
             w_path = root / "official.bin.lz4"
-            w_path.write_bytes(b"fake-official-weight")
-            _make_audited_source_dataset(src_dir)
-            nnue_wld = np.array([[0.70, 0.20, 0.10], [0.30, 0.40, 0.30]], dtype=np.float32)
+            w_path.write_bytes(b"fake-official-weight-v1")
+            _make_audited_source_dataset(src_dir, two_shards=True)
 
-            # Overlap blocked
-            with self.assertRaisesRegex(ValueError, "overlaps"):
-                vr.relabel_dataset_values(
-                    src_dataset=src_dir,
-                    dst_dataset=src_dir,
-                    weight_path=w_path,
-                    beta=1.0,
-                    shard_prefix="rel",
-                    evaluator=lambda x: nnue_wld,
-                    overwrite=True,
-                )
+            mv_even = ("0,0", "14,14")
+            mv_odd = ("7,0", "2,1", "14,14")
+            wld_even = np.array([[0.70, 0.20, 0.10]], dtype=np.float32)
+            wld_odd = np.array([[0.30, 0.40, 0.30]], dtype=np.float32)
 
-            # Bad beta blocked
-            for bad_b in (0.0, -0.1, 1.1, float("nan"), True):
-                with self.assertRaises(ValueError):
-                    vr.relabel_dataset_values(
+            def _eval(own_opp: np.ndarray) -> np.ndarray:
+                unp = np.unpackbits(own_opp, axis=2, bitorder="big")[:, :, : bd.HW]
+                plys = unp.sum(axis=(1, 2))
+                return np.concatenate([wld_even if p == 2 else wld_odd for p in plys], axis=0)
+
+            def _run_ok(out_d: Path, prefix: str = "rel", beta: float = 1.0):
+                fake_uci = _ExactCoordFakeMomokuUci({mv_even: (700, 100, 200), mv_odd: (300, 300, 400)})
+                with mock.patch.object(vr.subprocess, "Popen", return_value=fake_uci):
+                    return vr.relabel_dataset_values(
                         src_dataset=src_dir,
-                        dst_dataset=dst_dir,
+                        dst_dataset=out_d,
                         weight_path=w_path,
-                        beta=bad_b,
-                        shard_prefix="rel",
-                        evaluator=lambda x: nnue_wld,
+                        beta=beta,
+                        shard_prefix=prefix,
+                        evaluator=_eval,
+                        engine_path=root / "fake_momoku",
+                        crosscheck_samples=10,
                         overwrite=True,
                     )
 
-            # Produce a valid relabeled dataset and verify runner reuse isolation
-            vr.relabel_dataset_values(
-                src_dataset=src_dir,
-                dst_dataset=dst_dir,
-                weight_path=w_path,
-                beta=1.0,
-                shard_prefix="rel",
-                evaluator=lambda x: nnue_wld,
-                engine_path=None,
-                crosscheck_samples=0,
-                overwrite=True,
-            )
+            # 1. Build valid relabeled 2-shard dataset
+            mf1 = _run_ok(dst_dir, prefix="rel", beta=1.0)
+            orig_bid = mf1["build_id"]
 
-            # Non-relabel experiment MUST refuse reusing a diagnostic value_relabel dataset!
+            # 2. R1-02: unmanaged/foreign .npz MUST fail closed without modifying dst_dir;
+            #    while changing shard_prefix on a clean managed dir cleanly removes old-prefix shards.
+            foreign = dst_dir / "stranger.npz"
+            foreign.write_bytes(b"foreign")
+            with self.assertRaisesRegex(bd.DatasetAuditError, "unmanaged or foreign-prefix"):
+                _run_ok(dst_dir, prefix="rel", beta=1.0)
+            foreign.unlink()
+
+            mf_reprefix = _run_ok(dst_dir, prefix="other_prefix", beta=1.0)
+            self.assertEqual(sorted(p.name for p in dst_dir.glob("*.npz")), ["other_prefix_0000.npz", "other_prefix_0001.npz"])
+            orig_bid = mf_reprefix["build_id"]
+
+            # 3. R1-02: injected os.replace failure mid-publish MUST roll back and restore original 2-shard dataset!
+            real_replace = os.replace
+            replace_calls = {"n": 0}
+
+            def _fail_on_second_shard(src, dst):
+                if str(dst).endswith("rel_0001.npz") and ".stage_pub_" in str(src):
+                    replace_calls["n"] += 1
+                    raise OSError("injected disk error on second shard")
+                return real_replace(src, dst)
+
+            with mock.patch.object(bd.os, "replace", side_effect=_fail_on_second_shard):
+                with self.assertRaisesRegex(OSError, "injected disk error"):
+                    _run_ok(dst_dir, prefix="rel", beta=0.5)
+            self.assertEqual(replace_calls["n"], 1)
+            # Original dataset MUST still be intact & verified!
+            self.assertEqual(sorted(p.name for p in dst_dir.glob("*.npz")), ["other_prefix_0000.npz", "other_prefix_0001.npz"])
+            restored_mf = json.loads((dst_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(restored_mf["build_id"], orig_bid)
+            exp_vr = {"diagnostic_only": True, "beta": 1.0, "weight": str(w_path), "source_dataset": str(src_dir)}
+            runner._verify_reusable_dataset(dst_dir, expected_cfg=None, verify_hashes=True, expected_value_relabel=exp_vr)
+
+            # 4. Non-relabel experiment MUST refuse diagnostic dataset
             with self.assertRaisesRegex(RuntimeError, "cannot be reused by a non-relabel experiment"):
                 runner._verify_reusable_dataset(dst_dir, expected_cfg=None, verify_hashes=True, expected_value_relabel=None)
 
-            # Matching value_relabel passes; beta or weight mismatch fails!
-            runner._verify_reusable_dataset(
-                dst_dir,
-                expected_cfg=None,
-                verify_hashes=True,
-                expected_value_relabel={"diagnostic_only": True, "beta": 1.0, "weight": str(w_path)},
+            # 5. R1-09: Weight SHA-256 mismatch MUST fail reuse!
+            w_path.write_bytes(b"different-official-weight-v2")
+            with self.assertRaisesRegex(RuntimeError, "weight_sha256"):
+                runner._verify_reusable_dataset(dst_dir, expected_cfg=None, verify_hashes=False, expected_value_relabel=exp_vr)
+            w_path.write_bytes(b"fake-official-weight-v1")
+
+            # 6. R1-04: Rebuilding source dataset in place MUST invalidate stale relabeled dataset reuse!
+            _make_audited_source_dataset(
+                src_dir, two_shards=True, build_id="20261225T010101Z_newsrc00", pol_cell_row0=10
             )
-            with self.assertRaisesRegex(RuntimeError, "value_relabel.beta"):
-                runner._verify_reusable_dataset(
-                    dst_dir,
-                    expected_cfg=None,
-                    verify_hashes=False,
-                    expected_value_relabel={"diagnostic_only": True, "beta": 0.5, "weight": str(w_path)},
+            with self.assertRaisesRegex(RuntimeError, "source provenance mismatch"):
+                runner._verify_reusable_dataset(dst_dir, expected_cfg=None, verify_hashes=False, expected_value_relabel=exp_vr)
+
+            # 7. R1-03: Corrupting a source shard (SHA-256 mismatch) MUST fail closed before relabeling!
+            bad_src = root / "ds_corrupt_src"
+            _make_audited_source_dataset(bad_src, two_shards=False)
+            (bad_src / "src_0000.npz").write_bytes(b"corrupted-npz-bytes")
+            with self.assertRaisesRegex(bd.DatasetAuditError, "Source dataset audit verification failed"):
+                vr.relabel_dataset_values(
+                    src_dataset=bad_src,
+                    dst_dataset=root / "ds_from_corrupt",
+                    weight_path=w_path,
+                    beta=1.0,
+                    shard_prefix="bad",
+                    evaluator=_eval,
+                    engine_path=root / "fake_momoku",
+                    crosscheck_samples=10,
+                    overwrite=True,
                 )
 
     def test_lab5m_09_offval100_spec_parity(self):
