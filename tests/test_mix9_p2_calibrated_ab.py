@@ -159,15 +159,20 @@ class TestP2CalibratedAbDataset(unittest.TestCase):
         wld_id = reconstruct_wld_preserving_draw(q_off, wld_off, is_mate)
         self.assertTrue(np.allclose(wld_id, wld_off, atol=1e-6))
 
-        # Shifted rows strictly obey max_draw_cap=0.85 and mate has D==0
-        q_tgt = np.array([0.92, 0.50, 0.49, 0.998], dtype=np.float64)
+        # Default high-draw cap (0.9995) preserves late-game D -> 0.99 on quiet drawn boards
+        q_tgt = np.array([0.92, 0.50, 0.495, 0.998], dtype=np.float64)
         mate_flags = np.array([False, False, False, True])
         wld_new = reconstruct_wld_preserving_draw(q_tgt, wld_off, mate_flags)
         self.assertTrue(np.all(wld_new >= 0.0))
         self.assertTrue(np.allclose(wld_new.sum(axis=1), 1.0, atol=1e-5))
         self.assertTrue(np.allclose(wld_new[:, 0] + 0.5 * wld_new[:, 2], q_tgt, atol=1e-4))
-        self.assertLessEqual(float(wld_new[2, 2]), 0.85 + 1e-6)
+        self.assertGreater(float(wld_new[2, 2]), 0.89)
         self.assertEqual(float(wld_new[3, 2]), 0.0)
+
+        # Explicit max_draw_cap=0.85 is strictly enforced when requested
+        wld_cap = reconstruct_wld_preserving_draw(q_tgt, wld_off, mate_flags, max_draw_cap=0.85)
+        self.assertLessEqual(float(wld_cap[2, 2]), 0.85 + 1e-6)
+        self.assertEqual(float(wld_cap[3, 2]), 0.0)
 
     def test_quantize_policy_probs_exact_sum_and_zero_mask(self):
         rng = np.random.default_rng(7)

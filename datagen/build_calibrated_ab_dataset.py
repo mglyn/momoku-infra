@@ -237,15 +237,17 @@ def reconstruct_wld_preserving_draw(
     wld_off: np.ndarray,
     is_mate: np.ndarray,
     *,
-    max_draw_ratio: float = 0.95,
-    max_draw_cap: float = 0.85,
+    max_draw_ratio: float = 0.9995,
+    max_draw_cap: float = 0.9995,
 ) -> np.ndarray:
     """Reconstruct valid 3-class (W, L, D) preserving OFFICIAL draw propensity and exact W+0.5*D=q.
 
     Guarantees on every row:
       - W >= 0, L >= 0, D >= 0, W + L + D == 1.0
       - W + 0.5 * D == q_target (up to FP32 rounding)
-      - Exact identity: when not is_mate and |q_target - q_off| <= 1e-12, preserves wld_off exactly (P2-03)
+      - Exact identity: when not is_mate and |q_target - q_off| <= 1e-7, preserves wld_off exactly (P2-03)
+      - Preserves late-game D -> 0.999 on quiet drawn boards (essential so Momoku Nnue::evaluate
+        keeps W-L -> 0 -> 0 cp and avoids endgame PVS/Aspiration depth collapse)
       - For shifted non-mate rows, strictly enforces D <= min(max_draw_ratio * D_max(q), max_draw_cap)
       - When is_mate is True, D == 0.0
     """
@@ -784,6 +786,8 @@ def build_calibrated_ab_dataset(
     cp_scale: str = "auto-off",
     ab_blend: float = 1.0,
     outcome_weight: float = 0.0,
+    max_draw_ratio: float = 0.9995,
+    max_draw_cap: float = 0.9995,
     val_frac: float = 0.03,
     replay_dir: Path | None = None,
     replay_ratio: float = 0.0,
@@ -800,6 +804,10 @@ def build_calibrated_ab_dataset(
         raise ValueError(f"ab_blend must be in [0, 1], got {ab_blend}")
     if not (0.0 <= outcome_weight <= 1.0):
         raise ValueError(f"outcome_weight must be in [0, 1], got {outcome_weight}")
+    if not (0.0 < max_draw_ratio <= 1.0):
+        raise ValueError(f"max_draw_ratio must be in (0, 1], got {max_draw_ratio}")
+    if not (0.0 < max_draw_cap <= 1.0):
+        raise ValueError(f"max_draw_cap must be in (0, 1], got {max_draw_cap}")
     if not (0.0 < val_frac < 0.5):
         raise ValueError(f"val_frac must be in (0, 0.5), got {val_frac}")
     if not (0.0 <= replay_ratio < 1.0):
@@ -904,7 +912,13 @@ def build_calibrated_ab_dataset(
         q_target = (1.0 - outcome_weight) * q_target + outcome_weight * y_game
     q_target = np.clip(q_target, NON_MATE_Q_EPS, 1.0 - NON_MATE_Q_EPS)
 
-    wld_target = reconstruct_wld_preserving_draw(q_target, wld_off, is_mate)
+    wld_target = reconstruct_wld_preserving_draw(
+        q_target,
+        wld_off,
+        is_mate,
+        max_draw_ratio=max_draw_ratio,
+        max_draw_cap=max_draw_cap,
+    )
 
     packed_all = _pack_boards_3ch(arrays["own"], arrays["opp"])
     gin_all = _pack_gin_19(arrays["stm"])
@@ -1009,6 +1023,8 @@ def build_calibrated_ab_dataset(
             "T_used": round(t_used, 3),
             "ab_blend": ab_blend,
             "outcome_weight": outcome_weight,
+            "max_draw_ratio": max_draw_ratio,
+            "max_draw_cap": max_draw_cap,
             "mate_frac": round(float(is_mate.mean()), 5),
             "mean_depth": round(float(arrays["depth"].mean()), 2),
             "median_abs_cp_target_nonmate": round(float(np.median(np.abs(cp_tgt_nm))), 2) if cp_tgt_nm.size else None,
@@ -1046,6 +1062,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cp-scale", default="auto-off", help="auto-off | auto-game | auto-geo | <float cp>")
     ap.add_argument("--ab-blend", type=float, default=1.0, help="Blend weight on calibrated AB q vs OFFICIAL q (default 1.0)")
     ap.add_argument("--outcome-weight", type=float, default=0.0, help="Optional hard game-outcome weight (default 0.0)")
+    ap.add_argument("--max-draw-ratio", type=float, default=0.9995, help="Max D / D_max(q) ratio on shifted non-mate rows")
+    ap.add_argument("--max-draw-cap", type=float, default=0.9995, help="Max draw probability cap on shifted non-mate rows")
     ap.add_argument("--val-frac", type=float, default=0.03)
     ap.add_argument("--replay-dir", default=None, help="Optional directory of OFFICIAL-labeled KataGo .npz shards for anchor replay")
     ap.add_argument("--replay-ratio", type=float, default=0.0, help="Target fraction of replay rows in train split (e.g. 0.25)")
@@ -1072,6 +1090,8 @@ def main(argv: list[str] | None = None) -> int:
         cp_scale=args.cp_scale,
         ab_blend=args.ab_blend,
         outcome_weight=args.outcome_weight,
+        max_draw_ratio=args.max_draw_ratio,
+        max_draw_cap=args.max_draw_cap,
         val_frac=args.val_frac,
         replay_dir=Path(args.replay_dir) if args.replay_dir else None,
         replay_ratio=args.replay_ratio,
