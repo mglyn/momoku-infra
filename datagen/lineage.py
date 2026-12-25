@@ -570,6 +570,8 @@ def build_model_lineage(
                 "mcts_td0_weight": cfg.get("mcts_td0_weight", 0.0),
                 "ab_val_kd_alpha": cfg.get("ab_val_kd_alpha"),
                 "ab_wm_kd_alpha": cfg.get("ab_wm_kd_alpha"),
+                "ab_aux_val_weight": cfg.get("ab_aux_val_weight", 0.0),
+                "ab_aux_pol_weight": cfg.get("ab_aux_pol_weight", 0.0),
                 "ab_td0_weight": cfg.get("ab_td0_weight", 0.0),
                 "ab_bestmove_policy_weight": cfg.get("ab_bestmove_policy_weight", 0.0),
                 "ab_policy_temp": cfg.get("ab_policy_temp"),

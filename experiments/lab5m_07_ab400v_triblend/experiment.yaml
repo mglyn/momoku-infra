@@ -1,0 +1,29 @@
+schema_version: 1
+experiment_id: lab5m_07_ab400v_triblend
+hypothesis: >
+  Single-variable AB tri-blend teacher test on the exact matched [0, 350) shard slice vs lab5m_06_ctrl_s350_0v. Keeps 0v 8-sym b24 evalraw as the primary AB teacher (smoothing & dense policy prior) and adds pure 400v MCTS teacher (TEACHER-ab-v4-400v-s350) as target_scope=ab_aux with ab_aux_val_weight=1/3 and ab_aux_pol_weight=0.25: final AB value = 0.50*0v + 0.25*400v + 0.25*AB_raw; final AB teacher policy = 0.75*0v + 0.25*400v (symmetric to the MCTS half) before T=0.65 sharpening and AB bestmove 0.10. Direct H2H against lab5m_06_ctrl_s350_0v cleanly tests whether 400v AB relabeling provides positive signal when paired with 0v 8-sym smoothing.
+dataset_config: dataset.yaml
+stage1_config: stage1.yaml
+stage2_config: stage2.yaml
+pool_validations:
+  - name: ab_v4_wide_50k
+    pool_dir: "${POOLS_ROOT}/ab_v4_wide_50k"
+    kind: ab
+    max_shards: 16
+    max_invalid_parity_frac: 0.0
+    max_early_near_mate: 0.25
+    momoku_crosscheck: true
+  - name: mcts_v3_gold_raw
+    pool_dir: "${POOLS_ROOT}/mcts_v3_gold"
+    kind: mcts
+    max_shards: 8
+    max_invalid_parity_frac: 0.20
+    max_early_near_mate: 0.65
+    momoku_crosscheck: true
+  - name: mcts_v5_tight_raw
+    pool_dir: "${POOLS_ROOT}/mcts_v5_tight"
+    kind: mcts
+    max_shards: 8
+    max_invalid_parity_frac: 0.22
+    max_early_near_mate: 0.65
+    momoku_crosscheck: true
