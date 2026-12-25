@@ -620,12 +620,7 @@ class Mix9sNet(QuantizedHeadMixin, TraceableModel):
 
         self.input_plane = build_input_plane(input_type)
         dim_input = self.input_plane.dim_plane
-        self.mapping1 = Mapping(
-            dim_input, dim_middle, dim_feature, use_channel_last=True, fix_direction_order=True
-        )
-        self.mapping2 = Mapping(
-            dim_input, dim_middle, dim_feature, use_channel_last=True, fix_direction_order=True
-        )
+        self._init_mapping(dim_input, dim_middle, dim_feature)
 
         # feature depth-wise conv
         self.feature_dwconv = Conv2dBlock(
@@ -648,6 +643,14 @@ class Mix9sNet(QuantizedHeadMixin, TraceableModel):
 
         self._init_quantized_policy_head(dim_feature, dim_policy)
         self._init_quantized_grouped_value_head(dim_feature, dim_value)
+
+    def _init_mapping(self, dim_input, dim_middle, dim_feature):
+        self.mapping1 = Mapping(
+            dim_input, dim_middle, dim_feature, use_channel_last=True, fix_direction_order=True
+        )
+        self.mapping2 = Mapping(
+            dim_input, dim_middle, dim_feature, use_channel_last=True, fix_direction_order=True
+        )
 
     def do_feature_quantization(self, feature, data):
         return feature, {}, {}  # Not implemented

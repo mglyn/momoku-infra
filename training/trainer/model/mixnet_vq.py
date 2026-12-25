@@ -400,6 +400,263 @@ class Mix9sVQNet(LineFeatureVQMixin, Mix9sNet):
         return f"mix9svq_{self.input_type}_{f}f{p}p{v}v{d}d{self.codebook_size}c"
 
 
+_MIX9S_DICT_POW3 = tuple(3**i for i in range(16))
+_MIX9S_DICT_DX = (1, 0, 1, 1)
+_MIX9S_DICT_DY = (0, 1, -1, 1)
+_MIX9S_DICT_EMPTY_BORDER_CACHE: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def _build_mix9s_empty_border_codes(board_h: int, board_w: int) -> torch.Tensor:
+    """Exact port of Momoku::NNUE::Accumulator::initIndexTable() -> int32[4, H, W]."""
+    key = (board_h, board_w)
+    cached = _MIX9S_DICT_EMPTY_BORDER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    length = LINE_LENGTH
+    half = length // 2
+    pow3 = _MIX9S_DICT_POW3
+
+    def _get_border_encoding(left: int, right: int) -> int:
+        if left == half and right == half:
+            return 0
+        if right == half:
+            code = 2 * pow3[length]
+            left_dist = half - left
+            for i in range(1, left_dist):
+                code += pow3[length - i]
+            return code
+        code = pow3[length]
+        left_dist = half - left
+        right_dist = half - right
+        right_twos = min(left_dist, right_dist)
+        left_twos = min(left_dist, right_dist - 1)
+        for i in range(right_twos):
+            code += 2 * pow3[i]
+        for i in range(left_twos):
+            code += 2 * pow3[length - 1 - i]
+        for i in range(right_twos, right_dist - 1):
+            code += pow3[i]
+        for i in range(left_twos, left_dist - 1):
+            code += pow3[length - 1 - i]
+        return code
+
+    tbl = torch.zeros((4, board_h, board_w), dtype=torch.int32)
+    for y in range(board_h):
+        for x in range(board_w):
+            dx0 = min(x, half)
+            dx1 = min(board_w - 1 - x, half)
+            dy0 = min(y, half)
+            dy1 = min(board_h - 1 - y, half)
+            tbl[0, y, x] = _get_border_encoding(dx0, dx1)
+            tbl[1, y, x] = _get_border_encoding(dy0, dy1)
+            tbl[2, y, x] = _get_border_encoding(min(dx0, dy1), min(dx1, dy0))
+            tbl[3, y, x] = _get_border_encoding(min(dx0, dy0), min(dx1, dy1))
+    _MIX9S_DICT_EMPTY_BORDER_CACHE[key] = tbl
+    return tbl
+
+
+def _encode_boards_11_torch(board_input: torch.Tensor) -> torch.Tensor:
+    """Exact 11-cell 4-direction Mix9s line encoder in pure PyTorch (CPU or CUDA)."""
+    if board_input.ndim != 4 or board_input.shape[1] != 2:
+        raise ValueError(f"Expected [B, 2, H, W] board_input, got {tuple(board_input.shape)}")
+    B, _, H, W = board_input.shape
+    own = (board_input[:, 0] != 0).to(torch.int32)
+    opp = (board_input[:, 1] != 0).to(torch.int32)
+    stones = own + 2 * opp  # [B, H, W]
+    pad = F.pad(stones, (5, 5, 5, 5), mode="constant", value=0)
+    base = _build_mix9s_empty_border_codes(H, W).to(device=board_input.device)
+    codes = base.unsqueeze(0).expand(B, 4, H, W).clone()
+    for d in range(4):
+        dx, dy = _MIX9S_DICT_DX[d], _MIX9S_DICT_DY[d]
+        acc = codes[:, d]
+        for dist in range(-5, 6):
+            sy0 = 5 - dist * dy
+            sx0 = 5 - dist * dx
+            acc.add_(pad[:, sy0 : sy0 + H, sx0 : sx0 + W], alpha=_MIX9S_DICT_POW3[dist + 5])
+    return codes
+
+
+@MODELS.register("mix9svq_dictionary")
+class Mix9sVQDictionaryNet(Mix9sNet):
+    """Mix9sVQ fine-tuning model backed directly by baked codebook + line assignments.
+
+    Eliminates the Stage-1 1D Mapping CNNs and nearest-neighbor VQ search so a
+    pretrained Mix9sVQ `.bin`/`.bin.lz4` weight can be reverse-loaded with zero
+    Step-0 roundtrip error (`0.00 Elo`) and fine-tuned directly in VQ space with
+    optional selective module freezing and L2-SP anchoring.
+    """
+
+    FREEZE_MODES = ("none", "policy", "value_only", "trunk_freeze")
+    inductor_config = {}
+
+    def __init__(
+        self,
+        dim_middle=128,
+        dim_feature=64,
+        dim_policy=32,
+        dim_value=64,
+        dim_dwconv=32,
+        input_type="basicns",
+        codebook_size=65536,
+        freeze_mode="none",
+    ):
+        if input_type not in ("basicns", "basic-nostm"):
+            raise ValueError("Mix9sVQDictionaryNet requires a two-plane basicns input")
+        if type(codebook_size) is not int or not 1 <= codebook_size <= 65536:
+            raise ValueError("codebook_size must be an integer in [1, 65536]")
+        if freeze_mode not in self.FREEZE_MODES:
+            raise ValueError(
+                f"Invalid freeze_mode {freeze_mode!r}; expected one of {self.FREEZE_MODES}"
+            )
+        super().__init__(
+            dim_middle=dim_middle,
+            dim_feature=dim_feature,
+            dim_policy=dim_policy,
+            dim_value=dim_value,
+            dim_dwconv=dim_dwconv,
+            input_type=input_type,
+        )
+        self.codebook_size = codebook_size
+        self.num_codebooks = 1
+        self.freeze_mode = freeze_mode
+        self.centroids = nn.Parameter(torch.zeros(2, codebook_size, dim_feature))
+        self.register_buffer(
+            "assignments", torch.full((2, NUM_LINE_ENCODINGS), -1, dtype=torch.int32)
+        )
+        self.register_buffer("dictionary_initialized", torch.tensor(False))
+        self._dictionary_initialized_python = False
+        self._apply_freeze_mode()
+
+    def _init_mapping(self, dim_input, dim_middle, dim_feature):
+        """Dictionary lookup replaces both 1D Mapping CNNs."""
+
+    def _apply_freeze_mode(self):
+        policy_modules = (self.policy_pwconv_weight_linear, self.policy_output)
+        trunk_params = (self.centroids,)
+        trunk_modules = (self.feature_dwconv,)
+        if self.freeze_mode == "policy":
+            for m in policy_modules:
+                m.requires_grad_(False)
+        elif self.freeze_mode == "value_only":
+            for p in trunk_params:
+                p.requires_grad_(False)
+            for m in (*trunk_modules, *policy_modules):
+                m.requires_grad_(False)
+        elif self.freeze_mode == "trunk_freeze":
+            for p in trunk_params:
+                p.requires_grad_(False)
+            for m in trunk_modules:
+                m.requires_grad_(False)
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        super()._load_from_state_dict(*args, **kwargs)
+        self._dictionary_initialized_python = None
+
+    def is_dictionary_initialized(self) -> bool:
+        if self._dictionary_initialized_python is None:
+            self._dictionary_initialized_python = bool(self.dictionary_initialized.item())
+        return self._dictionary_initialized_python
+
+    def _validate_dictionary_tensors(self, codes, assignments):
+        dim_feature = self.model_size[1]
+        if tuple(codes.shape) != (2, self.codebook_size, dim_feature) or not codes.is_floating_point():
+            raise ValueError(
+                f"Dictionary codes must be floating point with shape [2, {self.codebook_size}, {dim_feature}]"
+            )
+        if tuple(assignments.shape) != (2, NUM_LINE_ENCODINGS) or assignments.dtype not in (
+            torch.uint8, torch.uint16, torch.int8, torch.int16, torch.int32, torch.int64,
+        ):
+            raise ValueError(
+                f"Dictionary assignments must be integers with shape [2, {NUM_LINE_ENCODINGS}]"
+            )
+        if not bool(torch.isfinite(codes).all()):
+            raise ValueError("Dictionary codes must be finite")
+        indices = assignments.to(torch.int64)
+        if int(indices.min()) < 0 or int(indices.max()) >= self.codebook_size:
+            raise ValueError("Dictionary assignments are outside the codebook")
+        return indices
+
+    @torch.no_grad()
+    def set_dictionary(self, codes, assignments):
+        """Install codebook vectors and per-family line assignments."""
+        codes = torch.as_tensor(codes, device=self.centroids.device)
+        assignments = torch.as_tensor(assignments, device=self.assignments.device)
+        indices = self._validate_dictionary_tensors(codes, assignments)
+        self.centroids.copy_(codes.to(self.centroids.dtype))
+        self.assignments.copy_(indices.to(self.assignments.dtype))
+        self.dictionary_initialized.fill_(True)
+        self._dictionary_initialized_python = True
+
+    def validate_dictionary(self):
+        """Validate dictionary buffers before exporting."""
+        if not bool(self.dictionary_initialized.item()):
+            raise ValueError("Dictionary is not initialized")
+        if self.assignments.dtype != torch.int32 or self.dictionary_initialized.dtype != torch.bool:
+            raise ValueError("Dictionary persistent buffer dtypes differ from the architecture")
+        self._validate_dictionary_tensors(self.centroids, self.assignments)
+
+    def quantized_centroids(self):
+        """Hard scale-32 int16 code vectors with STE gradient to live centroids."""
+        return fake_quant(self.centroids.clamp(-16, 511 / 32), scale=32, num_bits=16)
+
+    @torch.compiler.disable
+    def _resolve_line_encoding(self, data):
+        codes = data.get("line_encoding")
+        if codes is not None:
+            return codes
+        board_input = data["board_input"]
+        if board_input.is_cuda and tuple(board_input.shape[1:]) == (2, 15, 15):
+            try:
+                table = self._get_line_table(board_input.device)
+                if table.fused:
+                    return table.encode_board(board_input)
+            except Exception:
+                pass
+        return _encode_boards_11_torch(board_input)
+
+    def dictionary_feature(self, line_encoding):
+        """Return [B, dim_feature, H, W] mean over 4 directions (scale=128 matching Mix9sNet)."""
+        if not self.is_dictionary_initialized():
+            raise ValueError("Dictionary is not initialized")
+        if line_encoding.ndim != 4 or line_encoding.shape[1] != 4:
+            raise ValueError("Dictionary line encoding must have shape [B, 4, H, W]")
+        if line_encoding.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Dictionary line encoding must use int32 or int64")
+        batch, _, height, width = line_encoding.shape
+        dim_feature = self.model_size[1]
+        books = self.quantized_centroids()
+        acc = None
+        for family in range(2):
+            lines = line_encoding[:, 2 * family : 2 * family + 2]
+            ids = self.assignments[family].index_select(0, lines.reshape(-1).long()).long()
+            values = F.embedding(ids, books[family]).reshape(batch, 2, height, width, dim_feature)
+            family_sum = values[:, 0] + values[:, 1]  # [B, H, W, C]
+            acc = family_sum if acc is None else acc + family_sum
+        # Mean over 4 directions -> [B, C, H, W], scale=128 matching Mix9sNet._lookup_lines_reduced
+        return (acc * 0.25).permute(0, 3, 1, 2).contiguous()
+
+    def get_feature(self, data, inv_side=False):
+        if inv_side:
+            raise ValueError("Mix9sVQDictionaryNet requires encodings for the supplied board orientation")
+        codes = self._resolve_line_encoding(data)
+        feature = self.dictionary_feature(codes)
+        feature = self._finish_get_feature(feature)
+        return feature, {}, {}
+
+    @property
+    def weight_clipping(self):
+        return [
+            *super().weight_clipping,
+            {"params": ["centroids"], "min_weight": -16, "max_weight": 511 / 32},
+            {"params": ["feature_dwconv.conv.bias"], "min_weight": -64.0, "max_weight": 64.0},
+        ]
+
+    @property
+    def name(self):
+        _, f, p, v, d = self.model_size
+        return f"mix9svq_dictionary_{self.input_type}_{f}f{p}p{v}v{d}d{self.codebook_size}c"
+
+
 
 @MODELS.register("mix10vq")
 class Mix10VQNet(LineFeatureVQMixin, Mix10Net):

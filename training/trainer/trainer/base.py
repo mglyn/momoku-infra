@@ -402,6 +402,8 @@ class BaseTrainer:
         optim_args: dict | None = None,
         learning_rate: float = 1e-3,
         weight_decay: float = 1e-2,
+        l2sp_lambda: float = 0.0,
+        l2sp_anchor_path: str | None = None,
         # LR scheduler
         lr_scheduler_type: str = "constant",
         lr_scheduler_args: dict | None = None,
@@ -481,6 +483,33 @@ class BaseTrainer:
         self.optim_args = optim_args or {}
         self.learning_rate = learning_rate
         self.weight_decay = weight_decay
+        if isinstance(l2sp_lambda, bool) or not isinstance(l2sp_lambda, numbers.Real):
+            raise TypeError("l2sp_lambda must be a real number")
+        if not math.isfinite(l2sp_lambda) or float(l2sp_lambda) < 0.0:
+            raise ValueError("l2sp_lambda must be finite and >= 0")
+        self.l2sp_lambda = float(l2sp_lambda)
+        self.l2sp_anchor_path = l2sp_anchor_path
+        self._resolved_l2sp_anchor_path = None
+        self._l2sp_anchor_sha256 = None
+        self._l2sp_anchors = []
+        if self.l2sp_lambda > 0.0:
+            anchor_path = self.l2sp_anchor_path or self.load_from
+            if not anchor_path or not os.path.isfile(anchor_path):
+                raise ValueError(
+                    "l2sp_lambda > 0 requires --l2sp_anchor_path or --load_from "
+                    f"pointing to an existing checkpoint, got {anchor_path!r}"
+                )
+            if float(self.learning_rate) * self.l2sp_lambda >= 1.0:
+                raise ValueError(
+                    f"learning_rate * l2sp_lambda must be < 1.0, got "
+                    f"{self.learning_rate} * {self.l2sp_lambda}"
+                )
+            self._resolved_l2sp_anchor_path = os.path.abspath(anchor_path)
+            h = hashlib.sha256()
+            with open(self._resolved_l2sp_anchor_path, "rb") as af:
+                for chunk in iter(lambda: af.read(1 << 20), b""):
+                    h.update(chunk)
+            self._l2sp_anchor_sha256 = h.hexdigest()
 
         self.lr_scheduler_type = lr_scheduler_type
         self.lr_scheduler_args = lr_scheduler_args or {}
@@ -2139,6 +2168,7 @@ class BaseTrainer:
             )
         saved_ema_config = state.get("ema")
         self._validate_ema_resume_config(saved_ema_config, state_filename)
+        self._validate_l2sp_resume_config(state.get("l2sp"), state_filename)
         saved_optimizer_config = state.get("optimizer_config")
         if saved_optimizer_config != self._optimizer_config:
             raise RuntimeError(
@@ -2929,6 +2959,7 @@ class BaseTrainer:
         return {
             "format_version": 2,
             "ema": self._ema_config(),
+            "l2sp": self._l2sp_config(),
             "optimizers": {name: opt.state_dict() for name, opt in self.optimizers.items()},
             "schedulers": {
                 name: scheduler.state_dict()
@@ -4022,8 +4053,109 @@ class BaseTrainer:
                 even_batches=False,
             )
         self._setup_weight_clipping()
+        self._setup_l2sp_anchor()
         self._setup_ema()
         self._warmup_muon_kernels()
+
+    def _l2sp_config(self):
+        if self.l2sp_lambda <= 0.0:
+            return None
+        return {
+            "lambda": self.l2sp_lambda,
+            "anchor_sha256": self._l2sp_anchor_sha256,
+        }
+
+    def _validate_l2sp_resume_config(self, saved_l2sp, state_filename):
+        current_l2sp = self._l2sp_config()
+        if saved_l2sp != current_l2sp:
+            raise RuntimeError(
+                f"Cannot resume checkpoint {state_filename}: L2-SP configuration "
+                f"changed from {saved_l2sp!r} to {current_l2sp!r}."
+            )
+
+    def _setup_l2sp_anchor(self):
+        """Load frozen anchor tensors for every trainable parameter when l2sp_lambda > 0."""
+        self._l2sp_anchors = []
+        if self.l2sp_lambda <= 0.0:
+            return
+        if len(self.models) != 1 or len(self.optimizers) != 1 or "main" not in self.optimizers:
+            raise ValueError("L2-SP anchoring currently requires a single primary model and optimizer")
+        anchor_sd, _, _ = load_torch_ckpt(self._resolved_l2sp_anchor_path)
+        unwrapped_model = self._unwrap(self.model)
+        opt = self._unwrap_optimizer(self.optimizers["main"])
+        param_to_group = {}
+        for g_idx, group in enumerate(opt.param_groups):
+            for p in group["params"]:
+                param_to_group[id(p)] = g_idx
+
+        missing = []
+        for name, p in unwrapped_model.named_parameters():
+            if not p.requires_grad:
+                continue
+            if name not in anchor_sd:
+                missing.append(name)
+                continue
+            anchor_t = anchor_sd[name]
+            if tuple(anchor_t.shape) != tuple(p.shape):
+                raise ValueError(
+                    f"L2-SP anchor shape mismatch for {name!r}: "
+                    f"anchor={tuple(anchor_t.shape)} vs model={tuple(p.shape)}"
+                )
+            group_idx = param_to_group.get(id(p))
+            if group_idx is None:
+                raise RuntimeError(f"Trainable parameter {name!r} not found in main optimizer")
+            self._l2sp_anchors.append(
+                (p, anchor_t.detach().to(device=p.device, dtype=p.dtype).clone(), group_idx)
+            )
+        if missing:
+            raise ValueError(
+                f"L2-SP anchor checkpoint {self._resolved_l2sp_anchor_path!r} is missing "
+                f"trainable parameters: {', '.join(missing[:8])}"
+            )
+        if not self._l2sp_anchors:
+            raise ValueError("l2sp_lambda > 0 but model has no trainable parameters")
+        self.accelerator.print(
+            f"L2-SP anchor active: lambda={self.l2sp_lambda:g}, "
+            f"params={len(self._l2sp_anchors)}, sha256={self._l2sp_anchor_sha256[:16]}"
+        )
+        if self.weight_decay > 0.0:
+            self.accelerator.print(
+                f"WARNING: both weight_decay={self.weight_decay:g} and "
+                f"l2sp_lambda={self.l2sp_lambda:g} are > 0; consider weight_decay=0.0 "
+                "so regularization decays purely toward the anchor."
+            )
+
+    @torch.no_grad()
+    def _apply_l2sp_after_optimizer(self, pre_step_lrs: list[float]):
+        """Apply exact decoupled L2-SP shrinkage p <- (1 - lr*lam)*p + (lr*lam)*anchor."""
+        if not self._l2sp_anchors:
+            return
+        lam = self.l2sp_lambda
+        for p, anchor, group_idx in self._l2sp_anchors:
+            alpha = pre_step_lrs[group_idx] * lam
+            if alpha >= 1.0:
+                raise RuntimeError(
+                    f"L2-SP shrinkage factor lr*lambda={alpha:.6g} >= 1.0 (unstable)"
+                )
+            if alpha > 0.0:
+                p.mul_(1.0 - alpha).add_(anchor, alpha=alpha)
+
+    @torch.no_grad()
+    def _l2sp_distance_metrics(self) -> dict[str, torch.Tensor]:
+        if not self._l2sp_anchors:
+            return {}
+        sq_sum = None
+        max_abs = None
+        for p, anchor, _ in self._l2sp_anchors:
+            diff = (p.detach() - anchor).float()
+            cur_sq = diff.square().sum()
+            cur_max = diff.abs().max()
+            sq_sum = cur_sq if sq_sum is None else sq_sum + cur_sq
+            max_abs = cur_max if max_abs is None else torch.maximum(max_abs, cur_max)
+        return {
+            "l2sp_l2_dist": torch.sqrt(sq_sum),
+            "l2sp_max_abs": max_abs,
+        }
 
     def _configure_evaluation_buffer_syncs(self):
         """Defer DDP broadcasts for models whose buffers only affect evaluation."""
@@ -5074,6 +5206,14 @@ class BaseTrainer:
                             self._wait_for_ema_before_optimizer()
 
                         # step/zero_grad are skipped internally on non-sync micro-batches
+                        pre_step_lrs = (
+                            [
+                                float(g["lr"])
+                                for g in self._unwrap_optimizer(self.optimizers["main"]).param_groups
+                            ]
+                            if self._l2sp_anchors
+                            else None
+                        )
                         for opt in self.optimizers.values():
                             self._optimizer_state_mutated = True
                             opt.step()
@@ -5081,6 +5221,9 @@ class BaseTrainer:
                                 accelerator.sync_gradients
                                 and not getattr(opt, "step_was_skipped", False)
                             )
+                        if optimizer_stepped and self._l2sp_anchors:
+                            self._apply_l2sp_after_optimizer(pre_step_lrs)
+                            apply_weight_clipping(self._weight_clip_groups)
                         if accelerator.sync_gradients:
                             # keep an LR unchanged when AMP overflow skipped its
                             # optimizer's step; each optimizer decides overflow
@@ -5131,6 +5274,8 @@ class BaseTrainer:
                     metric_dict[k] = metric_dict[k] / self.gradient_accumulation_steps
         if self.clip_grad_norm is not None and final_grad_norm is not None:
             total_aux_dict["grad_norm"] = final_grad_norm.detach()
+        if self._l2sp_anchors:
+            total_aux_dict.update(self._l2sp_distance_metrics())
 
         self._optimizer_state_mutated = True
         if not single_step_fast_path:

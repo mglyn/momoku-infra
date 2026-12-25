@@ -8,7 +8,12 @@ import torch
 
 from . import BaseSerializer, SERIALIZERS
 from .mixnet import Mix9NetSerializer, Mix10NetSerializer, generate_base3_permutation
-from ..mixnet_vq import Mix9sVQNet, Mix10VQNet, Mix10VQDictionaryNet
+from ..mixnet_vq import (
+    Mix9sVQNet,
+    Mix9sVQDictionaryNet,
+    Mix10VQNet,
+    Mix10VQDictionaryNet,
+)
 from utils.misc_utils import ascii_hist
 
 
@@ -306,6 +311,100 @@ class Mix9svqNetSerializer(Mix9NetSerializer):
         out.write(policy_output_weight.astype("<f4").tobytes())
         out.write(policy_output_bias.astype("<f4").tobytes())
         # char  __padding_to_64bytes_1[44];
+        out.write(np.zeros(44, dtype="<i1").tobytes())
+
+
+@SERIALIZERS.register("mix9svq_dictionary")
+class Mix9sVQDictionaryNetSerializer(Mix9svqNetSerializer):
+    """Serialize a Mix9sVQDictionaryNet into the exact standard Mix9sVQ binary format."""
+
+    @staticmethod
+    def _write_codebook_fast(out: io.RawIOBase, feature_codebook: np.ndarray) -> None:
+        """Vectorized signed 10-bit packing, bit-identical to Mix9svqNetSerializer."""
+        values = feature_codebook.reshape(-1).astype("<i2").astype(np.int64).astype(np.uint64) & np.uint64(1023)
+        if values.size % 32 != 0:
+            raise ValueError(f"Expected codebook element count divisible by 32, got {values.size}")
+        words = np.zeros((values.size * 10) // 64, dtype=np.uint64)
+        for lane in range(32):
+            lane_values = values[lane::32]
+            positions = np.arange(lane_values.size, dtype=np.int64) * 5 + (lane * 10) // 64
+            shift = (lane * 10) % 64
+            words[positions] |= lane_values << np.uint64(shift)
+            if shift > 54:
+                words[positions + 1] |= lane_values >> np.uint64(64 - shift)
+        out.write(words.astype("<u8").tobytes())
+
+    def _validate_model(self, model):
+        if not isinstance(model, Mix9sVQDictionaryNet):
+            raise ValueError("Mix9sVQDictionaryNetSerializer requires a Mix9sVQDictionaryNet model")
+        if model.training:
+            raise ValueError("Mix9sVQDictionaryNet export requires evaluation mode")
+        if model.num_codebooks != 1:
+            raise ValueError("Mix9sVQDictionaryNet export requires one index per mapping")
+        model.validate_dictionary()
+
+    @torch.no_grad()
+    def _export_feature_codebook(self, model: Mix9sVQDictionaryNet, device, mapping_idx):
+        if mapping_idx not in (1, 2):
+            raise ValueError("Dictionary mapping index must be 1 or 2")
+        family = mapping_idx - 1
+        codes = model.quantized_centroids()[family].detach().cpu().numpy()
+        codes_i16 = np.rint(np.clip(codes, -16, 511 / 32) * 32).astype(np.int16)
+        indices_u16 = model.assignments[family].detach().cpu().numpy().astype(np.uint16)
+        bincount = np.bincount(indices_u16, minlength=model.codebook_size)
+        codes_i16[bincount == 0] = 0
+        return codes_i16[None, ...], indices_u16.reshape(-1, 1)
+
+    def serialize(self, out: io.RawIOBase, model: Mix9sVQDictionaryNet, device):
+        self._validate_model(model)
+        feature_codebook1, feature_index1 = self._export_feature_codebook(model, device, 1)
+        feature_codebook2, feature_index2 = self._export_feature_codebook(model, device, 2)
+        feat_dwconv_weight, feat_dwconv_bias = self._export_feature_dwconv(model)
+        (
+            policy_pwconv_layer_l1_weight,
+            policy_pwconv_layer_l1_bias,
+            policy_pwconv_layer_l2_weight,
+            policy_pwconv_layer_l2_bias,
+            policy_output_weight,
+            policy_output_bias,
+        ) = self._export_policy_pwconv(model)
+        corner_weights = self._export_star_block(model, "value_corner")
+        edge_weights = self._export_star_block(model, "value_edge")
+        center_weights = self._export_star_block(model, "value_center")
+        quad_weights = self._export_star_block(model, "value_quad")
+        l1_weight, l1_bias, l2_weight, l2_bias, l3_weight, l3_bias = self._export_value(model)
+
+        self._write_codebook_fast(out, feature_codebook1)
+        self._write_codebook_fast(out, feature_codebook2)
+        out.write(feature_index1.reshape(-1).astype("<u2").tobytes())
+        out.write(feature_index2.reshape(-1).astype("<u2").tobytes())
+        out.write(feat_dwconv_weight.astype("<i2").tobytes())
+        out.write(feat_dwconv_bias.astype("<i2").tobytes())
+
+        out.write(policy_pwconv_layer_l1_weight.astype("<i1").tobytes())
+        out.write(policy_pwconv_layer_l1_bias.astype("<i4").tobytes())
+        out.write(policy_pwconv_layer_l2_weight.astype("<i1").tobytes())
+        out.write(policy_pwconv_layer_l2_bias.astype("<i4").tobytes())
+
+        for weights in (corner_weights, edge_weights, center_weights, quad_weights):
+            out.write(weights[0].astype("<i1").tobytes())
+            out.write(weights[1].astype("<i4").tobytes())
+            out.write(weights[2].astype("<i1").tobytes())
+            out.write(weights[3].astype("<i4").tobytes())
+            out.write(weights[4].astype("<i1").tobytes())
+            out.write(weights[5].astype("<i4").tobytes())
+
+        out.write(l1_weight.astype("<i1").tobytes())
+        out.write(l1_bias.astype("<i4").tobytes())
+        out.write(l2_weight.astype("<i1").tobytes())
+        out.write(l2_bias.astype("<i4").tobytes())
+        l3_weight_pad = np.concatenate([l3_weight, np.zeros_like(l3_weight[:1])], axis=0)
+        l3_bias_pad = np.concatenate([l3_bias, np.zeros_like(l3_bias[:1])], axis=0)
+        out.write(l3_weight_pad.astype("<i1").tobytes())
+        out.write(l3_bias_pad.astype("<i4").tobytes())
+
+        out.write(policy_output_weight.astype("<f4").tobytes())
+        out.write(policy_output_bias.astype("<f4").tobytes())
         out.write(np.zeros(44, dtype="<i1").tobytes())
 
 
