@@ -1,0 +1,17 @@
+schema_version: 1
+experiment_id: lab5m_09_offval100
+dataset_mode: value_relabel
+hypothesis: >
+  DIAGNOSTIC CEILING TEST ONLY (not a production recipe): partitions the remaining -109 Elo WB6 / -64 Elo Default Value gap into Value teacher/label quality vs board-coverage/scale. Preserves all 5,000,000 boards and Policy targets of ds_lab5m_00_base bit-for-bit, replacing ONLY Value WLD targets 100% (beta=1.0) with OFFICIAL (mix9svqfreestyle_bsmix.bin.lz4) static forward WLD verified against Momoku UCI eval, then runs the exact lab5m_00_base S1 140k + S2 20k training pipeline.
+dataset_config: dataset.yaml
+stage1_config: stage1.yaml
+stage2_config: stage2.yaml
+value_relabel:
+  diagnostic_only: true
+  source_dataset: "${DATASETS_ROOT}/ds_lab5m_00_base"
+  weight: "${ASSETS_ROOT}/mix9svqfreestyle_bsmix.bin.lz4"
+  beta: 1.0
+  shard_prefix: lab5m_09_offval100
+  eval_threads: 16
+  crosscheck_samples: 200
+pool_validations: []

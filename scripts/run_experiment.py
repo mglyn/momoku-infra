@@ -44,7 +44,7 @@ from training.models.mix9.preflight import (  # noqa: E402
 )
 
 ALL_STAGES: tuple[str, ...] = ("validate", "build", "train", "checkup", "archive")
-VALID_DATASET_MODES: tuple[str, ...] = ("build", "reuse_only")
+VALID_DATASET_MODES: tuple[str, ...] = ("build", "reuse_only", "value_relabel")
 _PLACEHOLDER_RE = re.compile(r"\$\{([A-Z0-9_]+)\}")
 _ANY_PLACEHOLDER_RE = re.compile(r"\$\{[^}]*\}")
 _CKPT_EXTS: tuple[str, ...] = (".pt", ".pth", ".sft", ".safetensors")
@@ -174,6 +174,20 @@ def load_experiment_spec(spec_path: Path) -> dict[str, Any]:
             f"Experiment spec {spec_path} has invalid dataset_mode={ds_mode!r}; "
             f"expected one of {VALID_DATASET_MODES}"
         )
+    if ds_mode == "value_relabel":
+        vr = raw.get("value_relabel")
+        if not isinstance(vr, dict):
+            raise ValueError(f"Experiment spec {spec_path} with dataset_mode='value_relabel' requires value_relabel mapping")
+        if vr.get("diagnostic_only") is not True:
+            raise ValueError(f"Experiment spec {spec_path} value_relabel requires diagnostic_only: true")
+        for req_vr in ("source_dataset", "weight", "shard_prefix", "beta"):
+            if req_vr not in vr or vr[req_vr] in (None, ""):
+                raise ValueError(f"Experiment spec {spec_path} value_relabel missing required field {req_vr!r}")
+        beta_raw = vr["beta"]
+        if isinstance(beta_raw, bool) or not isinstance(beta_raw, (int, float)) or not math.isfinite(float(beta_raw)) or not (0.0 < float(beta_raw) <= 1.0):
+            raise ValueError(f"Experiment spec {spec_path} value_relabel.beta must be in (0, 1], got {beta_raw!r}")
+    elif raw.get("value_relabel") is not None:
+        raise ValueError(f"Experiment spec {spec_path} sets value_relabel without dataset_mode='value_relabel'")
     return raw
 
 
@@ -214,6 +228,7 @@ def _verify_reusable_dataset(
     expected_cfg: Mapping[str, Any] | None = None,
     *,
     verify_hashes: bool = True,
+    expected_value_relabel: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fail-closed verification of an audited dataset directory, shard SHA-256s, parity invariants, and recipe."""
     dataset_dir = Path(dataset_dir).resolve()
@@ -336,6 +351,32 @@ def _verify_reusable_dataset(
                 f"Dataset {dataset_dir} recipe mismatch vs experiment dataset.yaml:\n  - "
                 + "\n  - ".join(mismatches)
             )
+
+    got_vr = mf.get("value_relabel")
+    if expected_value_relabel is None:
+        if got_vr is not None:
+            raise RuntimeError(
+                f"Dataset {dataset_dir} is a diagnostic value_relabel dataset and cannot be reused by a non-relabel experiment"
+            )
+    else:
+        if not isinstance(got_vr, dict) or got_vr.get("diagnostic_only") is not True:
+            raise RuntimeError(f"Dataset {dataset_dir} is missing required diagnostic value_relabel provenance")
+        exp_beta = float(expected_value_relabel["beta"])
+        if not _values_equal(got_vr.get("beta"), exp_beta):
+            raise RuntimeError(
+                f"Dataset {dataset_dir} value_relabel.beta={got_vr.get('beta')!r} != expected={exp_beta!r}"
+            )
+        exp_w = Path(str(expected_value_relabel["weight"]))
+        if str(got_vr.get("weight_name") or "") != exp_w.name:
+            raise RuntimeError(
+                f"Dataset {dataset_dir} value_relabel.weight_name={got_vr.get('weight_name')!r} != expected={exp_w.name!r}"
+            )
+        if exp_w.is_file():
+            exp_w_sha = _sha256_file(exp_w)
+            if str(got_vr.get("weight_sha256") or "") != exp_w_sha:
+                raise RuntimeError(
+                    f"Dataset {dataset_dir} value_relabel.weight_sha256={got_vr.get('weight_sha256')!r} != expected={exp_w_sha!r}"
+                )
 
     return {
         "build_id": m_bid,
@@ -483,6 +524,9 @@ def run_experiment(
     ds_cfg_resolved = _resolve_placeholders(load_yaml_strict(ds_cfg_src.read_text(encoding="utf-8")), placeholder_map)
     s1_cfg_resolved = _resolve_placeholders(load_yaml_strict(s1_cfg_src.read_text(encoding="utf-8")), placeholder_map)
     s2_cfg_resolved = _resolve_placeholders(load_yaml_strict(s2_cfg_src.read_text(encoding="utf-8")), placeholder_map)
+    value_relabel_resolved: dict[str, Any] | None = (
+        _resolve_placeholders(spec["value_relabel"], placeholder_map) if dataset_mode == "value_relabel" else None
+    )
 
     s1_dynamo_mode = str(spec.get("stage1_dynamo_mode", "reduce-overhead"))
     s2_dynamo_mode = str(spec.get("stage2_dynamo_mode", "reduce-overhead"))
@@ -510,8 +554,8 @@ def run_experiment(
 
     expected_build_cfg = load_build_config(ds_cfg_out)
     expected_build_cfg_dict = asdict(expected_build_cfg)
-    # Only require raw source pool directories on disk when actually building a dataset (R2-03).
-    if "build" in stages and not effective_reuse:
+    # Only require raw source pool directories on disk when actually building from raw pools (R2-03).
+    if "build" in stages and not effective_reuse and dataset_mode == "build":
         validate_build_config(expected_build_cfg)
 
     # Validate Mix9 Stage 1 / Stage 2 training plan whenever training is requested.
@@ -610,11 +654,69 @@ def run_experiment(
     if "build" in stages:
         if effective_reuse:
             # Fail closed: NEVER silently rebuild or overwrite an audited dataset in reuse mode.
-            ver = _verify_reusable_dataset(dataset_dir, expected_build_cfg_dict, verify_hashes=True)
+            ver = _verify_reusable_dataset(
+                dataset_dir,
+                expected_build_cfg_dict,
+                verify_hashes=True,
+                expected_value_relabel=value_relabel_resolved,
+            )
             record["stages"]["build"] = {
                 "status": "REUSED_VERIFIED",
                 "dataset_dir": str(dataset_dir),
                 **ver,
+            }
+        elif dataset_mode == "value_relabel":
+            assert value_relabel_resolved is not None
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(_REPO_ROOT)
+            src_ds_dir = Path(str(value_relabel_resolved["source_dataset"])).resolve()
+            # Fail closed: source dataset MUST already be a clean, audited non-relabel dataset matching dataset.yaml.
+            _verify_reusable_dataset(src_ds_dir, expected_build_cfg_dict, verify_hashes=True, expected_value_relabel=None)
+            rcmd = [
+                python_bin,
+                str(_REPO_ROOT / "datagen" / "nnue_value_relabel.py"),
+                "--src-dataset", str(src_ds_dir),
+                "--dst-dataset", str(dataset_dir),
+                "--weight", str(value_relabel_resolved["weight"]),
+                "--beta", str(value_relabel_resolved["beta"]),
+                "--shard-prefix", str(value_relabel_resolved["shard_prefix"]),
+                "--threads", str(value_relabel_resolved.get("eval_threads", 16)),
+                "--crosscheck-samples", str(value_relabel_resolved.get("crosscheck_samples", 200)),
+                "--overwrite",
+            ]
+            if value_relabel_resolved.get("eval_bin"):
+                rcmd.extend(["--eval-bin", str(value_relabel_resolved["eval_bin"])])
+            if engine_path is not None:
+                rcmd.extend(["--engine", str(engine_path)])
+            _run_cmd(rcmd, cwd=_REPO_ROOT, env=env, log_path=run_dir / "stage_build.log")
+            ds_val_out = run_dir / "pool_validation" / "built_dataset.json"
+            vcmd = [
+                python_bin,
+                str(_REPO_ROOT / "datagen" / "validate_pool.py"),
+                "--pool-dir", str(dataset_dir),
+                "--kind", "dataset",
+                "--max-shards", "8",
+                "--max-invalid-parity-frac", "0.0",
+                "--output", str(ds_val_out),
+            ]
+            if engine_path is not None and official_weight.is_file():
+                vcmd.extend([
+                    "--engine", str(engine_path),
+                    "--weight", str(official_weight),
+                    "--momoku-samples", str(momoku_samples),
+                ])
+            _run_cmd(vcmd, cwd=_REPO_ROOT, env=env, log_path=run_dir / "stage_build.log")
+            ver = _verify_reusable_dataset(
+                dataset_dir,
+                expected_build_cfg_dict,
+                verify_hashes=True,
+                expected_value_relabel=value_relabel_resolved,
+            )
+            record["stages"]["build"] = {
+                "status": "RELABELED_AND_AUDITED",
+                "dataset_dir": str(dataset_dir),
+                **ver,
+                "built_dataset_validation": str(ds_val_out),
             }
         else:
             env = dict(os.environ)
@@ -662,7 +764,10 @@ def run_experiment(
             if td_key in verified_train_dirs:
                 continue
             exp_cfg = expected_build_cfg_dict if td_path == dataset_dir else None
-            verified_train_dirs[td_key] = _verify_reusable_dataset(td_path, exp_cfg, verify_hashes=True)
+            exp_vr = value_relabel_resolved if td_path == dataset_dir else None
+            verified_train_dirs[td_key] = _verify_reusable_dataset(
+                td_path, exp_cfg, verify_hashes=True, expected_value_relabel=exp_vr
+            )
 
         dataset_build_ids = {k: str(v["build_id"]) for k, v in verified_train_dirs.items()}
 

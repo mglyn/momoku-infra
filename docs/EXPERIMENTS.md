@@ -163,6 +163,22 @@ Controlled 5M fast-iteration lab (`2.5M` MCTS + `2.5M` AB, `S1 140k BS=2048` →
         - **Stop-loss decision**: **Do NOT spend `~19.5h` RTX 5090 GPU time relabeling the remaining `1,186` shards of `AB-v4-wide-50k` at `400v`.** Keep `0v 8-sym b24` as the AB teacher and redirect compute toward (a) **Value × Policy 2×2 dual-network crossover** (`OFFICIAL` vs `P11`/`exp14b`, zero training) to partition the `-100 Elo` ceiling between Value and Policy, and (b) **higher inter-game decorrelation** (more independent games with sparse per-game sampling) / other orthogonal levers.
      4. **Experimental hygiene rule**: never compare a shard-sliced treatment against an un-sliced full-pool baseline without a matched-slice control; when a full-pool relabel exceeds a time window, report the exact full-pool runtime upfront rather than silently slicing shards.
 
+### 2.0f Value × Policy 2×2 Dual-Network Crossover Diagnostic (`P11_clean17m` vs `OFFICIAL`, 2026-12-25)
+
+Zero-training diagnostic cleanly partitioning the `~100 Elo` gap between `P11_clean17m` (`67eda1ba`) and `OFFICIAL` (`6bc0d1b0ff8e`) across Value and Policy heads. Executed on Alibaba Cloud `ecs.u2a-c1m2.16xlarge` (64 vCPU / 32 physical cores, AVX512-VNNI, `--workers 32`, `Hash=32`, `Threads=1`, `20+0.2` real clock, `500g`, `stc_tune_256.json`, `seed=20261221`, **`4/4 verify-games: PASS`**) using `momoku@b7e8cc5` patched with an optional diagnostic `NNUEPolicyFile` evaluator. To eliminate dual-accumulator NPS asymmetry, **both** sides explicitly loaded both `NNUEFile` and `NNUEPolicyFile` (`OFF+OFF` vs `OFF+P11` / `P11+OFF`), preceded on every node by an automated 4-corner UCI `eval` + `policy` + `depth 8` parity check (`SMOKE_4CORNER_PASS`: `OFF cp=-468`, `P11 cp=-666`, exact bit-identical `OFF+OFF == OFF` single):
+
+| Diagnostic Cell | Isolated Component | **True `WB6` `20+0.2`** (`W/D/L`, `Δd`, `NPS`, `gsha`) | **Default `20+0.2`** (`W/D/L`, `Δd`, `NPS`, `gsha`) |
+|---|---|---:|---:|
+| **Pure Value Gap** (`Val=P11 + Pol=OFF` vs `OFF+OFF`) | Value head only | **`-109.07 ± 26.64`** (`107/134/259`, `+0.11`, `-1.4%`, `9b18d6e8fb81`) | **`-63.95 ± 19.02`** (`57/295/148`, `-0.44`, `-3.5%`, `132629915006`) |
+| **Pure Policy Gap** (`Val=OFF + Pol=P11` vs `OFF+OFF`) | Policy head only | **`-22.27 ± 22.99`** (`154/160/186`, `-0.08`, `-3.5%`, `75532e99fe4f`) | **`-32.05 ± 17.58`** (`68/318/114`, `-0.47`, `-3.8%`, `4b74bb2854ca`) |
+| **Sum (`Value + Policy`)** | — | `-131.34` | **`-96.00`** |
+| *Reference full swap (`P11_clean17m` vs `OFFICIAL`)* | *Value + Policy* | *`-99.20 ± 25.26`* | *`-106.01 ± 18.81`* |
+| **Value share (by point estimate)** | — | **~83% (dominant bottleneck)** | **~67% (dominant bottleneck)** |
+
+*(Pentanomials `[LL, LD, DD/WL, WD, WW]`: `wb6_val_gap [75, 58, 78, 25, 14]`; `def_val_gap [22, 92, 102, 29, 5]`; `wb6_pol_gap [30, 54, 99, 52, 15]`; `def_pol_gap [9, 76, 121, 41, 3]`.)*
+
+**Strategic Conclusion**: **67%–83% of the remaining `~100 Elo` gap vs `OFFICIAL` resides in the Value head** (`-109.1` WB6 / `-64.0` Default), whereas the Policy head is already within `-22.3 ± 23.0` WB6 (95% CI straddling zero) and `-32.1 ± 17.6` Default even without `ab_bestmove_policy_weight=0.10`. Next priority is directly diagnosing whether the Value bottleneck is driven by **Value teacher/label quality** vs **board coverage/scale** (`lab5m_09_offval100` diagnostic ceiling test).
+
 ### 2.1 Two-Track 50,000-Node White-Box AB Ladder (2026-12-21)
 
 All evaluations below used `eval/model_checkup.py` (Track 1: 1,600-position frozen `1,600v` MCTS Oracle `oracle_bench_1600.jsonl`, `sha256: deaee556e17d`; Track 2: `50,000` nodes/move, `200` games = `100` pairs on `ltc_validate_256.json`, `PolicyLmrMax=0, RazorMaxDepth=0, FutilityMaxDepth=0, AspirationMinDepth=16, AspirationDeltaBase=200`, `verify-games: PASS`, search depth parity `37–40` ply). *(Methodology note: future iterative white-box screening should use `stc_tune_256.json` rather than `ltc_validate_256.json` to keep the held-out LTC book free of candidate-selection bias.)*
