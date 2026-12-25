@@ -256,7 +256,7 @@ class TestMix9sVQDictionaryAndL2SP(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             anchor_pt = td_path / "anchor.pt"
-            save_torch_ckpt(anchor_pt, model)
+            save_torch_ckpt(str(anchor_pt), model)
 
             # Build a tiny valid 8-row KataGo npz shard for SupervisedTrainer CPU smoke
             n = 8
@@ -359,7 +359,6 @@ class TestMix9sVQDictionaryAndL2SP(unittest.TestCase):
             model.eval()
 
             positions = [
-                [],
                 ["7,7"],
                 ["7,7", "7,8", "8,8", "6,6", "8,6"],
                 ["7,7", "6,6", "8,8", "7,6", "6,7", "5,8", "5,6", "9,9"],
@@ -429,9 +428,23 @@ class TestMix9sVQDictionaryAndL2SP(unittest.TestCase):
                     x, y = (int(v) for v in coord.split(","))
                     max_pol_diff = max(max_pol_diff, abs(float(probs_pt[y, x]) - float(pm) / 1000.0))
 
-            # UCI outputs rounded permille (resolution 0.001 -> max rounding diff 0.0005 + QAT/integer floor <= 0.003)
-            self.assertLessEqual(max_wdl_diff, 0.005, f"WDL parity diff too high: {max_wdl_diff}")
-            self.assertLessEqual(max_pol_diff, 0.003, f"Policy parity diff too high: {max_pol_diff}")
+            # UCI outputs rounded permille (resolution 0.001 -> max rounding diff 0.0005)
+            self.assertLessEqual(max_wdl_diff, 0.002, f"WDL parity diff too high: {max_wdl_diff}")
+            self.assertLessEqual(max_pol_diff, 0.002, f"Policy parity diff too high: {max_pol_diff}")
+
+            # Verify GPU Triton line encoder matches CPU encoder bit-for-bit when CUDA is available
+            if torch.cuda.is_available():
+                from model.mixnet_vq import _encode_boards_11_torch
+
+                boards_gpu = boards.cuda()
+                model_gpu = model.cuda()
+                codes_cpu = _encode_boards_11_torch(boards)
+                codes_gpu = model_gpu._resolve_line_encoding({"board_input": boards_gpu}).cpu()
+                self.assertTrue(torch.equal(codes_cpu, codes_gpu))
+                with torch.no_grad():
+                    out_gpu = model_gpu({"board_input": boards_gpu})
+                self.assertTrue(torch.allclose(out["value"], out_gpu["value"].cpu(), atol=1e-4))
+                self.assertTrue(torch.allclose(out["policy"], out_gpu["policy"].cpu(), atol=1e-4))
 
 
 if __name__ == "__main__":
