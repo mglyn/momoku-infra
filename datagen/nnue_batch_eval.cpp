@@ -4,9 +4,11 @@
 //   Repeated chunks:
 //     stdin  <- uint32 N (N == 0 or EOF terminates)
 //     stdin  <- N * 58 bytes: packed (own[29], opp[29]) big-endian bit-order planes (225 cells)
-//     stdout -> default:        N * 12 bytes:  float32[3]   = [W, L, D] softmax probabilities
-//     stdout -> --with-policy:  N * 912 bytes: float32[228] = [W, L, D] + 225-cell row-major Policy softmax
-//                               (0.0f on occupied cells; cell 112=(7,7)=1.0f on empty board, matching Momoku UCI)
+//     stdout -> default:            N * 12 bytes:  float32[3]   = [W, L, D] softmax probabilities
+//     stdout -> --with-policy:      N * 912 bytes: float32[228] = [W, L, D] + 225-cell row-major Policy softmax
+//                                   (0.0f on occupied cells; cell 112=(7,7)=1.0f on empty board, matching Momoku UCI)
+//     stdout -> --with-policy-lse:  N * 916 bytes: float32[229] = [W, L, D] + 225-cell Policy softmax + [lse]
+//                                   where lse = log(sum_{empty} exp(raw_logit)) (0.0f on empty board ply 0)
 //
 // Build against Momoku@b7e8cc5:
 //   g++ -O3 -DNDEBUG -std=c++20 -msse4.1 -mavx2 -mfma -ffp-contract=off -pthread \
@@ -70,9 +72,11 @@ void evalRange(const Momoku::NNUE::Weight& weight,
 			   float* outBuf,
 			   size_t begin,
 			   size_t end,
-			   bool withPolicy) {
+			   bool withPolicy,
+			   bool withPolicyLse) {
 	Momoku::NNUE::Accumulator acc(weight);
-	const size_t outStride = withPolicy ? static_cast<size_t>(3 + kCells) : 3u;
+	const size_t outStride = withPolicyLse ? static_cast<size_t>(3 + kCells + 1)
+										   : (withPolicy ? static_cast<size_t>(3 + kCells) : 3u);
 	int emptyCells[kCells];
 	float policyLogits[kCells];
 
@@ -110,6 +114,7 @@ void evalRange(const Momoku::NNUE::Weight& weight,
 		if (withPolicy) {
 			float* polOut = rowOut + 3;
 			std::memset(polOut, 0, static_cast<size_t>(kCells) * sizeof(float));
+			float lseVal = 0.0f;
 			if (movesApplied == 0) {
 				polOut[(kBoardSize / 2) * kBoardSize + (kBoardSize / 2)] = 1.0f;
 			} else if (emptyCount > 0) {
@@ -124,6 +129,7 @@ void evalRange(const Momoku::NNUE::Weight& weight,
 					sum += probs[k];
 				}
 				if (sum > 0.0) {
+					lseVal = static_cast<float>(static_cast<double>(maxLogit) + std::log(sum));
 					const double invSum = 1.0 / sum;
 					for (int k = 0; k < emptyCount; ++k)
 						polOut[emptyCells[k]] = static_cast<float>(probs[k] * invSum);
@@ -133,6 +139,8 @@ void evalRange(const Momoku::NNUE::Weight& weight,
 						polOut[emptyCells[k]] = u;
 				}
 			}
+			if (withPolicyLse)
+				rowOut[3 + kCells] = lseVal;
 		}
 
 		while (movesApplied > 0) {
@@ -149,6 +157,7 @@ int main(int argc, char** argv) {
 		std::string weightPath;
 		int numThreads = 8;
 		bool withPolicy = false;
+		bool withPolicyLse = false;
 		for (int i = 1; i < argc; ++i) {
 			std::string arg = argv[i];
 			if (arg == "--weight" && i + 1 < argc) {
@@ -157,8 +166,11 @@ int main(int argc, char** argv) {
 				numThreads = std::max(1, std::atoi(argv[++i]));
 			} else if (arg == "--with-policy") {
 				withPolicy = true;
+			} else if (arg == "--with-policy-lse") {
+				withPolicy = true;
+				withPolicyLse = true;
 			} else {
-				std::cerr << "Usage: nnue_batch_eval --weight <file.bin.lz4> [--threads N] [--with-policy]\n";
+				std::cerr << "Usage: nnue_batch_eval --weight <file.bin.lz4> [--threads N] [--with-policy] [--with-policy-lse]\n";
 				return 2;
 			}
 		}
@@ -170,7 +182,8 @@ int main(int argc, char** argv) {
 		// Freestyle ruleMaskBit == 1u
 		auto loaded = Momoku::NNUE::loadNetwork(weightPath.c_str(), 1u, false);
 		const Momoku::NNUE::Weight& weight = *loaded.weight;
-		const size_t outStride = withPolicy ? static_cast<size_t>(3 + kCells) : 3u;
+		const size_t outStride = withPolicyLse ? static_cast<size_t>(3 + kCells + 1)
+											   : (withPolicy ? static_cast<size_t>(3 + kCells) : 3u);
 
 		std::vector<uint8_t> inBuf;
 		std::vector<float> outBuf;
@@ -191,14 +204,14 @@ int main(int argc, char** argv) {
 			}
 			const int effThreads = std::min<int>(numThreads, static_cast<int>(n));
 			if (effThreads <= 1) {
-				evalRange(weight, inBuf.data(), outBuf.data(), 0, n, withPolicy);
+				evalRange(weight, inBuf.data(), outBuf.data(), 0, n, withPolicy, withPolicyLse);
 			} else {
 				std::vector<std::thread> workers;
 				workers.reserve(effThreads);
 				for (int t = 0; t < effThreads; ++t) {
 					const size_t b = (static_cast<size_t>(n) * t) / effThreads;
 					const size_t e = (static_cast<size_t>(n) * (t + 1)) / effThreads;
-					workers.emplace_back(evalRange, std::cref(weight), inBuf.data(), outBuf.data(), b, e, withPolicy);
+					workers.emplace_back(evalRange, std::cref(weight), inBuf.data(), outBuf.data(), b, e, withPolicy, withPolicyLse);
 				}
 				for (auto& th : workers)
 					th.join();

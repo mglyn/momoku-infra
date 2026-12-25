@@ -191,6 +191,11 @@ def load_experiment_spec(spec_path: Path) -> dict[str, Any]:
             raise ValueError(f"Experiment spec {spec_path} value_relabel.policy_beta must be in [0, 1], got {pbeta_raw!r}")
         if float(beta_raw) <= 0.0 and float(pbeta_raw) <= 0.0:
             raise ValueError(f"Experiment spec {spec_path} value_relabel requires beta > 0 or policy_beta > 0")
+        save_lse_raw = vr.get("save_policy_lse", False)
+        if not isinstance(save_lse_raw, bool):
+            raise ValueError(f"Experiment spec {spec_path} value_relabel.save_policy_lse must be bool, got {save_lse_raw!r}")
+        if save_lse_raw and float(pbeta_raw) <= 0.0:
+            raise ValueError(f"Experiment spec {spec_path} value_relabel.save_policy_lse=true requires policy_beta > 0")
     elif raw.get("value_relabel") is not None:
         raise ValueError(f"Experiment spec {spec_path} sets value_relabel without dataset_mode='value_relabel'")
     return raw
@@ -376,6 +381,12 @@ def _verify_reusable_dataset(
         if not _values_equal(got_pbeta, exp_pbeta):
             raise RuntimeError(
                 f"Dataset {dataset_dir} value_relabel.policy_beta={got_pbeta!r} != expected={exp_pbeta!r}"
+            )
+        exp_save_lse = bool(expected_value_relabel.get("save_policy_lse", False))
+        got_save_lse = bool(got_vr.get("save_policy_lse", False))
+        if got_save_lse != exp_save_lse:
+            raise RuntimeError(
+                f"Dataset {dataset_dir} value_relabel.save_policy_lse={got_save_lse!r} != expected={exp_save_lse!r}"
             )
         exp_w = Path(str(expected_value_relabel["weight"]))
         if str(got_vr.get("weight_name") or "") != exp_w.name:
@@ -743,6 +754,8 @@ def run_experiment(
                 "--crosscheck-samples", str(value_relabel_resolved.get("crosscheck_samples", 200)),
                 "--overwrite",
             ]
+            if value_relabel_resolved.get("save_policy_lse"):
+                rcmd.append("--save-policy-lse")
             if value_relabel_resolved.get("eval_bin"):
                 rcmd.extend(["--eval-bin", str(value_relabel_resolved["eval_bin"])])
             if engine_path is not None:

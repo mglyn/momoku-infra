@@ -93,6 +93,7 @@ if _HAS_TRITON:
         policy_i16_ptr,    # [N, HW] int16
         value_ptr,         # [N, 3] float32
         stm_ptr,           # [N, 1] int8
+        policy_lse_ptr,    # [N] float32 (unused when HAS_POLICY_LSE=False)
         perm_ptr,          # [N] int64
         sym_all_ptr,       # [N] int32 (unused when HAS_SYM=False)
         sym_perm_ptr,      # [NUM_SYMS, HW] int32
@@ -101,8 +102,10 @@ if _HAS_TRITON:
         out_policy_ptr,    # [B, HW] float32
         out_value_ptr,     # [B, 3] float32
         out_stm_ptr,       # [B, 1] float32
+        out_policy_lse_ptr,# [B] float32 (unused when HAS_POLICY_LSE=False)
         BS: tl.constexpr,
         HAS_SYM: tl.constexpr,
+        HAS_POLICY_LSE: tl.constexpr,
         PACKED_BYTES: tl.constexpr,
         HW: tl.constexpr,
         HW_PAD: tl.constexpr,
@@ -143,6 +146,9 @@ if _HAS_TRITON:
         tl.store(out_value_ptr + b.to(tl.int64) * 3 + v_lane, v_vals, mask=v_mask)
         stm_val = tl.load(stm_ptr + row).to(tl.float32)
         tl.store(out_stm_ptr + b.to(tl.int64), stm_val)
+        if HAS_POLICY_LSE:
+            lse_val = tl.load(policy_lse_ptr + row).to(tl.float32)
+            tl.store(out_policy_lse_ptr + b.to(tl.int64), lse_val)
 
     @triton.jit
     def _increment_i64_kernel(ptr):
@@ -157,13 +163,14 @@ def _load_one_shard(
     value_td_level: int,
     expected_hw: int,
     expected_packed_bytes: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     """Read one KataGo .npz shard into compact lossless arrays with strict dtype/range checks."""
     with np.load(path) as data:
         packed = data["binaryInputNCHWPacked"]
         g_in = data["globalInputNC"]
         g_tgt = data["globalTargetsNC"]
         p_tgt = data["policyTargetsNCMove"]
+        has_lse = "policyLseN" in data.files
 
         n, _, n_bytes = packed.shape
         if n == 0:
@@ -172,6 +179,7 @@ def _load_one_shard(
                 np.empty((0, 1), dtype=np.int8),
                 np.empty((0, 3), dtype=np.float32),
                 np.empty((0, expected_hw), dtype=np.int16),
+                np.empty((0,), dtype=np.float32) if has_lse else None,
             )
         bsize = int(round((n_bytes * 8) ** 0.5))
         if bsize * bsize != expected_hw or n_bytes != expected_packed_bytes:
@@ -191,11 +199,23 @@ def _load_one_shard(
         else:
             keep = np.array([(int(h), int(w)) in boardsizes for h, w in zip(bh, bw)], dtype=bool)
 
+        pol_lse_raw: np.ndarray | None = None
+        if has_lse:
+            pol_lse_raw = data["policyLseN"]
+            if pol_lse_raw.ndim != 1 or int(pol_lse_raw.shape[0]) != n:
+                raise ValueError(f"Shard {path} policyLseN has shape {pol_lse_raw.shape}, expected ({n},)")
+            if not np.issubdtype(pol_lse_raw.dtype, np.floating):
+                raise ValueError(f"Shard {path} policyLseN has non-floating dtype {pol_lse_raw.dtype}")
+            if not np.all(np.isfinite(pol_lse_raw)):
+                raise ValueError(f"Shard {path} policyLseN contains non-finite values")
+
         if not np.all(keep):
             packed = packed[keep]
             g_in = g_in[keep]
             g_tgt = g_tgt[keep]
             p_tgt = p_tgt[keep]
+            if pol_lse_raw is not None:
+                pol_lse_raw = pol_lse_raw[keep]
 
         board_packed = np.ascontiguousarray(packed[:, 1:3, :], dtype=np.uint8)
         if g_in.shape[1] == 1:
@@ -232,7 +252,8 @@ def _load_one_shard(
                     "refusing to silently overflow (use --dataset-type batched_katago_numpy)."
                 )
         pol = np.ascontiguousarray(pol_slice, dtype=np.int16)
-        return board_packed, stm, val, pol
+        pol_lse = np.ascontiguousarray(pol_lse_raw, dtype=np.float32) if pol_lse_raw is not None else None
+        return board_packed, stm, val, pol, pol_lse
 
 
 class _GpuTensorResumeStream:
@@ -273,6 +294,7 @@ class _GpuTensorResumeStream:
             "apply_symmetry": ds.apply_symmetry,
             "shuffle": bool(ds.shuffle),
             "drop_last": bool(ds.drop_last),
+            "has_policy_lse": ds.policy_lse is not None,
             "storage_tier": ds.storage_tier,
             "seed": seed,
         }
@@ -403,13 +425,21 @@ class GpuKatagoTensorDataset(IterableDataset):
             raise ValueError("gpu_katago_tensor loaded 0 matching rows")
         self.num_rows = total_rows
 
+        lse_flags = [c[4] is not None for c in chunks if c[0].shape[0] > 0]
+        if any(lse_flags) and not all(lse_flags):
+            raise ValueError(
+                "gpu_katago_tensor detected mixed shards: some shards contain policyLseN and others do not"
+            )
+        has_policy_lse = bool(lse_flags and all(lse_flags))
+
         board_np = np.empty((total_rows, 2, self.packed_bytes), dtype=np.uint8)
         stm_np = np.empty((total_rows, 1), dtype=np.int8)
         val_np = np.empty((total_rows, 3), dtype=np.float32)
         pol_np = np.empty((total_rows, self.hw), dtype=np.int16)
+        lse_np = np.empty((total_rows,), dtype=np.float32) if has_policy_lse else None
         offset = 0
         for i in range(len(chunks)):
-            bp, st, vt, pt = chunks[i]
+            bp, st, vt, pt, plse = chunks[i]
             chunks[i] = None  # release per-shard buffers progressively to curb peak RAM
             m = bp.shape[0]
             if m == 0:
@@ -418,17 +448,24 @@ class GpuKatagoTensorDataset(IterableDataset):
             stm_np[offset : offset + m] = st
             val_np[offset : offset + m] = vt
             pol_np[offset : offset + m] = pt
+            if lse_np is not None:
+                assert plse is not None
+                lse_np[offset : offset + m] = plse
             offset += m
         del chunks
 
-        total_bytes = board_np.nbytes + stm_np.nbytes + val_np.nbytes + pol_np.nbytes
+        total_bytes = (
+            board_np.nbytes + stm_np.nbytes + val_np.nbytes + pol_np.nbytes
+            + (lse_np.nbytes if lse_np is not None else 0)
+        )
         total_gib = total_bytes / (1024.0 ** 3)
 
         # Tier 1: GPU VRAM resident (0 H2D, ~0.07 ms/batch).
         # Tier 2: Pageable host RAM + 3-slot pinned staging ring with per-slot CUDA events (~6.5 MB total).
         self.storage_tier = "cpu"
         self.device = torch.device("cpu")
-        self._pin_ring: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] | None = None
+        self.policy_lse: torch.Tensor | None = None
+        self._pin_ring: list[tuple[torch.Tensor, ...]] | None = None
         self._pin_events: list[torch.cuda.Event] = []
         self._pin_event_recorded: list[bool] = []
         self._pin_slot = 0
@@ -453,6 +490,9 @@ class GpuKatagoTensorDataset(IterableDataset):
                 del val_np
                 self.policy_i16 = torch.from_numpy(pol_np).to(self.device)
                 del pol_np
+                if lse_np is not None:
+                    self.policy_lse = torch.from_numpy(lse_np).to(self.device)
+                    del lse_np
                 self.storage_tier = "gpu_vram"
             else:
                 # Keep full dataset in normal pageable CPU tensors (no 20+ GiB mlock);
@@ -462,6 +502,8 @@ class GpuKatagoTensorDataset(IterableDataset):
                 self.stm_input = torch.from_numpy(stm_np)
                 self.value_target = torch.from_numpy(val_np)
                 self.policy_i16 = torch.from_numpy(pol_np)
+                if lse_np is not None:
+                    self.policy_lse = torch.from_numpy(lse_np)
                 num_slots = 3
                 self._pin_ring = [
                     (
@@ -470,6 +512,7 @@ class GpuKatagoTensorDataset(IterableDataset):
                         torch.empty((self.batch_size, 3), dtype=torch.float32, pin_memory=True),
                         torch.empty((self.batch_size, 1), dtype=torch.int8, pin_memory=True),
                         torch.empty((self.batch_size,), dtype=torch.int32, pin_memory=True),
+                        torch.empty((self.batch_size,), dtype=torch.float32, pin_memory=True),
                     )
                     for _ in range(num_slots)
                 ]
@@ -483,6 +526,8 @@ class GpuKatagoTensorDataset(IterableDataset):
             self.stm_input = torch.from_numpy(stm_np)
             self.value_target = torch.from_numpy(val_np)
             self.policy_i16 = torch.from_numpy(pol_np)
+            if lse_np is not None:
+                self.policy_lse = torch.from_numpy(lse_np)
 
         sym_type = "default" if self.apply_symmetry is True else (self.apply_symmetry or "default")
         self._sym_perm_np = build_d4_perm_table(self.board_h, self.board_w, sym_type)
@@ -556,6 +601,7 @@ class GpuKatagoTensorDataset(IterableDataset):
         """Materialize one ready-to-train batch dict from row indices and optional D4 sym ids."""
         bs = int(idx.shape[0])
         has_sym = sym_ids is not None
+        lse_out: torch.Tensor | None = None
 
         if self.storage_tier == "gpu_vram" and _HAS_TRITON:
             out_board = torch.empty((bs, 2, self.board_h, self.board_w), dtype=torch.int8, device=self.device)
@@ -579,6 +625,8 @@ class GpuKatagoTensorDataset(IterableDataset):
                 )
             val = self.value_target.index_select(0, idx)
             stm = self.stm_input.index_select(0, idx).to(torch.float32)
+            if self.policy_lse is not None:
+                lse_out = self.policy_lse.index_select(0, idx)
         elif self.storage_tier == "pinned_ram" and _HAS_TRITON:
             idx_cpu = idx.cpu() if idx.is_cuda else idx
             if self._pin_ring is not None and bs <= self._pin_ring[0][0].shape[0]:
@@ -587,16 +635,20 @@ class GpuKatagoTensorDataset(IterableDataset):
                 if self._pin_event_recorded[slot]:
                     # Wait only if the prior async H2D DMA from this ring slot is still in flight.
                     self._pin_events[slot].synchronize()
-                pin_bp, pin_pol, pin_val, pin_stm, pin_sym = (t[:bs] for t in self._pin_ring[slot])
+                pin_bp, pin_pol, pin_val, pin_stm, pin_sym, pin_lse = (t[:bs] for t in self._pin_ring[slot])
                 torch.index_select(self.board_packed, 0, idx_cpu, out=pin_bp)
                 torch.index_select(self.policy_i16, 0, idx_cpu, out=pin_pol)
                 torch.index_select(self.value_target, 0, idx_cpu, out=pin_val)
                 torch.index_select(self.stm_input, 0, idx_cpu, out=pin_stm)
+                if self.policy_lse is not None:
+                    torch.index_select(self.policy_lse, 0, idx_cpu, out=pin_lse)
                 with torch.cuda.device(self.device):
                     bp_gpu = pin_bp.to(self.device, non_blocking=True)
                     pol_gpu = pin_pol.to(self.device, non_blocking=True)
                     val = pin_val.to(self.device, non_blocking=True)
                     stm = pin_stm.to(self.device, non_blocking=True).to(torch.float32)
+                    if self.policy_lse is not None:
+                        lse_out = pin_lse.to(self.device, non_blocking=True)
                     if has_sym:
                         if sym_ids.is_cuda:
                             sym_arg = sym_ids
@@ -612,6 +664,8 @@ class GpuKatagoTensorDataset(IterableDataset):
                 pol_gpu = self.policy_i16.index_select(0, idx_cpu).to(self.device, non_blocking=True)
                 val = self.value_target.index_select(0, idx_cpu).to(self.device, non_blocking=True)
                 stm = self.stm_input.index_select(0, idx_cpu).to(self.device, non_blocking=True).to(torch.float32)
+                if self.policy_lse is not None:
+                    lse_out = self.policy_lse.index_select(0, idx_cpu).to(self.device, non_blocking=True)
                 sym_arg = sym_ids.to(self.device, non_blocking=True) if has_sym else self._sym_perm
             local_idx = torch.arange(bs, device=self.device, dtype=torch.int64)
             out_board = torch.empty((bs, 2, self.board_h, self.board_w), dtype=torch.int8, device=self.device)
@@ -651,6 +705,8 @@ class GpuKatagoTensorDataset(IterableDataset):
             out_policy = torch.from_numpy(pol_norm.reshape(bs, self.board_h, self.board_w)).to(self.device)
             val = self.value_target.index_select(0, idx_cpu).to(self.device)
             stm = self.stm_input.index_select(0, idx_cpu).to(self.device, dtype=torch.float32)
+            if self.policy_lse is not None:
+                lse_out = self.policy_lse.index_select(0, idx_cpu).to(self.device)
 
         bs_t, ri_t = self._get_static_meta(bs)
         batch = {
@@ -660,6 +716,8 @@ class GpuKatagoTensorDataset(IterableDataset):
             "value_target": val,
             "policy_target": out_policy,
         }
+        if lse_out is not None:
+            batch["policy_lse"] = lse_out
         if ri_t is not None:
             batch["rule_index"] = ri_t
         return batch
@@ -679,6 +737,8 @@ class GpuKatagoTensorDataset(IterableDataset):
             "value_target": torch.empty((bs, 3), dtype=torch.float32, device=self.device),
             "policy_target": torch.empty((bs, self.board_h, self.board_w), dtype=torch.float32, device=self.device),
         }
+        if self.policy_lse is not None:
+            static_batch["policy_lse"] = torch.empty((bs,), dtype=torch.float32, device=self.device)
         if ri_t is not None:
             static_batch["rule_index"] = ri_t
         perm_buf = torch.empty((self.num_rows,), dtype=torch.int64, device=self.device)
@@ -723,7 +783,10 @@ class GpuKatagoTensorDataset(IterableDataset):
         """Single-kernel GPU gather+unpack+D4 into fixed buffers (100% CUDA-Graph capturable)."""
         bs = self.batch_size
         has_sym = sym_buf is not None
+        has_lse = self.policy_lse is not None
         sym_arg = sym_buf if has_sym else self._sym_perm
+        lse_src_arg = self.policy_lse if has_lse else self.value_target
+        lse_dst_arg = static_batch["policy_lse"] if has_lse else static_batch["stm_input"]
         hw_pad = triton.next_power_of_2(self.hw)
         with torch.cuda.device(self.device):
             _gather_unpack_d4_static_kernel[(bs,)](
@@ -731,6 +794,7 @@ class GpuKatagoTensorDataset(IterableDataset):
                 self.policy_i16,
                 self.value_target,
                 self.stm_input,
+                lse_src_arg,
                 perm_buf,
                 sym_arg,
                 self._sym_perm,
@@ -739,8 +803,10 @@ class GpuKatagoTensorDataset(IterableDataset):
                 static_batch["policy_target"],
                 static_batch["value_target"],
                 static_batch["stm_input"],
+                lse_dst_arg,
                 BS=bs,
                 HAS_SYM=has_sym,
+                HAS_POLICY_LSE=has_lse,
                 PACKED_BYTES=self.packed_bytes,
                 HW=self.hw,
                 HW_PAD=hw_pad,
