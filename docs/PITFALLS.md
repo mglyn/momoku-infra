@@ -139,6 +139,15 @@ Every item below was hit, root-caused, and verified experimentally during FlashK
   2. Never pick `ab_draw_keep_prob` blindly — compute it against the **post-parity-filter** MCTS draw rate (targeting `mean_d ≈ 0.29–0.31` when pairing with `MCTS-v3-gold`), and generate fresh 0-handicap MCTS pools with higher tactical decisiveness rather than relying on `MCTS-v3-gold` alone.
   3. Keep `ab_bestmove_policy_weight = 0.10` as the candidate baseline for the next round (`+20.15 Elo` True `WB6` point estimate in `exp14b` vs `exp14a`; confirm via direct H2H / `0.15–0.20` sweep before permanently locking), and do not enable full-strength global `value_direction_lambda = 0.10` (`+39.16 Elo` Default but `-27.63 Elo` True `WB6` in `exp15`).
 
+### 3.13 Non-Orthogonal `policy_lse_loss` Gradient ($\nabla_z \operatorname{LSE}(z) = p_i$) & Premature Full-Scale Runs (`distill_15m_off_vp_lse`)
+- **Symptom**: `distill_15m_off_vp_lse` (`policy_lse_lambda = 0.02`, `policy_reg_lambda = 0.0`) successfully eliminated `76%` of per-position raw-logit gauge drift (`std(dLSE): 1.734 → 0.417`, `ply_slope_drift: -2.940 → +0.022`, Default `ply[0,50)` depth `-1.95 → +0.11..+0.33`, NPS `-3.7% → +0.2%`), **yet** degraded S2 `p_loss` by `+20%` (`0.0407 → 0.0488`), opening `0-12` KL by `+30%` (`0.061 → 0.079`), Oracle `Top-1 / Only-1` by `-1.00pp / -1.14pp`, `WB6` from `+2.08 → -9.73`, and `Default` remained `-35.56 ± 16.21` (`ply >= 50` depth collapsed to `-1.12 ply`).
+- **Mathematical root cause**: Confusing shift-invariance of `KL(softmax(z), q)` under $z \mapsto z + c\mathbf{1}$ with gradient orthogonality of `LSE(z)`:
+  - $\frac{\partial \operatorname{LSE}(z)}{\partial z_i} = p_i = \operatorname{softmax}(z)_i$, so $\langle \nabla_z \operatorname{KL}, \nabla_z \operatorname{LSE} \rangle = \sum_i (p_i - q_i) p_i \neq 0$.
+  - On sharp/only-move positions where $p_1 \approx 0.80$, ~80% of the `LSE` penalty hits the single `#1` move $z_1$ rather than shifting all empty cells uniformly — directly fighting `KL`, flattening `z_1 - z_3` (`late only=T` `top3` inflated `+0.61`: `6.75 vs 6.14`), and hurting Policy accuracy.
+- **Rules**:
+  1. **Do NOT use `policy_lse_lambda = 0.02`** (or any heavy `LSE` penalty) as a gauge regularizer. Any logit-space gauge loss intended to be orthogonal to `KL` MUST have uniform gradient along $\mathbf{1}_E$ — i.e., per-position empty-cell mean $\bar{z}_{\text{empty}} = \frac{1}{|E|}\sum_{i\in E} z_i$ ($\langle \nabla_z \operatorname{KL}, \nabla_z \bar{z}_{\text{empty}}\rangle \equiv 0$) — and must still be checked for shared-trunk (`feature_sum`) interference.
+  2. **Always run a short diagnostic smoke check** (verifying `p_loss`, `v_loss`, and ply-banded raw logits show zero KL regression) **before** committing an 85-minute full-scale training run for any new auxiliary loss.
+
 ---
 
 ## 4. Infrastructure & Ops Pitfalls
