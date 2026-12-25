@@ -4,27 +4,6 @@
 Implements P2 (Stockfish `perf_sigmoid_fitter`-style calibration + zero hard `{0,1}` outcome
 contamination + draw-head preservation + optional anchor replay mixing) for fine-tuning
 `Mix9sVQDictionaryNet` from `OFFICIAL` (`0.00 Elo`) with L2-SP anchoring.
-
-Pipeline stages:
-  1. Stream `momoku_ab_datagen.py` v2 `.jsonl.gz` games with strict exact-score filtering
-     (`v >= 2`, `bd == ""`, `pt == 0`, `dp >= min_depth`, legal non-overlapping coordinates,
-     no pre-existing 5-in-a-row), game-level `max_rows_per_game` diversity cap, Stockfish-style
-     `decided-accept` downsampling (`|sc| >= decided_cp`), and strict D4 holdout exclusion
-     (Oracle + LTC opening book).
-  2. Game-grouped deterministic split into `train` and `val` (zero same-game leakage).
-  3. Exact `OFFICIAL` static `(W_off, L_off, D_off)` and empty-only soft `policy_off`
-     evaluation via P1 `Mix9sVQDictionaryNet` (GPU batched `BS=4096`, CPU fallback).
-  4. Automatic temperature fitting on training non-mate exact positions (`|sc| < mate_cp`):
-       - `T_game`: minimizes BCE(y_game, sigmoid(sc / T))  [Stockfish perf_sigmoid_fitter]
-       - `T_off` : minimizes BCE(q_off,  sigmoid(sc / T))  [matches OFFICIAL static cp scale]
-       - `T_cp_median`: diagnostic ratio matching median(|sc|) / median(|cp_off|) * 200
-  5. Draw-preserving 3-class `(W, L, D)` target reconstruction:
-       D_max(q) = 2 * min(q, 1 - q)
-       D_target = clip(D_off * D_max(q) / max(D_max(q_off), 1e-3), 0, min(0.95*D_max(q), 0.85))
-       W_target = q - 0.5 * D_target,  L_target = (1 - q) - 0.5 * D_target
-     (Mate scores `|sc| >= mate_cp` map to `q in {0.998, 0.002}` with `D_target = 0.0`.)
-  6. Optional anchor replay mixing (`--replay-dir`, `--replay-ratio`) into train shards,
-     deterministic shuffle, atomic `.npz` writing, and comprehensive `calibration_report.json`.
 """
 
 from __future__ import annotations
@@ -71,7 +50,8 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def _parse_xy(mv: Any) -> tuple[int, int] | None:
+def _parse_move_idx(mv: Any) -> int | None:
+    """Parse move in 'x,y', [x, y], or flat int [0, 224] into cell index y*15 + x."""
     if isinstance(mv, str) and "," in mv:
         parts = mv.split(",", 1)
         try:
@@ -79,7 +59,20 @@ def _parse_xy(mv: Any) -> tuple[int, int] | None:
         except ValueError:
             return None
         if 0 <= x < BOARD_SIZE and 0 <= y < BOARD_SIZE:
-            return x, y
+            return y * BOARD_SIZE + x
+        return None
+    if isinstance(mv, (list, tuple)) and len(mv) == 2:
+        try:
+            x, y = int(mv[0]), int(mv[1])
+        except (TypeError, ValueError):
+            return None
+        if 0 <= x < BOARD_SIZE and 0 <= y < BOARD_SIZE:
+            return y * BOARD_SIZE + x
+        return None
+    if isinstance(mv, int) and not isinstance(mv, bool):
+        if 0 <= mv < HW:
+            return mv
+        return None
     return None
 
 
@@ -93,18 +86,30 @@ def _pack_boards_3ch(own_u8: np.ndarray, opp_u8: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(np.packbits(planes, axis=2, bitorder="big"), dtype=np.uint8)
 
 
-def _d4_keys_from_own_opp(own_u8: np.ndarray, opp_u8: np.ndarray) -> np.ndarray:
-    """Compute exact 58-bit D4 canonical keys matching datagen/dataset_profile.py."""
+def _d4_keys_58_bytes(own_u8: np.ndarray, opp_u8: np.ndarray) -> list[bytes]:
+    """Compute fixed-length 58-byte D4 canonical keys matching dataset_profile.py (P1-01)."""
     if own_u8.shape[0] == 0:
-        return np.empty((0,), dtype=np.uint64)
-    return _d4_canonical_keys_58(own_u8.astype(np.uint8, copy=False), opp_u8.astype(np.uint8, copy=False))
+        return []
+    keys_s58 = _d4_canonical_keys_58(
+        own_u8.astype(np.uint8, copy=False),
+        opp_u8.astype(np.uint8, copy=False),
+    )
+    # Extract exact 58-byte rows (never strip trailing null bytes via S58.tolist())
+    raw_u8 = keys_s58.view(np.uint8).reshape(own_u8.shape[0], 58)
+    return [raw_u8[i].tobytes() for i in range(raw_u8.shape[0])]
+
+
+def _game_content_key(moves: list[str]) -> int:
+    """Stable 64-bit signed game identity from full move sequence (P1-04)."""
+    digest = hashlib.blake2b(" ".join(moves).encode("ascii"), digest_size=8).digest()
+    return int.from_bytes(digest, byteorder="little", signed=True)
 
 
 def load_holdout_d4_keys(
     exclude_jsonl: list[str] | None = None,
     exclude_openings_json: list[str] | None = None,
-) -> set[int]:
-    """Load D4 canonical 58-bit keys from held-out Oracle JSONL and opening-book JSON files."""
+) -> set[bytes]:
+    """Load fixed 58-byte D4 canonical keys from held-out Oracle JSONL & opening books."""
     own_rows: list[np.ndarray] = []
     opp_rows: list[np.ndarray] = []
 
@@ -115,22 +120,25 @@ def load_holdout_d4_keys(
         if not p.is_file():
             raise FileNotFoundError(f"Holdout JSONL not found: {p}")
         with p.open("r", encoding="utf-8") as f:
-            for line in f:
+            for line_no, line in enumerate(f, start=1):
                 s = line.strip()
                 if not s:
                     continue
                 obj = json.loads(s)
-                mvs = obj.get("moves") or obj.get("move_list")
-                if not isinstance(mvs, list) or not mvs:
+                if "moves" in obj:
+                    mvs = obj["moves"]
+                elif "move_list" in obj:
+                    mvs = obj["move_list"]
+                else:
                     continue
+                if not isinstance(mvs, list):
+                    raise ValueError(f"Holdout JSONL {p}:{line_no} has non-list moves: {mvs!r}")
                 pts = []
                 for mv in mvs:
-                    xy = _parse_xy(mv)
-                    if xy is None:
-                        continue
-                    pts.append(xy[1] * BOARD_SIZE + xy[0])
-                if not pts:
-                    continue
+                    idx = _parse_move_idx(mv)
+                    if idx is None:
+                        raise ValueError(f"Holdout JSONL {p}:{line_no} has unparseable move {mv!r}")
+                    pts.append(idx)
                 own = np.zeros(HW, dtype=np.uint8)
                 opp = np.zeros(HW, dtype=np.uint8)
                 stm = len(pts) & 1
@@ -156,9 +164,10 @@ def load_holdout_d4_keys(
                 continue
             pts = []
             for mv in mvs:
-                xy = _parse_xy(mv)
-                if xy is not None:
-                    pts.append(xy[1] * BOARD_SIZE + xy[0])
+                idx = _parse_move_idx(mv)
+                if idx is None:
+                    raise ValueError(f"Holdout openings JSON {p} has unparseable move {mv!r}")
+                pts.append(idx)
             for k in range(3, len(pts) + 1):
                 own = np.zeros(HW, dtype=np.uint8)
                 opp = np.zeros(HW, dtype=np.uint8)
@@ -173,8 +182,7 @@ def load_holdout_d4_keys(
 
     if not own_rows:
         return set()
-    keys = _d4_keys_from_own_opp(np.stack(own_rows, axis=0), np.stack(opp_rows, axis=0))
-    return set(int(k) for k in keys.tolist())
+    return set(_d4_keys_58_bytes(np.stack(own_rows, axis=0), np.stack(opp_rows, axis=0)))
 
 
 def fit_sigmoid_temperature(
@@ -185,10 +193,10 @@ def fit_sigmoid_temperature(
     t_max: float = 1200.0,
     tol: float = 1e-3,
 ) -> tuple[float, float]:
-    """Find T in [t_min, t_max] minimizing mean BCE(targets_q, sigmoid(scores_cp / T)).
+    """Find T in [t_min, t_max] minimizing exact unclipped BCE(targets_q, sigmoid(scores_cp / T)).
 
-    Uses exact 1-D golden-section search in log(T) space (convex in 1/T, zero external deps).
-    Returns `(best_T, best_bce)`.
+    Unclipped BCE is strictly convex in 1/T (unimodal in log T); max(z, 0) - z*y + log1p(exp(-|z|))
+    is numerically stable for arbitrarily large finite |z| without distorting extreme-score convexity (P2-02).
     """
     sc = np.asarray(scores_cp, dtype=np.float64)
     y = np.clip(np.asarray(targets_q, dtype=np.float64), 1e-7, 1.0 - 1e-7)
@@ -198,12 +206,10 @@ def fit_sigmoid_temperature(
         raise ValueError(f"Invalid temperature bracket [{t_min}, {t_max}]")
 
     def _bce(temp: float) -> float:
-        z = np.clip(sc / temp, -40.0, 40.0)
-        # Numerically stable BCE: max(z, 0) - z*y + log(1 + exp(-|z|))
+        z = sc / temp
         loss = np.maximum(z, 0.0) - z * y + np.log1p(np.exp(-np.abs(z)))
         return float(np.mean(loss))
 
-    # Golden-section search on log(T)
     lo = math.log(t_min)
     hi = math.log(t_max)
     phi = (math.sqrt(5.0) - 1.0) / 2.0
@@ -239,28 +245,38 @@ def reconstruct_wld_preserving_draw(
     Guarantees on every row:
       - W >= 0, L >= 0, D >= 0, W + L + D == 1.0
       - W + 0.5 * D == q_target (up to FP32 rounding)
-      - When q_target == q_off and not is_mate (with D_off <= cap), (W, L, D) == wld_off exactly
+      - Exact identity: when not is_mate and |q_target - q_off| <= 1e-12, preserves wld_off exactly (P2-03)
+      - For shifted non-mate rows, strictly enforces D <= min(max_draw_ratio * D_max(q), max_draw_cap)
       - When is_mate is True, D == 0.0
     """
-    q = np.clip(np.asarray(q_target, dtype=np.float64), NON_MATE_Q_EPS, 1.0 - NON_MATE_Q_EPS)
+    q_in = np.asarray(q_target, dtype=np.float64)
     off = np.asarray(wld_off, dtype=np.float64)
     mate = np.asarray(is_mate, dtype=bool)
 
     d_off = np.clip(off[:, 2], 0.0, 1.0)
-    q_off = np.clip(off[:, 0] + 0.5 * d_off, NON_MATE_Q_EPS, 1.0 - NON_MATE_Q_EPS)
-    d_max_off = np.maximum(2.0 * np.minimum(q_off, 1.0 - q_off), 1e-3)
+    w_off = np.clip(off[:, 0], 0.0, 1.0)
+    l_off = np.clip(off[:, 1], 0.0, 1.0)
+    off_sum = np.maximum(w_off + l_off + d_off, 1e-12)
+    off_norm = np.stack([w_off / off_sum, l_off / off_sum, d_off / off_sum], axis=1)
+    q_off = off_norm[:, 0] + 0.5 * off_norm[:, 2]
+
+    q = np.clip(q_in, NON_MATE_Q_EPS, 1.0 - NON_MATE_Q_EPS)
+    d_max_off = np.maximum(2.0 * np.minimum(q_off, 1.0 - q_off), 1e-6)
     d_max_tgt = 2.0 * np.minimum(q, 1.0 - q)
 
-    d_scaled = d_off * (d_max_tgt / d_max_off)
+    d_scaled = off_norm[:, 2] * (d_max_tgt / d_max_off)
     d_upper = np.minimum(max_draw_ratio * d_max_tgt, max_draw_cap)
-    # Preserve exact identity when q == q_off even if d_off slightly exceeds max_draw_ratio * d_max_off
-    d_upper = np.maximum(d_upper, np.minimum(d_off, d_max_tgt - 1e-6))
     d_tgt = np.where(mate, 0.0, np.clip(d_scaled, 0.0, np.maximum(d_upper, 0.0)))
 
     w_tgt = np.clip(q - 0.5 * d_tgt, 0.0, 1.0)
     l_tgt = np.clip((1.0 - q) - 0.5 * d_tgt, 0.0, 1.0)
     s = w_tgt + l_tgt + d_tgt
     out = np.stack([w_tgt / s, l_tgt / s, d_tgt / s], axis=1)
+
+    # Exact identity rows (non-mate and unshifted q) preserve normalized OFFICIAL WLD directly
+    is_identity = (~mate) & (np.abs(q_in - q_off) <= 1e-12)
+    if np.any(is_identity):
+        out[is_identity] = off_norm[is_identity]
     return out.astype(np.float32)
 
 
@@ -275,12 +291,19 @@ def quantize_policy_probs_i16(probs: np.ndarray, total_sum: int = POLICY_QUANT_S
     floored = np.floor(scaled).astype(np.int32)
     rem = total_sum - floored.sum(axis=1)
     frac = scaled - floored
-    # Distribute remainder deterministically to largest fractional parts
     for i in range(n):
         r = int(rem[i])
         if r > 0:
-            top_idx = np.argpartition(-frac[i], r - 1)[:r]
-            floored[i, top_idx] += 1
+            # Only allocate remainder onto positive-probability cells (never occupied 0-prob cells)
+            nz = np.flatnonzero(p[i] > 0.0)
+            if nz.size >= r:
+                order = np.argpartition(-frac[i, nz], r - 1)[:r]
+                floored[i, nz[order]] += 1
+            else:
+                floored[i, nz] += 1
+                left = r - int(nz.size)
+                if left > 0 and nz.size > 0:
+                    floored[i, nz[int(np.argmax(p[i, nz]))]] += left
         elif r < 0:
             nz = np.flatnonzero(floored[i] > 0)
             drop_idx = nz[np.argsort(frac[i, nz])[: (-r)]]
@@ -314,10 +337,13 @@ def evaluate_official_reference(
     device: torch.device,
     batch_size: int = 4096,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Evaluate exact OFFICIAL static WLD [N, 3] and empty-only policy probs [N, 225]."""
+    """Evaluate exact OFFICIAL static WLD [N, 3] and quantized empty-only policy [N, 2, 226] int16.
+
+    Quantizing policy per batch avoids holding a full [N, 225] float32/float64 matrix in RAM (P3-03).
+    """
     n = int(own_u8.shape[0])
     wld_out = np.empty((n, 3), dtype=np.float32)
-    pol_out = np.empty((n, HW), dtype=np.float32)
+    pol_i16_out = np.empty((n, 2, HW + 1), dtype=np.int16)
 
     for start in range(0, n, batch_size):
         end = min(start + batch_size, n)
@@ -335,9 +361,9 @@ def evaluate_official_reference(
         probs = probs / probs.sum(dim=1, keepdim=True).clamp(min=1e-12)
 
         wld_out[start:end] = wld.cpu().numpy()
-        pol_out[start:end] = probs.cpu().numpy()
+        pol_i16_out[start:end] = quantize_policy_probs_i16(probs.cpu().numpy())
 
-    return wld_out, pol_out
+    return wld_out, pol_i16_out
 
 
 def extract_ab_positions(
@@ -350,7 +376,7 @@ def extract_ab_positions(
     decided_cp: int = 1000,
     decided_keep_prob: float = 0.30,
     max_positions: int = 0,
-    holdout_keys: set[int] | None = None,
+    holdout_keys: set[bytes] | None = None,
     seed: int = 20261226,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """Stream Momoku AB v2 `.jsonl.gz` shards into validated position arrays."""
@@ -386,7 +412,6 @@ def extract_ab_positions(
         "rows_kept": 0,
     }
 
-    game_id = 0
     stop_early = False
     for fp in files:
         if stop_early:
@@ -436,17 +461,12 @@ def extract_ab_positions(
                 game_over = False
 
                 for ply, sq in enumerate(mv):
-                    xy = _parse_xy(sq)
-                    if xy is None:
+                    idx = _parse_move_idx(sq)
+                    if idx is None or board[idx] != 0 or game_over:
                         illegal = True
                         break
-                    x, y = xy
-                    idx = y * BOARD_SIZE + x
-                    if board[idx] != 0 or game_over:
-                        illegal = True
-                        break
+                    x, y = idx % BOARD_SIZE, idx // BOARD_SIZE
 
-                    # Before placing move `ply`, record position if inside search region & exact
                     if ply >= op:
                         k = ply - op
                         if (
@@ -499,15 +519,16 @@ def extract_ab_positions(
                 if holdout:
                     b_own = np.stack([r[0] for r in cand_rows], axis=0)
                     b_opp = np.stack([r[1] for r in cand_rows], axis=0)
-                    keys = _d4_keys_from_own_opp(b_own, b_opp)
+                    keys = _d4_keys_58_bytes(b_own, b_opp)
                     filtered = []
-                    for r, key in zip(cand_rows, keys.tolist()):
-                        if int(key) in holdout:
+                    for r, key in zip(cand_rows, keys):
+                        if key in holdout:
                             stats["rows_dropped_holdout"] += 1
                         else:
                             filtered.append(r)
                     cand_rows = filtered
 
+                gkey = _game_content_key([str(m) for m in mv])
                 for own_v, opp_v, stm_v, score_v, depth_v, ply_v, yg_v in cand_rows:
                     own_list.append(own_v)
                     opp_list.append(opp_v)
@@ -516,12 +537,11 @@ def extract_ab_positions(
                     dp_list.append(depth_v)
                     ply_list.append(ply_v)
                     y_game_list.append(yg_v)
-                    gid_list.append(game_id)
+                    gid_list.append(gkey)
                     stats["rows_kept"] += 1
                     if max_positions > 0 and stats["rows_kept"] >= max_positions:
                         stop_early = True
                         break
-                game_id += 1
 
     if not own_list:
         raise RuntimeError("Extracted 0 valid AB positions after filtering")
@@ -539,14 +559,60 @@ def extract_ab_positions(
     return arrays, stats
 
 
+def _normalize_replay_chunk(
+    pk: np.ndarray,
+    gi: np.ndarray,
+    pt: np.ndarray,
+    gt: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Normalize both compact ([N,1]/[N,1,226]/[N,27]) and full ([N,19]/[N,2,226]/[N,64]) shards (P1-02)."""
+    n = int(pk.shape[0])
+    if pk.ndim != 3 or pk.shape[1:] != (3, PACKED_BYTES):
+        raise ValueError(f"Unsupported replay binaryInputNCHWPacked shape {pk.shape}")
+
+    # Normalize globalInputNC -> [N, 19] float32 with STM at col 5
+    if gi.ndim != 2 or gi.shape[0] != n:
+        raise ValueError(f"Unsupported replay globalInputNC shape {gi.shape}")
+    if gi.shape[1] == 1:
+        gi_out = np.zeros((n, 19), dtype=np.float32)
+        gi_out[:, 5] = gi[:, 0].astype(np.float32)
+    elif gi.shape[1] == 19:
+        gi_out = np.ascontiguousarray(gi, dtype=np.float32)
+    else:
+        raise ValueError(f"Unsupported replay globalInputNC width {gi.shape[1]} (expected 1 or 19)")
+
+    # Normalize policyTargetsNCMove -> [N, 2, 226] int16
+    if pt.ndim != 3 or pt.shape[0] != n or pt.shape[2] != HW + 1:
+        raise ValueError(f"Unsupported replay policyTargetsNCMove shape {pt.shape}")
+    if pt.shape[1] == 1:
+        pt_out = np.zeros((n, 2, HW + 1), dtype=np.int16)
+        pt_out[:, 0, :] = pt[:, 0, :].astype(np.int16)
+    elif pt.shape[1] == 2:
+        pt_out = np.ascontiguousarray(pt, dtype=np.int16)
+    else:
+        raise ValueError(f"Unsupported replay policyTargetsNCMove channels {pt.shape[1]} (expected 1 or 2)")
+
+    # Normalize globalTargetsNC -> [N, 64] float32 preserving value_td_level 0..4 slots
+    if gt.ndim != 2 or gt.shape[0] != n or gt.shape[1] < 19:
+        raise ValueError(f"Unsupported replay globalTargetsNC shape {gt.shape} (expected width >= 19)")
+    if gt.shape[1] == 64:
+        gt_out = np.ascontiguousarray(gt, dtype=np.float32)
+    else:
+        gt_out = np.zeros((n, 64), dtype=np.float32)
+        copy_w = min(int(gt.shape[1]), 64)
+        gt_out[:, :copy_w] = gt[:, :copy_w].astype(np.float32)
+
+    return np.ascontiguousarray(pk, dtype=np.uint8), gi_out, pt_out, gt_out
+
+
 def _load_replay_sample(
     replay_dir: Path,
     target_rows: int,
     *,
-    holdout_keys: set[int],
+    holdout_keys: set[bytes],
     seed: int,
 ) -> dict[str, np.ndarray]:
-    """Deterministically sample anchor-replay rows from existing KataGo `.npz` shards."""
+    """Deterministically sample anchor-replay rows across shards with two-pass remainder fill (P2-05)."""
     if target_rows <= 0:
         return {}
     shards = sorted(p for p in replay_dir.iterdir() if p.is_file() and p.name.endswith(".npz"))
@@ -561,44 +627,62 @@ def _load_replay_sample(
     gin_chunks = []
     pol_chunks = []
     gtgt_chunks = []
+    leftover_pool: list[tuple[Path, np.ndarray]] = []
     collected = 0
 
+    def _take_indices(sp: Path, sel: np.ndarray, need: int):
+        with np.load(sp) as z:
+            pk = z["binaryInputNCHWPacked"][sel]
+            gi = z["globalInputNC"][sel]
+            pt = z["policyTargetsNCMove"][sel]
+            gt = z["globalTargetsNC"][sel]
+        pk, gi, pt, gt = _normalize_replay_chunk(pk, gi, pt, gt)
+        if holdout_keys and pk.shape[0] > 0:
+            own_u8 = np.unpackbits(pk[:, 1, :], axis=1, count=HW, bitorder="big")
+            opp_u8 = np.unpackbits(pk[:, 2, :], axis=1, count=HW, bitorder="big")
+            keys = _d4_keys_58_bytes(own_u8, opp_u8)
+            keep = np.array([k not in holdout_keys for k in keys], dtype=bool)
+            pk, gi, pt, gt = pk[keep], gi[keep], pt[keep], gt[keep]
+        if pk.shape[0] > need:
+            pk, gi, pt, gt = pk[:need], gi[:need], pt[:need], gt[:need]
+        return pk, gi, pt, gt
+
+    # Pass 1: balanced per-shard quota
     for idx in order:
         if collected >= target_rows:
             break
         sp = shards[int(idx)]
         with np.load(sp) as z:
-            packed = z["binaryInputNCHWPacked"]
-            g_in = z["globalInputNC"]
-            p_tgt = z["policyTargetsNCMove"]
-            g_tgt = z["globalTargetsNC"]
-            n = int(packed.shape[0])
-            if n == 0:
-                continue
-            take = min(n, per_shard_quota, target_rows - collected + 64)
-            sel = rng.choice(n, size=take, replace=False) if take < n else np.arange(n)
-            pk = np.ascontiguousarray(packed[sel], dtype=np.uint8)
-            gi = np.ascontiguousarray(g_in[sel], dtype=np.float32)
-            pt = np.ascontiguousarray(p_tgt[sel], dtype=np.int16)
-            gt = np.ascontiguousarray(g_tgt[sel], dtype=np.float32)
-
-            if holdout_keys:
-                own_u8 = np.unpackbits(pk[:, 1, :], axis=1, count=HW, bitorder="big")
-                opp_u8 = np.unpackbits(pk[:, 2, :], axis=1, count=HW, bitorder="big")
-                keys = _d4_keys_from_own_opp(own_u8, opp_u8)
-                keep = np.array([int(k) not in holdout_keys for k in keys.tolist()], dtype=bool)
-                pk, gi, pt, gt = pk[keep], gi[keep], pt[keep], gt[keep]
-
-            if pk.shape[0] == 0:
-                continue
-            need = target_rows - collected
-            if pk.shape[0] > need:
-                pk, gi, pt, gt = pk[:need], gi[:need], pt[:need], gt[:need]
+            n = int(z["binaryInputNCHWPacked"].shape[0])
+        if n == 0:
+            continue
+        perm_rows = rng.permutation(n)
+        take = min(n, per_shard_quota, target_rows - collected + 64)
+        sel = perm_rows[:take]
+        if take < n:
+            leftover_pool.append((sp, perm_rows[take:]))
+        pk, gi, pt, gt = _take_indices(sp, sel, target_rows - collected)
+        if pk.shape[0] > 0:
             packed_chunks.append(pk)
             gin_chunks.append(gi)
             pol_chunks.append(pt)
             gtgt_chunks.append(gt)
             collected += int(pk.shape[0])
+
+    # Pass 2: top up deficit from unpicked rows if uneven shard sizes left us short
+    if collected < target_rows and leftover_pool:
+        for sp, rem_idx in leftover_pool:
+            if collected >= target_rows:
+                break
+            need = target_rows - collected
+            sel = rem_idx[: min(rem_idx.size, need + 64)]
+            pk, gi, pt, gt = _take_indices(sp, sel, need)
+            if pk.shape[0] > 0:
+                packed_chunks.append(pk)
+                gin_chunks.append(gi)
+                pol_chunks.append(pt)
+                gtgt_chunks.append(gt)
+                collected += int(pk.shape[0])
 
     if not packed_chunks:
         raise RuntimeError(f"Collected 0 replay rows from {replay_dir}")
@@ -627,6 +711,22 @@ def _pack_gin_19(stm_i8: np.ndarray) -> np.ndarray:
     return g
 
 
+def _prepare_clean_split_dir(split_dir: Path, *, overwrite: bool) -> None:
+    """Guard against mixing stale shards into reused output directories (P1-03)."""
+    if not split_dir.exists():
+        split_dir.mkdir(parents=True, exist_ok=True)
+        return
+    existing = sorted(p for p in split_dir.iterdir() if p.is_file() and p.name.endswith(".npz"))
+    if existing:
+        if not overwrite:
+            raise FileExistsError(
+                f"Output split directory {split_dir} already contains {len(existing)} .npz shard(s); "
+                "use a fresh --output-dir or pass --overwrite explicitly."
+            )
+        for p in existing:
+            p.unlink()
+
+
 def _write_npz_shards(
     out_dir: Path,
     *,
@@ -637,8 +737,9 @@ def _write_npz_shards(
     rows_per_shard: int,
     prefix: str,
     shuffle_seed: int | None = None,
+    overwrite: bool = False,
 ) -> list[str]:
-    out_dir.mkdir(parents=True, exist_ok=True)
+    _prepare_clean_split_dir(out_dir, overwrite=overwrite)
     n = int(packed.shape[0])
     if shuffle_seed is not None and n > 1:
         perm = np.random.default_rng(shuffle_seed).permutation(n)
@@ -690,6 +791,7 @@ def build_calibrated_ab_dataset(
     batch_size: int = 4096,
     seed: int = 20261226,
     use_cpu: bool = False,
+    overwrite: bool = False,
 ) -> dict[str, Any]:
     """Run full P2 calibrated AB dataset pipeline and return calibration_report dict."""
     if not (0.0 <= ab_blend <= 1.0):
@@ -702,6 +804,16 @@ def build_calibrated_ab_dataset(
         raise ValueError(f"replay_ratio must be in [0, 1), got {replay_ratio}")
     if replay_ratio > 0.0 and replay_dir is None:
         raise ValueError("replay_ratio > 0 requires --replay-dir")
+
+    # Fail fast before expensive GPU pass if output directory already contains stale shards (P1-03)
+    for sub in ("tdata", "vdata"):
+        sub_p = output_dir / sub
+        if sub_p.exists() and not overwrite:
+            if any(p.is_file() and p.name.endswith(".npz") for p in sub_p.iterdir()):
+                raise FileExistsError(
+                    f"Output split directory {sub_p} already contains .npz shards; "
+                    "use a fresh --output-dir or pass --overwrite."
+                )
 
     holdout_keys = load_holdout_d4_keys(exclude_jsonl, exclude_openings_json)
     arrays, extract_stats = extract_ab_positions(
@@ -719,47 +831,57 @@ def build_calibrated_ab_dataset(
 
     device = torch.device("cuda" if (not use_cpu and torch.cuda.is_available()) else "cpu")
     off_model = load_official_dict_model(official_weight, device)
-    wld_off, pol_off = evaluate_official_reference(
+    wld_off, pol_all = evaluate_official_reference(
         off_model, arrays["own"], arrays["opp"], device=device, batch_size=batch_size
     )
 
-    # Game-grouped deterministic split so train and val NEVER share any game
+    # Content-keyed game-grouped split so identical games never cross train/val (P1-04)
     unique_games = np.unique(arrays["game_id"])
     if unique_games.size < 2:
-        raise ValueError("Need at least 2 valid games to form disjoint train/val splits")
+        raise ValueError("Need at least 2 distinct valid games to form disjoint train/val splits")
     g_rng = np.random.default_rng(seed + 17)
     g_perm = g_rng.permutation(unique_games)
     n_val_games = max(1, int(round(unique_games.size * val_frac)))
+    if n_val_games >= unique_games.size:
+        n_val_games = unique_games.size - 1
     val_game_set = set(int(g) for g in g_perm[:n_val_games].tolist())
     is_val = np.array([int(g) in val_game_set for g in arrays["game_id"].tolist()], dtype=bool)
     is_train = ~is_val
 
     scores = arrays["score"].astype(np.float64)
     is_mate = np.abs(scores) >= MATE_CP_THRESHOLD
-    q_off = np.clip(wld_off[:, 0].astype(np.float64) + 0.5 * wld_off[:, 2].astype(np.float64), NON_MATE_Q_EPS, 1.0 - NON_MATE_Q_EPS)
+    q_off = np.clip(
+        wld_off[:, 0].astype(np.float64) + 0.5 * wld_off[:, 2].astype(np.float64),
+        NON_MATE_Q_EPS,
+        1.0 - NON_MATE_Q_EPS,
+    )
     y_game = arrays["y_game"].astype(np.float64)
 
-    # Fit temperatures strictly on TRAIN non-mate exact positions (zero val leakage!)
+    # Fit temperatures strictly on TRAIN non-mate exact positions — never leak val (P2-04)
     fit_mask = is_train & (~is_mate)
-    if int(fit_mask.sum()) < 2:
-        fit_mask = ~is_mate
-    if int(fit_mask.sum()) < 2:
-        raise RuntimeError("Need at least 2 non-mate exact positions to fit calibration temperature")
+    has_fit = int(fit_mask.sum()) >= 2
+    if has_fit:
+        t_game, bce_game = fit_sigmoid_temperature(scores[fit_mask], y_game[fit_mask])
+        t_off, bce_off = fit_sigmoid_temperature(scores[fit_mask], q_off[fit_mask])
+        cp_off_fit = 200.0 * np.log(q_off[fit_mask] / (1.0 - q_off[fit_mask]))
+        med_sc = float(np.median(np.abs(scores[fit_mask])))
+        med_off = float(np.median(np.abs(cp_off_fit)))
+        t_cp_median = 200.0 * (med_sc / med_off) if med_off > 1e-6 else 200.0
+    else:
+        t_game = bce_game = t_off = bce_off = t_cp_median = None
 
-    t_game, bce_game = fit_sigmoid_temperature(scores[fit_mask], y_game[fit_mask])
-    t_off, bce_off = fit_sigmoid_temperature(scores[fit_mask], q_off[fit_mask])
-
-    cp_off_fit = 200.0 * np.log(q_off[fit_mask] / (1.0 - q_off[fit_mask]))
-    med_sc = float(np.median(np.abs(scores[fit_mask])))
-    med_off = float(np.median(np.abs(cp_off_fit)))
-    t_cp_median = 200.0 * (med_sc / med_off) if med_off > 1e-6 else 200.0
-
-    if cp_scale == "auto-off":
-        t_used = t_off
-    elif cp_scale == "auto-game":
-        t_used = t_game
-    elif cp_scale == "auto-geo":
-        t_used = math.sqrt(t_game * t_off)
+    if cp_scale in ("auto-off", "auto-game", "auto-geo"):
+        if not has_fit:
+            raise RuntimeError(
+                f"--cp-scale={cp_scale!r} requires at least 2 non-mate exact rows in train split, "
+                f"got {int(fit_mask.sum())}"
+            )
+        if cp_scale == "auto-off":
+            t_used = float(t_off)
+        elif cp_scale == "auto-game":
+            t_used = float(t_game)
+        else:
+            t_used = math.sqrt(float(t_game) * float(t_off))
     else:
         t_used = float(cp_scale)
         if not (math.isfinite(t_used) and t_used > 0.0):
@@ -778,10 +900,8 @@ def build_calibrated_ab_dataset(
 
     wld_target = reconstruct_wld_preserving_draw(q_target, wld_off, is_mate)
 
-    # Assemble KataGo arrays
     packed_all = _pack_boards_3ch(arrays["own"], arrays["opp"])
     gin_all = _pack_gin_19(arrays["stm"])
-    pol_all = quantize_policy_probs_i16(pol_off)
     gtgt_all = _pack_gtgt_all_td(wld_target)
 
     tr_packed = packed_all[is_train]
@@ -794,13 +914,14 @@ def build_calibrated_ab_dataset(
     va_pol = pol_all[is_val]
     va_gtgt = gtgt_all[is_val]
 
+    replay_rows_requested = 0
     replay_rows_added = 0
     if replay_ratio > 0.0 and replay_dir is not None:
         n_ab_train = int(tr_packed.shape[0])
-        n_replay = int(round(n_ab_train * (replay_ratio / (1.0 - replay_ratio))))
+        replay_rows_requested = int(round(n_ab_train * (replay_ratio / (1.0 - replay_ratio))))
         rep = _load_replay_sample(
             replay_dir,
-            n_replay,
+            replay_rows_requested,
             holdout_keys=holdout_keys,
             seed=seed + 99,
         )
@@ -820,6 +941,7 @@ def build_calibrated_ab_dataset(
         rows_per_shard=rows_per_shard,
         prefix="p2_ab_train",
         shuffle_seed=seed + 101,
+        overwrite=overwrite,
     )
     val_shards = _write_npz_shards(
         output_dir / "vdata",
@@ -830,9 +952,9 @@ def build_calibrated_ab_dataset(
         rows_per_shard=rows_per_shard,
         prefix="p2_ab_val",
         shuffle_seed=None,
+        overwrite=overwrite,
     )
 
-    # Diagnostics
     q_tgt_nm = q_target[~is_mate]
     q_off_nm = q_off[~is_mate]
     cp_tgt_nm = 200.0 * np.log(q_tgt_nm / (1.0 - q_tgt_nm))
@@ -848,6 +970,7 @@ def build_calibrated_ab_dataset(
             "mean_abs_q_diff": round(float(diff_abs[m].mean()), 4) if int(m.sum()) > 0 else None,
         }
 
+    train_total = int(tr_packed.shape[0])
     report = {
         "schema": "momoku-p2-calibrated-ab-v1",
         "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -860,8 +983,11 @@ def build_calibrated_ab_dataset(
             "total_ab_rows": int(scores.size),
             "train_ab_rows": int(is_train.sum()),
             "val_ab_rows": int(is_val.sum()),
+            "replay_rows_requested": replay_rows_requested,
             "replay_rows_added": replay_rows_added,
-            "train_total_rows": int(tr_packed.shape[0]),
+            "replay_ratio_target": replay_ratio,
+            "replay_ratio_actual": round(replay_rows_added / train_total, 4) if train_total > 0 else 0.0,
+            "train_total_rows": train_total,
             "train_shards": train_shards,
             "val_shards": val_shards,
             "unique_games": int(unique_games.size),
@@ -869,11 +995,11 @@ def build_calibrated_ab_dataset(
         },
         "calibration": {
             "cp_scale_mode": cp_scale,
-            "T_game": round(t_game, 3),
-            "bce_game": round(bce_game, 5),
-            "T_off": round(t_off, 3),
-            "bce_off": round(bce_off, 5),
-            "T_cp_median_diag": round(t_cp_median, 3),
+            "T_game": round(t_game, 3) if t_game is not None else None,
+            "bce_game": round(bce_game, 5) if bce_game is not None else None,
+            "T_off": round(t_off, 3) if t_off is not None else None,
+            "bce_off": round(bce_off, 5) if bce_off is not None else None,
+            "T_cp_median_diag": round(t_cp_median, 3) if t_cp_median is not None else None,
             "T_used": round(t_used, 3),
             "ab_blend": ab_blend,
             "outcome_weight": outcome_weight,
@@ -923,6 +1049,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--batch-size", type=int, default=4096)
     ap.add_argument("--seed", type=int, default=20261226)
     ap.add_argument("--use-cpu", action="store_true")
+    ap.add_argument("--overwrite", action="store_true", help="Remove existing .npz shards in output-dir before writing")
     args = ap.parse_args(argv)
 
     report = build_calibrated_ab_dataset(
@@ -948,6 +1075,7 @@ def main(argv: list[str] | None = None) -> int:
         batch_size=args.batch_size,
         seed=args.seed,
         use_cpu=args.use_cpu,
+        overwrite=args.overwrite,
     )
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0
