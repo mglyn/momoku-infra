@@ -179,6 +179,50 @@ Zero-training diagnostic cleanly partitioning the `~100 Elo` gap between `P11_cl
 
 **Strategic Conclusion**: Across both tracks, swapping the Value head alone accounts for the majority of the single-swap Elo drop (`-109.1` WB6 / `-64.0` Default; normalized single-swap shares `~83%` WB6 and `~67%` Default, noting full-swap interaction and sampling noise remain unseparated because full-swap references `-99.20 / -106.01` come from separate matches), whereas the Policy head alone is within `-22.3 ± 23.0` WB6 (95% CI straddling zero) and `-32.1 ± 17.6` Default even without `ab_bestmove_policy_weight=0.10`. Value is therefore the primary optimization bottleneck; the next step (`lab5m_09_offval100`) tests whether this Value bottleneck is dominated by **Value teacher/label quality** vs **board coverage/scale**.
 
+### 2.0g `lab5m_09_offval100` Offline Value-Ceiling Diagnostic (2026-12-25)
+
+**Diagnostic Only (`diagnostic_only: true`, not a production recipe)**: Built via `scripts/run_experiment.py` (`dataset_mode: value_relabel`, `origin/main @ f100aa9`) from `ds_lab5m_00_base` (`build_id: 20261224T103811Z_fcfdba5e`, `5,000,000` rows). Preserves all `5,000,000` boards and Policy targets **bit-for-bit**, replacing only Value WLD (`beta=1.0`) with `OFFICIAL` (`mix9svqfreestyle_bsmix.bin.lz4`, `6bc0d1b0ff8e`) static forward WLD via C++20 AVX2 `datagen/nnue_batch_eval.cpp`:
+- **Relabeled dataset (`ds_lab5m_09_offval100`, `build_id: 20261225T070834Z_03da6cc4`)**: `old_mean_wld = [0.35273, 0.30598, 0.34128]` → `new_mean_wld = [0.37890, 0.30751, 0.31359]` (`soft_draw_frac = 10.28%`, `near_mate_frac = 8.30%`, `moderate_frac = 47.69%`). Mandatory Momoku UCI `eval` cross-check: `200` samples (`100` even + `100` odd ply), **`max_abs_diff = 0.00084 <= 0.0025` (`PASS`)**.
+- **Trained model (`lab5m_09_offval100`, SHA-256 `d11b32cc8611e9b8`)**: Exact `lab5m_00_base` S1 `140k` + S2 `20k` schedule on RTX 5090 D v2 (`32m25s` total end-to-end).
+
+**Oracle Track 1 (`oracle_bench_1600.jsonl`, `1,600v` MCTS)**:
+
+| Model | `Sp_all` | `MAE_v` | `RMSE_v` | `mean_d` | `cp_std` | `cp_p90` | `bal_D` | `bal_Sp` | `vct_Sp` | `dec_p90` | `Top-1` | `Top-3` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`OFFICIAL`** | `0.6864` | `0.3094` | `0.4396` | `0.2707` | `434.2` | `692.1` | `0.3718` | `0.1329` | `0.7317` | `1216.6` | `51.94%` | `77.00%` |
+| `lab5m_00_base` (`5M` old Value) | `0.6416` | `0.3173` | `0.4720` | `0.3231` | `587.0` | `1023.2` | `0.4542` | `0.0717` | `0.6408` | `1664.5` | `49.81%` | `75.62%` |
+| **`lab5m_09_offval100`** (`5M` `OFFICIAL` Value, same Policy) | **`0.6669`** | `0.3213` | **`0.4515`** | **`0.2777`** | **`389.0`** | **`601.1`** | **`0.3743`** | `0.0642` | **`0.7013`** | **`1070.9`** | **`51.38%`** | `74.44%` |
+
+**Real-Clock Double-Track Evaluation (`momoku@b7e8cc5`, `20+0.2` Clock, `500` games = `250` pairs on `stc_tune_256.json`, `4/4 verify-games: PASS`)**:
+
+| Matchup | **True `WB6` `20+0.2`** (`W/D/L`, `Δd`, `NPS`, `gsha`) | **Default `20+0.2`** (`W/D/L`, `Δd`, `NPS`, `gsha`) |
+|---|---:|---:|
+| *Ref: `lab5m_00_base` (`5M`) vs `OFFICIAL`* | *`-148.85 ± 29.74`* (`+0.49`) | *`-150.51 ± 23.62`* (`-0.45`) |
+| *Ref: `P11_clean17m` (`17M`) vs `OFFICIAL`* | *`-99.20 ± 25.26`* (`+0.42`) | *`-106.01 ± 18.81`* (`+0.09`) |
+| **`lab5m_09_offval100` vs `OFFICIAL`** | **`-57.50 ± 23.50`** (`127/164/209`, `+0.03`, `+5.3%`, `90ebdc9164c6`) | **`-88.74 ± 19.32`** (`53/269/178`, **`-3.03`**, `0.0%`, `6f8ad1bd0284`) |
+| **`lab5m_09_offval100` vs `lab5m_00_base`** (direct H2H) | **`+74.79 ± 24.87`** (`5.89σ`, `227/152/121`, `-0.03`, `-0.5%`, `b6cc3bcf9d8a`) | **`+57.50 ± 20.07`** (`5.62σ`, `154/274/72`, `-1.55`, `-3.9%`, `2f452fe4a291`) |
+
+*(Pentanomials `[LL, LD, DD/WL, WD, WW]`: `wb6_vs_off [40, 63, 98, 37, 12]`; `def_vs_off [26, 104, 89, 31, 0]`; `wb6_vs_00base [14, 29, 94, 63, 50]`; `def_vs_00base [7, 32, 105, 84, 22]`.)*
+
+**Label-Divergence Anatomy (first `10` shards = `499,591` identical boards of `ds_lab5m_00_base` vs `ds_lab5m_09_offval100`)**:
+
+| Slice | Rows | `old_D` vs `off_D` | `old\|v\|` vs `off\|v\|` | `corr(v)` | `MAE_v` | `\|Δv\|>0.5` | `old \|v\|>0.95` vs `off \|v\|>0.95` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `ply 0–12` | `91,402` | `0.2905` vs `0.2333` | `0.4458` vs `0.3175` | `0.7754` | `0.2636` | `14.10%` | **`13.19%` vs `5.40%`** (`2.44×`) |
+| `ply 13–25` | `143,590` | `0.2900` vs `0.2534` | `0.5573` vs `0.4153` | `0.8283` | `0.2710` | **`16.49%`** | **`27.26%` vs `11.49%`** (`2.37×`) |
+| `ply 26–40` | `127,201` | `0.3430` vs `0.3180` | `0.5710` vs `0.4611` | `0.8727` | `0.2363` | `12.69%` | **`32.10%` vs `13.70%`** (`2.34×`) |
+| `bal \|off_v\|<0.20` (`32.8%`) | `163,713` | `0.5523` vs `0.4865` | `0.2626` vs `0.0937` | — | `0.2572` | **`16.55%`** | — |
+| `mod 0.20–0.60` (`38.1%`) | `190,290` | `0.3786` vs `0.3470` | `0.4724` vs `0.3713` | — | `0.3137` | **`17.97%`** | — |
+| `decis >=0.90` (`15.0%`) | `75,175` | `0.0039` vs `0.0118` | `0.9912` vs `0.9759` | — | `0.0229` | `0.12%` | — |
+
+**Definitive Attribution Conclusions**:
+1. **Value Teacher/Label Quality Is the #1 Bottleneck (Outweighing 3.4× Data Scale)**: On bit-identical `5M` boards & Policy, upgrading only the Value target delivers **`+74.79 ± 24.87` WB6 (`5.89σ`) / `+57.50 ± 20.07` Default (`5.62σ`)** direct H2H over `lab5m_00_base`, and closes **`+91.35` WB6 / `+61.77` Default** vs `OFFICIAL` (`-148.85 → -57.50` WB6; `-150.51 → -88.74` Default) — beating the `3.4×` larger `17M` `P11_clean17m` (`-99.20` WB6 / `-106.01` Default) by **`+41.7` WB6 / `+17.3` Default**.
+2. **Exact Pathology of Our `0.75 × 0v b24` Value Teacher**: Compared against `OFFICIAL` static Value on the same `5M` boards, our `0v b24`-dominated targets exhibit **`2.34×–2.44×` excess `|v|>0.95` near-mate saturation in `ply 0–40`** (`27.3%–32.1%` vs `11.5%–13.7%`), `16.6%–18.0%` severe divergence (`|Δv|>0.5`) across the `70.9%` balanced/moderate midgame regime, and `+6.6pp` draw inflation on balanced positions (`0.5523` vs `0.4865`). Forcing a local-window Mix9sVQ NNUE to fit global-VCF-assisted `0v b24` hard tactical jumps inflates `cp_std` (`587` vs `389`), degrades `RMSE_v` (`0.4720` vs `0.4515`) and `vct_Sp` (`0.6408` vs `0.7013`), and induces fake over-pruning (`lab5m_00_base` searched `+1.55 ply` deeper in Default yet lost `-57.5 Elo`).
+3. **Remaining Gap Decomposition (`-57.5` WB6 / `-88.7` Default)**:
+   - In **`True WB6`**, subtracting the `~22–30 Elo` `5M` Policy gap (from §2.0f) leaves only **`~25–35 Elo`** of pure Value gap attributable to `5M` board/game coverage (`bal_Sp` remained `0.064` vs `0.133`).
+   - In **`Default`**, the extra `-31.2 Elo` lag vs WB6 coincides with a **`-3.03 ply`** depth deficit (`24.93` vs `27.96`) driven by uncalibrated Policy logit shift (`raw_logit_near_mean_shift = +1.816`, `recommended_policy_lmr_bias = 532`, reducing Policy-LMR/pruning) plus softer `cp_std` (`389` vs `434`).
+4. **Actionable Non-Distillation Engineering Direction**: The root fix is **not** distilling `OFFICIAL`, but replacing the `75%`-weighted `0v KataGo b24` Value target with **AB-search-native, local-capacity-calibrated Value supervision** (e.g., testing pure/dominant AB search `cp` + MCTS soft value without `0v b24` Value KD — keeping `b24` for Policy only — plus temperature softening / non-VCF-shortcut value targets, paired with low rows/game board diversity and Policy logit gauge alignment).
+
 ### 2.1 Two-Track 50,000-Node White-Box AB Ladder (2026-12-21)
 
 All evaluations below used `eval/model_checkup.py` (Track 1: 1,600-position frozen `1,600v` MCTS Oracle `oracle_bench_1600.jsonl`, `sha256: deaee556e17d`; Track 2: `50,000` nodes/move, `200` games = `100` pairs on `ltc_validate_256.json`, `PolicyLmrMax=0, RazorMaxDepth=0, FutilityMaxDepth=0, AspirationMinDepth=16, AspirationDeltaBase=200`, `verify-games: PASS`, search depth parity `37–40` ply). *(Methodology note: future iterative white-box screening should use `stc_tune_256.json` rather than `ltc_validate_256.json` to keep the held-out LTC book free of candidate-selection bias.)*
