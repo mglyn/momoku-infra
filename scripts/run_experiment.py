@@ -184,8 +184,13 @@ def load_experiment_spec(spec_path: Path) -> dict[str, Any]:
             if req_vr not in vr or vr[req_vr] in (None, ""):
                 raise ValueError(f"Experiment spec {spec_path} value_relabel missing required field {req_vr!r}")
         beta_raw = vr["beta"]
-        if isinstance(beta_raw, bool) or not isinstance(beta_raw, (int, float)) or not math.isfinite(float(beta_raw)) or not (0.0 < float(beta_raw) <= 1.0):
-            raise ValueError(f"Experiment spec {spec_path} value_relabel.beta must be in (0, 1], got {beta_raw!r}")
+        if isinstance(beta_raw, bool) or not isinstance(beta_raw, (int, float)) or not math.isfinite(float(beta_raw)) or not (0.0 <= float(beta_raw) <= 1.0):
+            raise ValueError(f"Experiment spec {spec_path} value_relabel.beta must be in [0, 1], got {beta_raw!r}")
+        pbeta_raw = vr.get("policy_beta", 0.0)
+        if isinstance(pbeta_raw, bool) or not isinstance(pbeta_raw, (int, float)) or not math.isfinite(float(pbeta_raw)) or not (0.0 <= float(pbeta_raw) <= 1.0):
+            raise ValueError(f"Experiment spec {spec_path} value_relabel.policy_beta must be in [0, 1], got {pbeta_raw!r}")
+        if float(beta_raw) <= 0.0 and float(pbeta_raw) <= 0.0:
+            raise ValueError(f"Experiment spec {spec_path} value_relabel requires beta > 0 or policy_beta > 0")
     elif raw.get("value_relabel") is not None:
         raise ValueError(f"Experiment spec {spec_path} sets value_relabel without dataset_mode='value_relabel'")
     return raw
@@ -366,6 +371,12 @@ def _verify_reusable_dataset(
             raise RuntimeError(
                 f"Dataset {dataset_dir} value_relabel.beta={got_vr.get('beta')!r} != expected={exp_beta!r}"
             )
+        exp_pbeta = float(expected_value_relabel.get("policy_beta", 0.0))
+        got_pbeta = float(got_vr.get("policy_beta", 0.0))
+        if not _values_equal(got_pbeta, exp_pbeta):
+            raise RuntimeError(
+                f"Dataset {dataset_dir} value_relabel.policy_beta={got_pbeta!r} != expected={exp_pbeta!r}"
+            )
         exp_w = Path(str(expected_value_relabel["weight"]))
         if str(got_vr.get("weight_name") or "") != exp_w.name:
             raise RuntimeError(
@@ -381,6 +392,10 @@ def _verify_reusable_dataset(
         if not isinstance(cc, dict) or cc.get("pass") is not True or int(cc.get("checked") or 0) < 1:
             raise RuntimeError(
                 f"Dataset {dataset_dir} value_relabel is missing passing Momoku UCI crosscheck record: {cc!r}"
+            )
+        if exp_pbeta > 0.0 and (cc.get("policy_pass") is not True or int(cc.get("policy_checked") or 0) < 1):
+            raise RuntimeError(
+                f"Dataset {dataset_dir} value_relabel (policy_beta={exp_pbeta}) is missing passing Momoku UCI policy crosscheck record: {cc!r}"
             )
         pinned_src_bid = str(expected_value_relabel.get("source_dataset_build_id") or "").strip()
         if pinned_src_bid and str(got_vr.get("source_dataset_build_id") or "") != pinned_src_bid:
@@ -722,6 +737,7 @@ def run_experiment(
                 "--dst-dataset", str(dataset_dir),
                 "--weight", str(value_relabel_resolved["weight"]),
                 "--beta", str(value_relabel_resolved["beta"]),
+                "--policy-beta", str(value_relabel_resolved.get("policy_beta", 0.0)),
                 "--shard-prefix", str(value_relabel_resolved["shard_prefix"]),
                 "--threads", str(value_relabel_resolved.get("eval_threads", 16)),
                 "--crosscheck-samples", str(value_relabel_resolved.get("crosscheck_samples", 200)),

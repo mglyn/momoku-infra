@@ -1,0 +1,26 @@
+schema_version: 1
+experiment_id: distill_15m_off_vp
+dataset_mode: value_relabel
+hypothesis: >
+  Stockfish-style zero-knob bootstrap baseline (Step 1a): takes all 15,000,000 parity-clean
+  diverse boards of ds_exp14b_clean15m_parity_abbm10 (discarding all KataGo/b24 labels) and
+  relabels BOTH Value (beta=1.0) and Policy (policy_beta=1.0) 100% with OFFICIAL
+  (mix9svqfreestyle_bsmix.bin.lz4) static forward outputs verified against Momoku UCI eval +
+  policy, then trains Mix9s (440k) -> Mix9sVQ (32k) end-to-end. Verifies that our clean
+  training/VQ/export pipeline reproduces OFFICIAL near ~0 Elo on both True WB6 and Default
+  tracks, establishing a clean launchpad for Step 2 (Momoku AB search rescoring and
+  architecture upgrades).
+dataset_config: dataset.yaml
+stage1_config: stage1.yaml
+stage2_config: stage2.yaml
+value_relabel:
+  diagnostic_only: true
+  source_dataset: "${DATASETS_ROOT}/ds_exp14b_clean15m_parity_abbm10"
+  source_dataset_build_id: "20261224T052222Z_c45c192e"
+  weight: "${ASSETS_ROOT}/mix9svqfreestyle_bsmix.bin.lz4"
+  beta: 1.0
+  policy_beta: 1.0
+  shard_prefix: distill_15m_off_vp
+  eval_threads: 16
+  crosscheck_samples: 200
+pool_validations: []
