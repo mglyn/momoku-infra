@@ -112,6 +112,8 @@ class FullStepGraphRunner:
             return False
         if getattr(trainer, "kd_model", None) is not None:
             return False
+        if float(getattr(trainer, "l2sp_lambda", 0.0)) > 0.0:
+            return False
         if len(trainer.models) != 1 or len(trainer.optimizers) != 1 or "main" not in trainer.optimizers:
             return False
         if not isinstance(trainer.train_dataset, GpuKatagoTensorDataset):
