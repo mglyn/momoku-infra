@@ -88,6 +88,10 @@ def read_mix9svq_binary(
                 raise ValueError(
                     f"Decompressed Mix9sVQ payload exceeds cap ({MAX_DECOMPRESSED_BYTES} B): {p}"
                 )
+            if dctx.unused_data:
+                raise ValueError(
+                    f"Mix9sVQ LZ4 stream has {len(dctx.unused_data)} trailing byte(s) after frame end: {p}"
+                )
     else:
         if len(raw_file) > MAX_DECOMPRESSED_BYTES:
             raise ValueError(

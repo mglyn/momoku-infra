@@ -175,6 +175,13 @@ class TestMix9sVQDictionaryAndL2SP(unittest.TestCase):
                 self.assertEqual(meta["source_body_sha256"], orig_sha)
                 self.assertEqual(meta["roundtrip_body_sha256"], orig_sha)
 
+                # Verify trailing garbage after LZ4 frame is rejected (P2-02)
+                if comp:
+                    bad_lz4 = td_path / "trailing_garbage.bin.lz4"
+                    bad_lz4.write_bytes(bin_path.read_bytes() + b"\x00\x01\x02\x03")
+                    with self.assertRaises(ValueError):
+                        read_mix9svq_binary(bad_lz4)
+
                 # Verify forward pass produces exact same outputs before/after roundtrip
                 ckpt = torch.load(pt_path, map_location="cpu", weights_only=True)
                 reloaded = build_model("mix9svq_dictionary")
@@ -249,6 +256,7 @@ class TestMix9sVQDictionaryAndL2SP(unittest.TestCase):
                 self.assertTrue(torch.equal(p.detach(), base_sd[name]), f"Frozen param mutated: {name}")
 
     def test_l2sp_analytical_step_and_trainer_resume_guardrails(self):
+        from trainer.base import BaseTrainer
         from trainer.supervised import SupervisedTrainer
         from utils.file_utils import save_torch_ckpt
 
@@ -256,23 +264,7 @@ class TestMix9sVQDictionaryAndL2SP(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             anchor_pt = td_path / "anchor.pt"
-            save_torch_ckpt(str(anchor_pt), model)
-
-            # Build a tiny valid 8-row KataGo npz shard for SupervisedTrainer CPU smoke
-            n = 8
-            bin_inputs = np.zeros((n, 2, 15, 15), dtype=np.uint8)
-            for i in range(n):
-                bin_inputs[i, 0, 7, 7] = 1
-                bin_inputs[i, 1, 7, 8] = 1
-                if i > 0:
-                    bin_inputs[i, 0, 6 + (i % 3), 6 + (i // 3)] = 1
-            global_targets = np.tile(np.array([[0.5, 0.3, 0.2]], dtype=np.float32), (n, 1))
-            policy_targets = np.full((n, 1, 15, 15), 1.0 / 225.0, dtype=np.float32)
-
-            # Build a minimal dataset via batched_katago_numpy? Or test BaseTrainer L2-SP hooks directly
-            # plus full SupervisedTrainer with a lightweight custom registered dataset?
-            # Verify BaseTrainer L2-SP validation & exact decoupled formula first:
-            from trainer.base import BaseTrainer
+            save_torch_ckpt(str(anchor_pt), model.state_dict())
 
             # Check invalid l2sp_lambda values
             with self.assertRaises(ValueError):
@@ -313,18 +305,27 @@ class TestMix9sVQDictionaryAndL2SP(unittest.TestCase):
                     load_from=str(anchor_pt),
                 )
 
-            # Verify exact decoupled L2-SP shrinkage formula: p' = (1 - lr*lam)*p + (lr*lam)*anchor
-            p_anchor = torch.tensor([1.0, -2.0, 3.0], dtype=torch.float32)
-            p_cur = torch.tensor([2.0, -1.0, 1.0], dtype=torch.float32)
+            # Verify exact decoupled L2-SP shrinkage AND exact FP32 fixed-point at p == anchor (P2-01)
+            p_anchor = torch.tensor([15.96875, -2.0, 3.0], dtype=torch.float32)
+            p_fixed = p_anchor.clone()
+            p_cur = torch.tensor([15.0, -1.0, 1.0], dtype=torch.float32)
             dummy = object.__new__(BaseTrainer)
             dummy.l2sp_lambda = 0.25
             dummy._l2sp_anchors = [(p_cur, p_anchor.clone(), 0)]
-            expected = p_cur * (1.0 - 0.1 * 0.25) + p_anchor * (0.1 * 0.25)
+            expected = torch.lerp(p_cur, p_anchor, 0.1 * 0.25)
             dummy._apply_l2sp_after_optimizer([0.1])
             self.assertTrue(torch.allclose(p_cur, expected, atol=1e-7))
             metrics = dummy._l2sp_distance_metrics()
             self.assertAlmostEqual(float(metrics["l2sp_l2_dist"]), float((expected - p_anchor).norm()), places=6)
             self.assertAlmostEqual(float(metrics["l2sp_max_abs"]), float((expected - p_anchor).abs().max()), places=6)
+
+            # 1,000 repeated L2-SP steps at p == anchor must have ZERO FP32 drift
+            dummy_fp = object.__new__(BaseTrainer)
+            dummy_fp.l2sp_lambda = 0.1
+            dummy_fp._l2sp_anchors = [(p_fixed, p_anchor.clone(), 0)]
+            for _ in range(1000):
+                dummy_fp._apply_l2sp_after_optimizer([1e-4])
+            self.assertTrue(torch.equal(p_fixed, p_anchor), f"FP32 drift at anchor: {p_fixed} vs {p_anchor}")
 
             # Verify resume config check rejects changed lambda or anchor digest
             dummy._l2sp_anchor_sha256 = "a" * 64
@@ -335,6 +336,85 @@ class TestMix9sVQDictionaryAndL2SP(unittest.TestCase):
                 dummy._validate_l2sp_resume_config({"lambda": 0.25, "anchor_sha256": "b" * 64}, "state.pt")
             with self.assertRaises(RuntimeError):
                 dummy._validate_l2sp_resume_config(None, "state.pt")
+
+            # Real end-to-end SupervisedTrainer CPU run + save + resume with L2-SP & value_only (P2-03)
+            data_dir = td_path / "shards"
+            data_dir.mkdir()
+            n_rows = 8
+            # Valid non-overlapping 15x15 boards (packed uint8 3-ch format expected by gpu_katago_tensor)
+            boards_u8 = np.zeros((n_rows, 225, 3), dtype=np.uint8)
+            boards_u8[:, :, 0] = 1  # mask = 1 on all 15x15 cells
+            for i in range(n_rows):
+                boards_u8[i, 7 * 15 + 7, 1] = 1  # own stone at (7,7)
+                boards_u8[i, 7 * 15 + 8, 2] = 1  # opp stone at (8,7)
+                boards_u8[i, (5 + (i % 2)) * 15 + (5 + (i // 2)), 1] = 1  # unique non-overlapping own stone
+            packed = np.packbits(boards_u8.reshape(n_rows, 225 * 3), axis=1, bitorder="big")
+            pol_t = np.zeros((n_rows, 2, 226), dtype=np.int16)
+            pol_t[:, 0, 100] = 30000
+            val_t = np.zeros((n_rows, 64), dtype=np.float32)
+            # value_td_level=4 -> W, L, D in globalTargetsNC indices [0,1,2] / [3,4,5] / ...
+            val_t[:, 0] = 0.7
+            val_t[:, 1] = 0.2
+            val_t[:, 2] = 0.1
+            val_t[:, 3] = 0.7
+            val_t[:, 4] = 0.2
+            val_t[:, 5] = 0.1
+            val_t[:, 24] = 0.7
+            val_t[:, 25] = 0.2
+            val_t[:, 26] = 0.1
+            g_in = np.zeros((n_rows, 19), dtype=np.float32)
+            g_in[:, 5] = -1.0
+            np.savez(
+                data_dir / "shard_000.npz",
+                binaryInputNCHWPacked=packed,
+                globalInputNC=g_in,
+                policyTargetsNCMove=pol_t,
+                globalTargetsNC=val_t,
+            )
+
+            rundir = td_path / "l2sp_run"
+            common_kwargs = dict(
+                rundir=str(rundir),
+                batch_size=4,
+                gradient_accumulation_steps=1,
+                use_cpu=True,
+                performance_level=0,
+                dataset_type="gpu_katago_tensor",
+                train_datas=[str(data_dir)],
+                dataset_args={"rules": ["freestyle"], "rule": "freestyle", "boardsizes": 15, "apply_symmetry": False, "value_td_level": 0},
+                num_worker=0,
+                model_type="mix9svq_dictionary",
+                model_args={"freeze_mode": "value_only"},
+                load_from=str(anchor_pt),
+                optim_type="adamw",
+                learning_rate=1e-3,
+                weight_decay=0.0,
+                l2sp_lambda=10.0,
+                lr_scheduler_type="constant",
+                log_interval=1,
+                show_interval=10,
+                save_interval=2,
+                temp_save_interval=2,
+                val_interval=100,
+                ema_decay=0.9,
+            )
+            tr1 = SupervisedTrainer(iterations=2, **common_kwargs)
+            tr1.train()
+            self.assertEqual(tr1.state.iteration, 2)
+            # Verify frozen policy/trunk stayed bitwise identical to anchor, value moved
+            orig_sd = model.state_dict()
+            for k, p in tr1._unwrap(tr1.model).named_parameters():
+                if not p.requires_grad:
+                    self.assertTrue(torch.equal(p.detach().cpu(), orig_sd[k]), f"Frozen {k} mutated")
+            # Resume to iteration 4 with identical L2-SP config -> must succeed and stay anchored to step-0 anchor_pt
+            tr2 = SupervisedTrainer(iterations=4, **common_kwargs)
+            tr2.train()
+            self.assertEqual(tr2.state.iteration, 4)
+            self.assertEqual(tr2._l2sp_anchor_sha256, tr1._l2sp_anchor_sha256)
+            # Resuming with changed l2sp_lambda MUST fail loudly
+            bad_kwargs = dict(common_kwargs, iterations=6, l2sp_lambda=5.0)
+            with self.assertRaises(RuntimeError):
+                SupervisedTrainer(**bad_kwargs)
 
     def test_real_official_bit_exact_roundtrip_and_momoku_uci_parity(self):
         official = _find_local_official_weight()
@@ -432,19 +512,30 @@ class TestMix9sVQDictionaryAndL2SP(unittest.TestCase):
             self.assertLessEqual(max_wdl_diff, 0.002, f"WDL parity diff too high: {max_wdl_diff}")
             self.assertLessEqual(max_pol_diff, 0.002, f"Policy parity diff too high: {max_pol_diff}")
 
-            # Verify GPU Triton line encoder matches CPU encoder bit-for-bit when CUDA is available
-            if torch.cuda.is_available():
-                from model.mixnet_vq import _encode_boards_11_torch
+    def test_gpu_triton_line_encoder_bit_exact_parity(self):
+        """Directly test Triton `encode_boards_to_lines` vs CPU `_encode_boards_11_torch` (P2-04)."""
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA GPU required for direct Triton line-encoder parity test")
+        from model.mixnet_vq import _encode_boards_11_torch
+        from training.models.mix9.fused_lines import encode_boards_to_lines
 
-                boards_gpu = boards.cuda()
-                model_gpu = model.cuda()
-                codes_cpu = _encode_boards_11_torch(boards)
-                codes_gpu = model_gpu._resolve_line_encoding({"board_input": boards_gpu}).cpu()
-                self.assertTrue(torch.equal(codes_cpu, codes_gpu))
-                with torch.no_grad():
-                    out_gpu = model_gpu({"board_input": boards_gpu})
-                self.assertTrue(torch.allclose(out["value"], out_gpu["value"].cpu(), atol=1e-4))
-                self.assertTrue(torch.allclose(out["policy"], out_gpu["policy"].cpu(), atol=1e-4))
+        boards = torch.zeros((4, 2, 15, 15), dtype=torch.float32)
+        for bi, mvs in enumerate(
+            [
+                ["7,7"],
+                ["7,7", "7,8", "8,8", "6,6", "8,6"],
+                ["0,0", "14,14", "0,14", "14,0", "7,7", "7,8"],
+                ["2,3", "12,11", "4,5", "10,9", "6,7", "8,7", "5,4"],
+            ]
+        ):
+            stm = len(mvs) % 2
+            for ply, mv in enumerate(mvs):
+                x, y = (int(v) for v in mv.split(","))
+                boards[bi, 0 if (ply % 2) == stm else 1, y, x] = 1.0
+
+        codes_cpu = _encode_boards_11_torch(boards)
+        codes_triton = encode_boards_to_lines(boards.cuda()).cpu()
+        self.assertTrue(torch.equal(codes_cpu, codes_triton))
 
 
 if __name__ == "__main__":
