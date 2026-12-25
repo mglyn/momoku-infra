@@ -348,7 +348,7 @@ class TestMix9sVQDictionaryAndL2SP(unittest.TestCase):
                 boards_u8[i, 7 * 15 + 7, 1] = 1  # own stone at (7,7)
                 boards_u8[i, 7 * 15 + 8, 2] = 1  # opp stone at (8,7)
                 boards_u8[i, (5 + (i % 2)) * 15 + (5 + (i // 2)), 1] = 1  # unique non-overlapping own stone
-            packed = np.packbits(boards_u8.reshape(n_rows, 225 * 3), axis=1, bitorder="big")
+            packed = np.packbits(boards_u8.transpose(0, 2, 1), axis=2, bitorder="big")
             pol_t = np.zeros((n_rows, 2, 226), dtype=np.int16)
             pol_t[:, 0, 100] = 30000
             val_t = np.zeros((n_rows, 64), dtype=np.float32)
@@ -390,7 +390,7 @@ class TestMix9sVQDictionaryAndL2SP(unittest.TestCase):
                 learning_rate=1e-3,
                 weight_decay=0.0,
                 l2sp_lambda=10.0,
-                lr_scheduler_type="constant",
+                lr_scheduler_type="step",
                 log_interval=1,
                 show_interval=10,
                 save_interval=2,
@@ -399,7 +399,7 @@ class TestMix9sVQDictionaryAndL2SP(unittest.TestCase):
                 ema_decay=0.9,
             )
             tr1 = SupervisedTrainer(iterations=2, **common_kwargs)
-            tr1.train()
+            tr1.run()
             self.assertEqual(tr1.state.iteration, 2)
             # Verify frozen policy/trunk stayed bitwise identical to anchor, value moved
             orig_sd = model.state_dict()
@@ -408,12 +408,13 @@ class TestMix9sVQDictionaryAndL2SP(unittest.TestCase):
                     self.assertTrue(torch.equal(p.detach().cpu(), orig_sd[k]), f"Frozen {k} mutated")
             # Resume to iteration 4 with identical L2-SP config -> must succeed and stay anchored to step-0 anchor_pt
             tr2 = SupervisedTrainer(iterations=4, **common_kwargs)
-            tr2.train()
+            self.assertEqual(tr2.state.iteration, 2)
+            tr2.run()
             self.assertEqual(tr2.state.iteration, 4)
             self.assertEqual(tr2._l2sp_anchor_sha256, tr1._l2sp_anchor_sha256)
-            # Resuming with changed l2sp_lambda MUST fail loudly
+            # Resuming with changed l2sp_lambda MUST fail loudly on L2-SP config mismatch
             bad_kwargs = dict(common_kwargs, iterations=6, l2sp_lambda=5.0)
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(RuntimeError, "L2-SP configuration"):
                 SupervisedTrainer(**bad_kwargs)
 
     def test_real_official_bit_exact_roundtrip_and_momoku_uci_parity(self):
@@ -511,6 +512,14 @@ class TestMix9sVQDictionaryAndL2SP(unittest.TestCase):
             # UCI outputs rounded permille (resolution 0.001 -> max rounding diff 0.0005)
             self.assertLessEqual(max_wdl_diff, 0.002, f"WDL parity diff too high: {max_wdl_diff}")
             self.assertLessEqual(max_pol_diff, 0.002, f"Policy parity diff too high: {max_pol_diff}")
+
+            # Verify full OFFICIAL model forward parity across CPU and CUDA when GPU is available (P2-05)
+            if torch.cuda.is_available():
+                model_gpu = model.cuda()
+                with torch.no_grad():
+                    out_gpu = model_gpu({"board_input": boards.cuda()})
+                self.assertTrue(torch.allclose(out["value"], out_gpu["value"].cpu(), atol=1e-4))
+                self.assertTrue(torch.allclose(out["policy"], out_gpu["policy"].cpu(), atol=1e-4))
 
     def test_gpu_triton_line_encoder_bit_exact_parity(self):
         """Directly test Triton `encode_boards_to_lines` vs CPU `_encode_boards_11_torch` (P2-04)."""
