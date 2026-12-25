@@ -330,8 +330,8 @@ pools:
     opening_book: "paired with AB-v4-wide-50k IID shards [0, 350)"
     draw_policy: "drop_draw_cap, ply in [3, 95], late_keep_prob=1.0"
     format_version: 1
-    rows_raw: 0
-    notes: "Pure 400v noise-free KataGomo b24 MCTS teacher cache (mode: pure_b24_npz, zero AB value double-blending, zero policy pre-sharpening) for AB-v4-wide-50k IID shards [0, 350). Exact rows_raw and measured_stats populated after relabeling archive."
+    rows_raw: 2987502
+    notes: "Pure 400v noise-free KataGomo-opt b24 MCTS teacher cache (60 shards, 66,266 games, rejected=0, drawrate_missing=0, mean_wld=[0.3707, 0.3504, 0.2789], plan_sha256=b8dcbeb1c6335591, katago_sha256=31acc5ffd44cad6b) for AB-v4-wide-50k IID shards [0, 350). Cross-checked on 5,081 exact boards vs 0v b24 (v_corr=0.9681, strong_sign_agree=0.9936, policy_top1_agree=0.7127, mean_nz=16.01 vs 59.03)."
     defect_reason: ""
 
   TEACHER-dsv9-orphan:

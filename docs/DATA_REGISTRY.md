@@ -38,7 +38,7 @@ Every raw MCTS / Alpha-Beta selfplay batch and teacher cache MUST be registered 
 | **`TEACHER-mcts-gold-b24`** | **`active`** | `2026-12-16` | `7,822,582` | Paired `b24` 8-sym `vcf=1` teacher cache for `MCTS-v3-gold`. |
 | **`TEACHER-mcts-tight-b24`** | **`active`** | `2026-12-21` | `2,241,537` | Paired `b24` 8-sym `vcf=1` teacher cache for `MCTS-v5-tight` (`w1..w3`). |
 | **`TEACHER-ab-v4-wide-b24`** | **`active`** | `2026-12-24` | `15,289,689` | Verified paired `b24` 8-sym `vcf=1` teacher cache for `AB-v4-wide-50k` (`1,536` shards). |
-| **`TEACHER-ab-v4-400v-s350`** | **`active`** | `2026-12-25` | `pending` | Pure `400v` noise-free `KataGomo-opt b24` MCTS teacher cache (`mode: pure_b24_npz`, `--pure-mcts-teacher --group-by-game`) for `AB-v4-wide-50k` IID shards `[0, 350)`. |
+| **`TEACHER-ab-v4-400v-s350`** | **`active`** | `2026-12-25` | `2,987,502` | Pure `400v` noise-free `KataGomo-opt b24` MCTS teacher cache (`60` shards, `66,266` games, `mean_wld=[0.3707, 0.3504, 0.2789]`, `plan_sha256=b8dcbeb1c6335591`) for `AB-v4-wide-50k` IID shards `[0, 350)`. |
 | `TEACHER-ab-bal5-b24` | `quarantined` | `2026-12-23` | `8,655,724` | Paired with quarantined narrow-opening `AB-v3-bal5` pool. |
 | `TEACHER-dsv9-orphan` | **`deprecated`** | `2026-12-19` | `18,247,827` | Orphaned pure-`b24` teacher-only shards (`evalraw_out_dsv9`) without matching raw AB/MCTS source files. |
 
