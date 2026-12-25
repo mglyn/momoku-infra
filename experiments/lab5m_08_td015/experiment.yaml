@@ -1,0 +1,29 @@
+schema_version: 1
+experiment_id: lab5m_08_td015
+hypothesis: >
+  Single-variable terminal game-outcome supervision (Idea 1) on 5M lab scale vs lab5m_00_base. Identical to lab5m_00_base across all sources, quotas, 0v 8-sym b24 teachers, Policy targets, draw keep probs, and S1/S2 training hyperparams, EXCEPT setting mcts_td0_weight=0.15 and ab_td0_weight=0.15 so final Value blends 15% actual terminal game outcome WLD (0.85 * [0.75*b24 + 0.25*raw] + 0.15 * game_outcome). Tests whether explicit terminal-outcome grounding improves midgame/endgame Value calibration and real-clock playing strength without distorting Policy.
+dataset_config: dataset.yaml
+stage1_config: stage1.yaml
+stage2_config: stage2.yaml
+pool_validations:
+  - name: ab_v4_wide_50k
+    pool_dir: "${POOLS_ROOT}/ab_v4_wide_50k"
+    kind: ab
+    max_shards: 16
+    max_invalid_parity_frac: 0.0
+    max_early_near_mate: 0.25
+    momoku_crosscheck: true
+  - name: mcts_v3_gold_raw
+    pool_dir: "${POOLS_ROOT}/mcts_v3_gold"
+    kind: mcts
+    max_shards: 8
+    max_invalid_parity_frac: 0.20
+    max_early_near_mate: 0.65
+    momoku_crosscheck: true
+  - name: mcts_v5_tight_raw
+    pool_dir: "${POOLS_ROOT}/mcts_v5_tight"
+    kind: mcts
+    max_shards: 8
+    max_invalid_parity_frac: 0.22
+    max_early_near_mate: 0.65
+    momoku_crosscheck: true
