@@ -223,6 +223,36 @@ Zero-training diagnostic cleanly partitioning the `~100 Elo` gap between `P11_cl
    - In **`Default`**, the extra `-31.2 Elo` lag vs WB6 coincides with a `-3.03 ply` depth deficit (`24.93` vs `27.96`) alongside an uncalibrated Policy logit shift (`raw_logit_near_mean_shift = +1.816`, `recommended_policy_lmr_bias = 532`) and softer `cp_std` (`389` vs `434`), warranting controlled Policy-logit/pruning calibration verification once a non-distilled Value recipe is established.
 4. **Actionable Non-Distillation Research Direction**: Rather than distilling `OFFICIAL`, the next controlled experiments should test replacing or de-weighting the `75%` `0v KataGo b24` Value target with **AB-search-native, local-capacity-calibrated Value supervision** (e.g., higher AB 50k search `cp` weight / lower `ab_val_kd_alpha`, keeping `b24` primarily for Policy, plus temperature/softness calibration without global VCF shortcutting), combined with low rows/game board diversity.
 
+### 2.0h `distill_15m_off_vp` Zero-Knob `OFFICIAL (Value+Policy)` Bootstrap Baseline (2026-12-25)
+
+**Bootstrap Verification Baseline (`diagnostic_only: true`)**: Built via `scripts/run_experiment.py` (`dataset_mode: value_relabel`, `origin/main @ f698156`) from `ds_exp14b_clean15m_parity_abbm10` (`build_id: 20261224T052222Z_c45c192e`, `15,000,000` parity-clean diverse boards). Discards all KataGo/`b24` labels and relabels **both Value (`beta=1.0`) and Policy (`policy_beta=1.0`)** 100% with `OFFICIAL` (`mix9svqfreestyle_bsmix.bin.lz4`, `6bc0d1b0ff8e`) static forward outputs via C++20 AVX2 `datagen/nnue_batch_eval.cpp --with-policy`:
+- **Relabeled dataset (`ds_distill_15m_off_vp`, `build_id: 20261225T090218Z_45b5e2a5`, `525.3s`)**: `old_mean_wld = [0.35247, 0.30617, 0.34136]` → `new_mean_wld = [0.37882, 0.30752, 0.31366]`; `old_mean_top1 = 0.64354` → `new_mean_top1 = 0.40862`. Mandatory dual Momoku UCI `eval` + `policy` cross-check (`200` samples: `100` even + `100` odd ply): Value **`max_abs_diff = 0.000953 <= 0.0025` (`PASS`)**, Policy **`policy_max_abs_diff = 0.000500 <= 0.0025` (`PASS`)**.
+- **Trained model (`distill_15m_off_vp`, SHA-256 `f0949d9bf091caa4`)**: Exact `exp14b` S1 `440k` (`BS=2048`) + S2 `32k` (`BS=8192`) schedule on RTX 5090 D v2 (converged to S1 `v=0.0075, p=0.0409` → S2 `v=0.0074, p=0.0407`, `unVQ = 15,854`).
+
+**Oracle Track 1 (`oracle_bench_1600.jsonl`, `1,600v` MCTS)**:
+
+| Model | `Sp_all` | `MAE_v` | `RMSE_v` | `mean_d` | `cp_std` | `cp_p90` | `bal_D` | `bal_Sp` | `vct_Sp` | `dec_p90` | `Top-1` | `Top-3` | `Top1 Agree OFF` | `shift` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`OFFICIAL`** | `0.6864` | `0.3094` | `0.4396` | `0.2707` | `434.2` | `692.1` | `0.3718` | `0.1329` | `0.7317` | `1216.6` | `51.94%` | `77.00%` | `100.0%` | `+0.000` |
+| **`distill_15m_off_vp`** (`15M` `OFFICIAL V+P`) | **`0.6789`** | `0.3171` | **`0.4453`** | **`0.2719`** | **`407.1`** | **`662.4`** | **`0.3688`** | **`0.0939`** | **`0.7113`** | **`1143.6`** | `50.62%` | **`75.75%`** | **`81.44%`** | **`+0.840`** |
+| *Ref (§2.0g): `lab5m_09_offval100` (`5M` `V` only)* | *`0.6669`* | *`0.3213`* | *`0.4515`* | *`0.2777`* | *`389.0`* | *`601.1`* | *`0.3743`* | *`0.0642`* | *`0.7013`* | *`1070.9`* | *`51.38%`* | *`74.44%`* | *`71.88%`* | *`+1.816`* |
+
+*(Calibration vs `OFFICIAL`: `cp_scale_ratio = 0.9907` [`recommended_nnue_value_scale = 101`], `cp_p90_ratio = 0.9571`, `raw_logit_near_mean_shift = +0.840` [`recommended_policy_lmr_bias = 507`], `raw_logit_gap1_5_ratio = 0.9386`.)*
+
+**Real-Clock Double-Track Evaluation (`momoku@b7e8cc5`, `20+0.2` Clock, `500` games = `250` pairs on `stc_tune_256.json`, `2/2 verify-games: PASS`)**:
+
+| Matchup | **True `WB6` `20+0.2`** (`W/D/L`, `Δd`, `NPS`, `gsha`) | **Default `20+0.2`** (`W/D/L`, `Δd`, `NPS`, `gsha`) |
+|---|---:|---:|
+| *Ref (§2.0d): `exp14b` (`15M` KataGo/b24 labels) vs `OFFICIAL`* | *`-125.39 ± 27.46`* (`97/133/270`, `+0.04`) | *`-140.62 ± 19.63`* (`21/266/213`, `-1.76`) |
+| *Ref (§2.0g): `lab5m_09_offval100` (`5M` `V` only) vs `OFFICIAL`* | *`-57.50 ± 23.50`* (`127/164/209`, `+0.03`) | *`-88.74 ± 19.32`* (`53/269/178`, `-3.03`) |
+| **`distill_15m_off_vp` vs `OFFICIAL`** | **`+2.08 ± 22.78`** (`153/197/150`, **`-0.02`**, `+0.1%`, `a1dce5957778`) | **`-32.05 ± 18.42`** (`77/300/123`, **`-0.86`**, `-4.2%`, `8ccab2f8f87e`) |
+
+*(Pentanomials `[LL, LD, DD/WL, WD, WW]`: `wb6_vs_off [23, 48, 103, 55, 21]`, `score = 0.5030`, avg depth `16.70 vs 16.72`; `def_vs_off [15, 68, 119, 44, 4]`, `score = 0.4540`, avg depth `27.47 vs 28.33`.)*
+
+**Milestone Conclusions**:
+1. **End-to-End Training/VQ/Export Pipeline Verified at `0 Elo` Parity in True `WB6`**: On the exact `15M` board set of `exp14b` with identical S1 `440k` / S2 `32k` training hyperparameters and zero dataset-blending knobs, `distill_15m_off_vp` reaches **`+2.08 ± 22.78 Elo`** (`153/197/150`, `Δd = -0.02`, `NPS +0.1%`) vs `OFFICIAL` in True `WB6` (`+127.5` indirect point-estimate shift over `exp14b`'s `-125.39`). This eliminates trainer, optimizer, S1/S2 schedule, VQ quantization, exporter, and 15M board-coverage defects as causes of the historical `-100 Elo` WB6 plateau.
+2. **All-Time Default Clock Record (`-32.05 ± 18.42`) & Remaining Default-vs-WB6 Gap**: Default Clock improved by `+108.6` indirect points over `exp14b` (`-140.62 → -32.05`) and `+56.7` over `lab5m_09_offval100` (`-88.74 → -32.05`). The remaining `-32.05 ± 18.42` Default gap (vs `+2.08 ± 22.78` WB6) coincides with `-0.86 ply` depth (`27.47 vs 28.33`), `-4.2%` NPS, `raw_logit_near_mean_shift = +0.840`, and `81.44%` Policy Top-1 agreement — establishing a clean diagnostic baseline for both Default logit-gauge alignment and Stockfish-style Step 2 progression (`Momoku@09167aa` AB search rescoring / L2-SP anchor fine-tuning / architecture upgrades).
+
 ### 2.1 Two-Track 50,000-Node White-Box AB Ladder (2026-12-21)
 
 All evaluations below used `eval/model_checkup.py` (Track 1: 1,600-position frozen `1,600v` MCTS Oracle `oracle_bench_1600.jsonl`, `sha256: deaee556e17d`; Track 2: `50,000` nodes/move, `200` games = `100` pairs on `ltc_validate_256.json`, `PolicyLmrMax=0, RazorMaxDepth=0, FutilityMaxDepth=0, AspirationMinDepth=16, AspirationDeltaBase=200`, `verify-games: PASS`, search depth parity `37–40` ply). *(Methodology note: future iterative white-box screening should use `stc_tune_256.json` rather than `ltc_validate_256.json` to keep the held-out LTC book free of candidate-selection bias.)*
