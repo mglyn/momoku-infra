@@ -157,15 +157,15 @@ class TestAbTriBlend(unittest.TestCase):
             for d in (ab_dir, tea_pri_dir, tea_aux_dir):
                 d.mkdir()
 
-            # 1 game with 2 searched plies:
-            # ply 3 (W to move): normal non-mate credible bestmove at moves[3] = (8,8)
-            # ply 4 (B to move): winning mate at moves[4] = (9,7) (sc=25000 >= 20000)
-            moves = ["7,7", "7,8", "8,7", "8,8", "9,7"]
+            # Legal 9-ply Black five-in-a-row (row 7: x=7..11) with op=7 -> 2 searched plies:
+            # ply 7 (W to move): normal non-mate credible bestmove at moves[7] = (10,8)
+            # ply 8 (B to move): winning mate at moves[8] = (11,7) (sc=25000 >= 20000)
+            moves = ["7,7", "7,8", "8,7", "8,8", "9,7", "9,8", "10,7", "10,8", "11,7"]
             game = {
                 "v": 2,
                 "mv": moves,
-                "op": 3,
-                "sc": [0, 25000],  # ply 3: cp=0 -> raw_eval=[0.5,0.5,0]; ply 4: win_mate -> raw_eval=[1,0,0]
+                "op": 7,
+                "sc": [0, 25000],  # ply 7: cp=0 -> raw_eval=[0.5,0.5,0]; ply 8: win_mate -> raw_eval=[1,0,0]
                 "dp": [14, 14],
                 "bd": ["", ""],
                 "pt": [0, 0],
@@ -173,11 +173,11 @@ class TestAbTriBlend(unittest.TestCase):
                 "end": "five",
             }
             _write_ab_shard(ab_dir / "ab_0000.jsonl.gz", [game])
-            boards = _ab_boards_for_game(moves, op=3)
+            boards = _ab_boards_for_game(moves, op=7)
 
             # Distinct legal move cells per ply (neither occupied nor bestmove)
-            c_pri_0, c_aux_0, c_bm_0 = _cell(2, 2), _cell(3, 3), _cell(8, 8)
-            c_pri_1, c_aux_1, c_wm_1 = _cell(4, 4), _cell(5, 5), _cell(9, 7)
+            c_pri_0, c_aux_0, c_bm_0 = _cell(2, 2), _cell(3, 3), _cell(10, 8)
+            c_pri_1, c_aux_1, c_wm_1 = _cell(4, 4), _cell(5, 5), _cell(11, 7)
 
             pol_pri_0 = np.zeros(bd.HW, dtype=np.float32)
             pol_pri_0[c_pri_0] = 0.80
@@ -249,20 +249,20 @@ class TestAbTriBlend(unittest.TestCase):
             np.testing.assert_allclose(mf["ab"]["aux_teacher_mean_wld"], exp_aux_mean, atol=2e-4)
             np.testing.assert_allclose(mf["ab"]["teacher_mean_wld"], exp_tea_mean, atol=2e-4)
 
-            # Inspect emitted shard row by row (match by stone count: 3 stones = ply 3, 4 stones = ply 4)
+            # Inspect emitted shard row by row (match by stone count: 7 stones = ply 7, 8 stones = ply 8)
             with np.load(out_dir / "tri_0000.npz") as d:
                 bn = d["binaryInputNCHWPacked"].copy()
                 gt = d["globalTargetsNC"].copy()
                 pt = d["policyTargetsNCMove"][:, 0, : bd.HW].astype(np.float64) / 30000.0
             unp = np.unpackbits(bn[:, 1:3, :], axis=2, bitorder="big")[:, :, : bd.HW]
             plys = unp.sum(axis=(1, 2))
-            self.assertEqual(set(plys.tolist()), {3, 4})
+            self.assertEqual(set(plys.tolist()), {7, 8})
 
-            # Expected raw AB WLD for ply 3 (W to move, sc=0, outcome B win -> opp win -> [0,1,0]):
-            # prog = (3-3)/max(4-3, 1) = 0 -> lam = 0.75*(1-0) = 0.75 -> raw = 0.25*[0,1,0] + 0.75*[0.5,0.5,0] = [0.375, 0.625, 0]
+            # Expected raw AB WLD for ply 7 (W to move, sc=0, outcome B win -> opp win -> [0,1,0]):
+            # prog = (7-7)/max(8-7, 1) = 0 -> lam = 0.75*(1-0) = 0.75 -> raw = 0.25*[0,1,0] + 0.75*[0.5,0.5,0] = [0.375, 0.625, 0]
             raw_0 = np.array([0.375, 0.625, 0.0], dtype=np.float64)
             exp_wld_0 = 0.50 * np.array(wld_pri[0]) + 0.25 * np.array(wld_aux[0]) + 0.25 * raw_0
-            # Expected raw AB WLD for ply 4 (B to move, sc=25000 >= mate -> [1,0,0], outcome B win -> [1,0,0]):
+            # Expected raw AB WLD for ply 8 (B to move, sc=25000 >= mate -> [1,0,0], outcome B win -> [1,0,0]):
             raw_1 = np.array([1.0, 0.0, 0.0], dtype=np.float64)
             exp_wld_1 = 0.50 * np.array(wld_pri[1]) + 0.25 * np.array(wld_aux[1]) + 0.25 * raw_1
 
@@ -284,7 +284,7 @@ class TestAbTriBlend(unittest.TestCase):
             )
             for row_i in range(2):
                 ply = int(plys[row_i])
-                if ply == 3:
+                if ply == 7:
                     np.testing.assert_allclose(gt[row_i, 0:3], exp_wld_0, atol=2e-4)
                     np.testing.assert_allclose(pt[row_i], canon_pols[0], atol=5e-4)
                 else:
@@ -334,11 +334,11 @@ class TestAbTriBlend(unittest.TestCase):
             for d in (ab_dir, tea_pri_dir, tea_aux_dir):
                 d.mkdir()
 
-            moves = ["7,7", "7,8", "8,7", "8,8", "9,7"]
+            moves = ["7,7", "7,8", "8,7", "8,8", "9,7", "9,8", "10,7", "10,8", "11,7"]
             game = {
                 "v": 2,
                 "mv": moves,
-                "op": 3,
+                "op": 7,
                 "sc": [0, 50],
                 "dp": [14, 14],
                 "bd": ["", ""],
@@ -347,7 +347,7 @@ class TestAbTriBlend(unittest.TestCase):
                 "end": "five",
             }
             _write_ab_shard(ab_dir / "ab_0000.jsonl.gz", [game])
-            boards = _ab_boards_for_game(moves, op=3)
+            boards = _ab_boards_for_game(moves, op=7)
 
             p0 = np.zeros(bd.HW, dtype=np.float32)
             p0[_cell(1, 1)] = 1.0
@@ -423,9 +423,9 @@ class TestAbTriBlend(unittest.TestCase):
             for d in (mcts_dir, ab_dir, tea_mcts_dir, tea_ab_dir, tea_aux_dir, cache_dir):
                 d.mkdir()
 
-            # Shared exact 3-stone board (ply 3, W to move)
-            moves = ["7,7", "7,8", "8,7", "8,8"]
-            shared_board = _ab_boards_for_game(moves, op=3)[0]
+            # Legal 9-ply Black five-in-a-row; op=8 yields exact shared 8-stone board (ply 8, B to move)
+            moves = ["7,7", "7,8", "8,7", "8,8", "9,7", "9,8", "10,7", "10,8", "11,7"]
+            shared_board = _ab_boards_for_game(moves, op=8)[0]
 
             c_mcts, c_ab, c_aux = _cell(0, 0), _cell(1, 1), _cell(2, 2)
             p_mcts = np.zeros(bd.HW, dtype=np.float32)
@@ -438,7 +438,7 @@ class TestAbTriBlend(unittest.TestCase):
             _write_mcts_shard(mcts_dir / "m0.npz", [shared_board], [(0.50, 0.50, 0.0)], [c_mcts])
             _write_ab_shard(
                 ab_dir / "ab_0000.jsonl.gz",
-                [{"v": 2, "mv": moves, "op": 3, "sc": [0], "dp": [14], "bd": [""], "pt": [0], "w": "D", "end": "five"}],
+                [{"v": 2, "mv": moves, "op": 8, "sc": [0], "dp": [14], "bd": [""], "pt": [0], "w": "B", "end": "five"}],
             )
             _write_evalraw_teacher(tea_mcts_dir / "tm.npz", [shared_board], [(0.10, 0.80, 0.10)], [p_mcts])
             _write_evalraw_teacher(tea_ab_dir / "ta.npz", [shared_board], [(0.80, 0.10, 0.10)], [p_ab])
@@ -603,12 +603,12 @@ class TestAbTriBlend(unittest.TestCase):
             for d in (ab_dir, t_pri, t_aux):
                 d.mkdir()
 
-            moves = ["7,7", "7,8", "8,7", "8,8"]
+            moves = ["7,7", "7,8", "8,7", "8,8", "9,7", "9,8", "10,7", "10,8", "11,7"]
             _write_ab_shard(
                 ab_dir / "ab_0000.jsonl.gz",
-                [{"v": 2, "mv": moves, "op": 3, "sc": [0], "dp": [14], "bd": [""], "pt": [0], "w": "D", "end": "five"}],
+                [{"v": 2, "mv": moves, "op": 8, "sc": [0], "dp": [14], "bd": [""], "pt": [0], "w": "B", "end": "five"}],
             )
-            boards = _ab_boards_for_game(moves, op=3)
+            boards = _ab_boards_for_game(moves, op=8)
             p = np.zeros(bd.HW, dtype=np.float32)
             p[_cell(1, 1)] = 1.0
             _write_evalraw_teacher(t_pri / "p.npz", boards, [(0.4, 0.4, 0.2)], [p])
@@ -667,16 +667,40 @@ class TestAbTriBlend(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "ab_aux_pol_weight"):
                 runner._verify_reusable_dataset(out_dir, expected_cfg=bad_pol, verify_hashes=False)
 
-            # Legacy manifest lacking ab_aux_* keys must still match expected_cfg with 0.0
-            mf_path = out_dir / "manifest.json"
-            mf_legacy = json.loads(mf_path.read_text(encoding="utf-8"))
-            mf_legacy["config"].pop("ab_aux_val_weight", None)
-            mf_legacy["config"].pop("ab_aux_pol_weight", None)
-            mf_path.write_text(json.dumps(mf_legacy), encoding="utf-8")
-            zero_exp = json.loads(json.dumps(exp_cfg))
-            zero_exp["ab_aux_val_weight"] = 0.0
-            zero_exp["ab_aux_pol_weight"] = 0.0
-            runner._verify_reusable_dataset(out_dir, expected_cfg=zero_exp, verify_hashes=False)
+            # Realistic legacy single-teacher manifest (no ab_aux teacher, lacking ab_aux_* keys)
+            # must match expected_cfg with 0.0 AND reject non-zero expected ab_aux_* weights.
+            out_legacy = root / "out_legacy"
+            cfg_leg = bd.DatasetBuildConfig(
+                output_dir=str(out_legacy),
+                shard_prefix="leg",
+                teacher_sources=[
+                    bd.TeacherSourceSpec(name="pri", src_dir=str(t_pri), mode="evalraw_npz", target_scope="both"),
+                ],
+                raw_mcts_sources=[],
+                raw_ab_sources=[bd.RawAbSourceSpec(name="ab", src_dir=str(ab_dir), default_version=2)],
+                total_rows=1,
+                mcts_rows=0,
+                ab_rows=1,
+                ply_lt55_frac=1.0,
+                ply_ge55_frac=0.0,
+                min_ab_record_version=2,
+                workers=1,
+                overwrite=True,
+                auto_profile=False,
+            )
+            bd.run_build(cfg_leg)
+            mf_leg_path = out_legacy / "manifest.json"
+            mf_leg = json.loads(mf_leg_path.read_text(encoding="utf-8"))
+            leg_exp = json.loads(json.dumps(mf_leg["config"]))
+            mf_leg["config"].pop("ab_aux_val_weight", None)
+            mf_leg["config"].pop("ab_aux_pol_weight", None)
+            mf_leg_path.write_text(json.dumps(mf_leg), encoding="utf-8")
+            runner._verify_reusable_dataset(out_legacy, expected_cfg=leg_exp, verify_hashes=True)
+
+            leg_nonzero = json.loads(json.dumps(leg_exp))
+            leg_nonzero["ab_aux_val_weight"] = 0.25
+            with self.assertRaisesRegex(RuntimeError, "ab_aux_val_weight"):
+                runner._verify_reusable_dataset(out_legacy, expected_cfg=leg_nonzero, verify_hashes=False)
 
     def test_lab5m_06_and_07_single_variable_spec_parity(self):
         base_dir = ROOT / "experiments" / "lab5m_00_base"

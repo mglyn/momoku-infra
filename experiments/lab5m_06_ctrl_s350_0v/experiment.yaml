@@ -1,7 +1,7 @@
 schema_version: 1
 experiment_id: lab5m_06_ctrl_s350_0v
 hypothesis: >
-  Exact matched-shard [0, 350) 0v-teacher control on 5M lab scale. Identical to lab5m_00_base in teacher (0v 8-sym b24 evalraw on both MCTS and AB, with explicit mcts/ab target_scope isolation), quotas, blending, and S1/S2 training, EXCEPT slicing AB-v4-wide-50k to exact IID game shards [0, 350) (66,266 games). Enables two pure single-variable H2H attributions: (1) lab5m_06_ctrl_s350_0v vs lab5m_00_base isolates source-game decorrelation (66k vs 274k games at identical 4.61M unique boards and 0v teacher); (2) lab5m_05_ab400v vs lab5m_06_ctrl_s350_0v isolates pure 1-sym 400v replacing 8-sym 0v on the exact same [0, 350) shard slice.
+  Exact matched-shard [0, 350) 0v-teacher control on 5M lab scale. Matches lab5m_05_ab400v and lab5m_07_ab400v_triblend identically in AB shard slice [0, 350) (66,266 games), explicit target_scope isolation (mcts x 4, ab x 1), quotas, blending, and S1/S2 training, while using the 0v 8-sym b24 evalraw AB teacher (TEACHER-ab-v4-wide-b24, same deterministic 8-sym b24 teacher model as lab5m_00_base; note lab5m_00_base used default target_scope=both across all 5 identical-model 0v teachers). Enables two clean H2H attributions: (1) lab5m_06_ctrl_s350_0v vs lab5m_00_base isolates source-game decorrelation (66k vs 274k games at identical 4.61M unique boards and 0v b24 teacher); (2) lab5m_05_ab400v vs lab5m_06_ctrl_s350_0v isolates pure 1-sym 400v replacing 8-sym 0v on the exact same [0, 350) slice and scope layout.
 dataset_config: dataset.yaml
 stage1_config: stage1.yaml
 stage2_config: stage2.yaml
