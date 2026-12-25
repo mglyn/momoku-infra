@@ -669,20 +669,22 @@ def _load_replay_sample(
             gtgt_chunks.append(gt)
             collected += int(pk.shape[0])
 
-    # Pass 2: top up deficit from unpicked rows if uneven shard sizes left us short
+    # Pass 2: top up deficit from unpicked rows in chunks (handles heavy holdout exclusions, P2-06)
     if collected < target_rows and leftover_pool:
         for sp, rem_idx in leftover_pool:
-            if collected >= target_rows:
-                break
-            need = target_rows - collected
-            sel = rem_idx[: min(rem_idx.size, need + 64)]
-            pk, gi, pt, gt = _take_indices(sp, sel, need)
-            if pk.shape[0] > 0:
-                packed_chunks.append(pk)
-                gin_chunks.append(gi)
-                pol_chunks.append(pt)
-                gtgt_chunks.append(gt)
-                collected += int(pk.shape[0])
+            offset = 0
+            while collected < target_rows and offset < rem_idx.size:
+                need = target_rows - collected
+                chunk_len = min(rem_idx.size - offset, max(need + 64, 256))
+                sel = rem_idx[offset : offset + chunk_len]
+                offset += chunk_len
+                pk, gi, pt, gt = _take_indices(sp, sel, need)
+                if pk.shape[0] > 0:
+                    packed_chunks.append(pk)
+                    gin_chunks.append(gi)
+                    pol_chunks.append(pt)
+                    gtgt_chunks.append(gt)
+                    collected += int(pk.shape[0])
 
     if not packed_chunks:
         raise RuntimeError(f"Collected 0 replay rows from {replay_dir}")
@@ -804,6 +806,10 @@ def build_calibrated_ab_dataset(
         raise ValueError(f"replay_ratio must be in [0, 1), got {replay_ratio}")
     if replay_ratio > 0.0 and replay_dir is None:
         raise ValueError("replay_ratio > 0 requires --replay-dir")
+    if int(rows_per_shard) <= 0:
+        raise ValueError(f"rows_per_shard must be > 0, got {rows_per_shard}")
+    if int(batch_size) <= 0:
+        raise ValueError(f"batch_size must be > 0, got {batch_size}")
 
     # Fail fast before expensive GPU pass if output directory already contains stale shards (P1-03)
     for sub in ("tdata", "vdata"):

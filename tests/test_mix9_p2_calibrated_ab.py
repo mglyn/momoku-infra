@@ -99,16 +99,19 @@ def _make_five_in_a_row_game(*, extra_move_after_five: bool = False) -> dict:
 
 def _write_compact_replay_shard(path: Path, n_rows: int, seed: int) -> None:
     """Write a compact-schema OFFICIAL-relabeled KataGo shard ([N,1], [N,1,226], [N,27])."""
-    rng = np.random.default_rng(seed)
     planes = np.zeros((n_rows, 3, 225), dtype=np.uint8)
     planes[:, 0, :] = 1
-    for i in range(n_rows):
-        planes[i, 1, (i * 7) % 225] = 1
-        planes[i, 2, (i * 7 + 1) % 225] = 1
-    packed = np.packbits(planes, axis=2, bitorder="big")
-    g_in = np.where(rng.integers(0, 2, size=(n_rows, 1)) == 0, -1.0, 1.0).astype(np.float32)
     p_tgt = np.zeros((n_rows, 1, 226), dtype=np.int16)
-    p_tgt[:, 0, 112] = 30000
+    for i in range(n_rows):
+        own_c = (i * 7) % 225
+        opp_c = (i * 7 + 1) % 225
+        pol_c = (i * 7 + 2) % 225
+        planes[i, 1, own_c] = 1
+        planes[i, 2, opp_c] = 1
+        p_tgt[i, 0, pol_c] = 30000
+    packed = np.packbits(planes, axis=2, bitorder="big")
+    # 2 stones on board (1 own, 1 opp) => Black to move (-1.0 in KataGo globalInputNC[:, 5])
+    g_in = np.full((n_rows, 1), -1.0, dtype=np.float32)
     g_tgt = np.zeros((n_rows, 27), dtype=np.float32)
     for td in range(5):
         g_tgt[:, td * 4 : td * 4 + 3] = np.array([0.4, 0.3, 0.3], dtype=np.float32)
@@ -330,6 +333,14 @@ class TestP2CalibratedAbDataset(unittest.TestCase):
                     self.assertTrue(np.array_equal(v0, v4))
                     self.assertTrue(np.allclose(v0.sum(axis=1), 1.0, atol=1e-5))
                     self.assertTrue(np.all(p0.sum(axis=1) == 30000))
+                    # Explicitly verify zero policy mass on occupied cells & valid STM parity (P3-04)
+                    own_u8 = np.unpackbits(b0[:, 0, :], axis=1, count=225, bitorder="big")
+                    opp_u8 = np.unpackbits(b0[:, 1, :], axis=1, count=225, bitorder="big")
+                    occ = (own_u8 != 0) | (opp_u8 != 0)
+                    self.assertTrue(np.all(p0[occ] == 0))
+                    n_stones = own_u8.sum(axis=1) + opp_u8.sum(axis=1)
+                    expected_stm = np.where((n_stones % 2) == 0, -1.0, 1.0)
+                    self.assertTrue(np.allclose(stm0.reshape(-1), expected_stm))
 
             # Verify SupervisedTrainer trains 2 L2-SP value_only steps directly on built shards
             rundir = td_p / "p2_smoke_run"
