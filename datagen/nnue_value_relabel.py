@@ -714,6 +714,7 @@ def relabel_dataset_values(
                 exclude_keys=None,
                 expected_shard_sha256s=new_shard_shas,
                 require_valid_stone_parity=require_parity,
+                require_policy_lse=save_policy_lse,
                 workers=max(1, int(audit_workers)),
                 collect_profile_chunks=True,
                 profile_d4_keep_prob=d4_keep_prob,

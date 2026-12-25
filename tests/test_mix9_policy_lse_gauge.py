@@ -1,7 +1,6 @@
 """Unit tests for per-position Policy LSE gauge pinning (PR #57)."""
 from __future__ import annotations
 
-import json
 import math
 import sys
 import tempfile
@@ -48,6 +47,7 @@ except ImportError:  # pragma: no cover - CPU-only / non-torch test environments
 
 
 def _write_minimal_shard(path: Path, n: int = 8, *, include_lse: bool = False, lse_vals: np.ndarray | None = None):
+    """Write a production-schema-valid 15x15 KataGo NPZ shard (even ply=2, stm=-1, 27-col globalTargetsNC)."""
     hw = bd.HW
     bn = np.zeros((n, 3, bd.PACKED_BYTES), dtype=np.uint8)
     mask_bits = np.ones((n, hw), dtype=np.uint8)
@@ -59,10 +59,12 @@ def _write_minimal_shard(path: Path, n: int = 8, *, include_lse: bool = False, l
         opp_bits[i, 100 + (i % 10)] = 1
     bn[:, 1, :] = np.packbits(own_bits, axis=1, bitorder="big")
     bn[:, 2, :] = np.packbits(opp_bits, axis=1, bitorder="big")
-    gi = np.ones((n, 1), dtype=np.int8)
-    gt = np.zeros((n, 19), dtype=np.float32)
+    # Even ply (1 own, 1 opp): Black to move -> stm = -1 under Freestyle parity contract
+    gi = np.full((n, 1), -1, dtype=np.int8)
+    gt = np.zeros((n, 27), dtype=np.float32)
     for slot in vr.TD_VALUE_SLOTS:
         gt[:, slot : slot + 3] = np.array([0.4, 0.3, 0.3], dtype=np.float32)
+    gt[:, 25:27] = 1.0
     pt = np.zeros((n, 1, hw + 1), dtype=np.int16)
     pt[:, 0, 50] = 30000
     payload = {
@@ -86,16 +88,16 @@ class TestPolicyLseLoss(unittest.TestCase):
         torch.manual_seed(0)
         b, h, w = 4, 15, 15
         board = torch.zeros((b, 2, h, w), dtype=torch.int8)
-        # Row 0: 2 stones (normal)
+        # Row 0: even ply=2 (1 own, 1 opp)
         board[0, 0, 7, 7] = 1
         board[0, 1, 7, 8] = 1
-        # Row 1: 3 stones (normal)
+        # Row 1: odd ply=3 (1 own, 2 opp — valid STM parity)
         board[1, 0, 3, 3] = 1
         board[1, 1, 3, 4] = 1
-        board[1, 0, 4, 4] = 1
+        board[1, 1, 4, 4] = 1
         # Row 2: empty board (ply == 0) -> must be masked out!
-        # Row 3: normal stones, but non-finite target -> must be masked out!
-        board[3, 0, 5, 5] = 1
+        # Row 3: odd ply=1 (0 own, 1 opp), non-finite target -> must be masked out!
+        board[3, 1, 5, 5] = 1
 
         logits = torch.randn((b, 1, h, w), dtype=torch.float32, requires_grad=True)
         # Put huge logits on occupied cells of row 0 to verify occupied cells are excluded
@@ -175,7 +177,7 @@ class TestPolicyLseLoss(unittest.TestCase):
 
 @unittest.skipIf(torch is None, "torch not installed")
 class TestGpuKatagoTensorPolicyLse(unittest.TestCase):
-    def test_loads_policy_lse_and_rejects_mixed_shards(self):
+    def test_loads_policy_lse_rejects_mixed_and_preserves_legacy_resume_signature(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             s0 = root / "s0.npz"
@@ -193,12 +195,30 @@ class TestGpuKatagoTensorPolicyLse(unittest.TestCase):
                 batch_size=4,
             )
             self.assertIsNotNone(ds.policy_lse)
-            idx = torch.tensor([0, 3, 5, 7], dtype=torch.int64)
-            syms = torch.tensor([0, 3, 5, 7], dtype=torch.int32)
+            idx_dev = ds.device if ds.storage_tier == "gpu_vram" else torch.device("cpu")
+            idx = torch.tensor([0, 3, 5, 7], dtype=torch.int64, device=idx_dev)
+            syms = torch.tensor([0, 3, 5, 7], dtype=torch.int32, device=idx_dev)
             batch = ds.assemble_batch(idx, syms)
             self.assertIn("policy_lse", batch)
             expected = np.array([10.1, 10.4, 11.2, 11.4], dtype=np.float32)
             np.testing.assert_allclose(batch["policy_lse"].cpu().numpy(), expected, rtol=0, atol=1e-6)
+
+            # On CUDA+Triton gpu_vram tier, verify static fullstep gather matches assemble_batch row-for-row
+            if ds.storage_tier == "gpu_vram":
+                static_b, perm_b, sym_b, off_gpu = ds.allocate_static_fullstep_buffers()
+                ds.fill_static_epoch_buffers(0, perm_b, sym_b)
+                ds.gather_into_static_batch(static_b, perm_b, sym_b, off_gpu, advance_offset=False)
+                ref_b = ds.assemble_batch(perm_b[:4], sym_b[:4] if sym_b is not None else None)
+                np.testing.assert_allclose(
+                    static_b["policy_lse"].cpu().numpy(),
+                    ref_b["policy_lse"].cpu().numpy(),
+                    rtol=0,
+                    atol=1e-6,
+                )
+
+            # LSE stream MUST tag has_policy_lse=True in signature_state
+            lse_sig = ds._build_partitioned_stream().signature_state()
+            self.assertIs(lse_sig.get("has_policy_lse"), True)
 
             # Mixed shards (one with policyLseN, one without) MUST fail closed
             s_nolse = root / "s_nolse.npz"
@@ -206,14 +226,45 @@ class TestGpuKatagoTensorPolicyLse(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "mixed shards"):
                 GpuKatagoTensorDataset([str(s0), str(s_nolse)], boardsizes={(15, 15)}, batch_size=4)
 
-            # Legacy shards without policyLseN MUST still load cleanly without policy_lse key
+            # Legacy shards without policyLseN MUST keep legacy signature_state (no has_policy_lse key)
             ds_legacy = GpuKatagoTensorDataset([str(s_nolse)], boardsizes={(15, 15)}, batch_size=4)
             self.assertIsNone(ds_legacy.policy_lse)
-            b_leg = ds_legacy.assemble_batch(torch.tensor([0, 1], dtype=torch.int64))
+            legacy_sig = ds_legacy._build_partitioned_stream().signature_state()
+            self.assertNotIn("has_policy_lse", legacy_sig)
+            self.assertNotEqual(legacy_sig, lse_sig)
+            leg_dev = ds_legacy.device if ds_legacy.storage_tier == "gpu_vram" else torch.device("cpu")
+            b_leg = ds_legacy.assemble_batch(torch.tensor([0, 1], dtype=torch.int64, device=leg_dev))
             self.assertNotIn("policy_lse", b_leg)
 
 
 class TestRelabelAndSpecPolicyLse(unittest.TestCase):
+    def test_audit_rejects_mixed_policy_lse_shards_and_enforces_require_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mixed_dir = root / "mixed_ds"
+            mixed_dir.mkdir()
+            _write_minimal_shard(mixed_dir / "sh_0000.npz", n=4, include_lse=True)
+            _write_minimal_shard(mixed_dir / "sh_0001.npz", n=4, include_lse=False)
+            aud_mix = bd.audit_dataset_from_disk(
+                mixed_dir, expected_total_rows=8, policy_sum=30000, require_valid_stone_parity=True
+            )
+            self.assertFalse(aud_mix["pass"])
+            self.assertTrue(any("Mixed policyLseN" in v for v in aud_mix["violations"]))
+
+            # Homogeneous legacy dir passes default & require_policy_lse=False, fails require_policy_lse=True
+            leg_dir = root / "leg_ds"
+            leg_dir.mkdir()
+            _write_minimal_shard(leg_dir / "sh_0000.npz", n=4, include_lse=False)
+            aud_leg_ok = bd.audit_dataset_from_disk(
+                leg_dir, expected_total_rows=4, policy_sum=30000, require_valid_stone_parity=True, require_policy_lse=False
+            )
+            self.assertTrue(aud_leg_ok["pass"], aud_leg_ok["violations"])
+            aud_leg_req = bd.audit_dataset_from_disk(
+                leg_dir, expected_total_rows=4, policy_sum=30000, require_valid_stone_parity=True, require_policy_lse=True
+            )
+            self.assertFalse(aud_leg_req["pass"])
+            self.assertTrue(any("require_policy_lse=True" in v for v in aud_leg_req["violations"]))
+
     def test_relabel_saves_policy_lse_and_enforces_provenance(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -322,14 +373,17 @@ class TestRelabelAndSpecPolicyLse(unittest.TestCase):
             c_cfg = yaml.safe_load((cand_dir / st).read_text(encoding="utf-8"))
             self.assertEqual(c_cfg["loss_args"]["policy_reg_lambda"], 0.0)
             self.assertAlmostEqual(c_cfg["loss_args"]["policy_lse_lambda"], 0.02)
-            # Every non-LSE training hyperparameter must remain identical
+            # Compare every non-LSE loss_arg (e.g. value_policy_ratio, value_direction_lambda, vq_lambda)
+            b_la = {k: v for k, v in b_cfg["loss_args"].items() if k not in ("policy_reg_lambda", "policy_lse_lambda")}
+            c_la = {k: v for k, v in c_cfg["loss_args"].items() if k not in ("policy_reg_lambda", "policy_lse_lambda")}
+            self.assertEqual(b_la, c_la, f"Unexpected loss_args drift in {st}")
             b_cmp = {k: v for k, v in b_cfg.items() if k not in ("train_datas", "loss_args")}
             c_cmp = {k: v for k, v in c_cfg.items() if k not in ("train_datas", "loss_args")}
             self.assertEqual(b_cmp, c_cmp, f"Non-LSE drift in {st}")
 
 
 class TestModelCheckupPlyRawLogitDrift(unittest.TestCase):
-    def test_calibration_flags_ply_slope_drift_even_when_global_shift_zero(self):
+    def test_calibration_distinguishes_ply_slope_drift_from_uniform_global_shift(self):
         def _prof(near_all, by_ply):
             return {
                 "label": "M",
@@ -342,9 +396,9 @@ class TestModelCheckupPlyRawLogitDrift(unittest.TestCase):
                 },
             }
 
-        ref = _prof(2.68, {"0-12": 2.54, "56+": 3.20})
+        ref = _prof(2.68, {"0-12": 2.54, "25-36": 2.62, "56+": 3.20})
         # Global near_mean matches (2.68), but opening is +1.40 and endgame is -1.54 (like B1_shift!)
-        drifted = _prof(2.68, {"0-12": 3.94, "56+": 1.66})
+        drifted = _prof(2.68, {"0-12": 3.94, "25-36": 2.10, "56+": 1.66})
         cal = mc.compute_calibration_vs_reference(drifted, ref)
         self.assertEqual(cal["raw_logit_near_mean_shift"], 0.0)
         self.assertAlmostEqual(cal["raw_logit_near_mean_shift_by_ply"]["0-12"], 1.40, places=4)
@@ -352,8 +406,16 @@ class TestModelCheckupPlyRawLogitDrift(unittest.TestCase):
         self.assertAlmostEqual(cal["raw_logit_ply_slope_drift"], -2.94, places=4)
         self.assertTrue(any("raw_logit_ply_gauge_drift" in w for w in cal["warnings"]))
 
+        # Pure uniform +0.84 global shift across all ply bands MUST trigger global gauge warning ONLY, NOT ply_gauge_drift!
+        uniform = _prof(2.68 + 0.84, {"0-12": 2.54 + 0.84, "25-36": 2.62 + 0.84, "56+": 3.20 + 0.84})
+        cal_u = mc.compute_calibration_vs_reference(uniform, ref)
+        self.assertAlmostEqual(cal_u["raw_logit_near_mean_shift"], 0.84, places=4)
+        self.assertAlmostEqual(cal_u["raw_logit_ply_slope_drift"], 0.0, places=4)
+        self.assertTrue(any("raw_logit_gauge_drift" in w for w in cal_u["warnings"]))
+        self.assertFalse(any("raw_logit_ply_gauge_drift" in w for w in cal_u["warnings"]))
+
         # Aligned candidate triggers zero ply-gauge warnings
-        aligned = _prof(2.68, {"0-12": 2.60, "56+": 3.15})
+        aligned = _prof(2.68, {"0-12": 2.60, "25-36": 2.65, "56+": 3.15})
         cal_ok = mc.compute_calibration_vs_reference(aligned, ref)
         self.assertFalse(any("raw_logit_ply_gauge_drift" in w for w in cal_ok["warnings"]))
 

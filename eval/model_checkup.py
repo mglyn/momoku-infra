@@ -922,14 +922,18 @@ def compute_calibration_vs_reference(
             f"(distorts Policy-LMR slope and policy-vs-history ordering ratio)"
         )
     if shift_by_ply:
-        max_band_abs = max(abs(v) for v in shift_by_ply.values())
-        if max_band_abs > 0.50 or (ply_slope_drift is not None and abs(ply_slope_drift) > 0.75):
+        vals = list(shift_by_ply.values())
+        ply_shift_spread = max(vals) - min(vals)
+        max_centered_abs = (
+            max(abs(v - logit_shift) for v in vals) if logit_shift is not None else 0.0
+        )
+        if ply_shift_spread > 0.75 or max_centered_abs > 0.50:
             warnings.append(
                 f"raw_logit_ply_gauge_drift: near_mean shift by ply={shift_by_ply} "
-                f"(slope_drift={ply_slope_drift:+.3f}; global bias shift cannot fix per-ply drift, "
-                f"pin per-position policy_lse during training)"
+                f"(spread={ply_shift_spread:.3f}, slope_drift={ply_slope_drift:+.3f}; "
+                f"global bias shift cannot fix per-ply drift, pin per-position policy_lse during training)"
                 if ply_slope_drift is not None
-                else f"raw_logit_ply_gauge_drift: near_mean shift by ply={shift_by_ply}"
+                else f"raw_logit_ply_gauge_drift: near_mean shift by ply={shift_by_ply} (spread={ply_shift_spread:.3f})"
             )
 
     return {

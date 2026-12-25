@@ -283,7 +283,7 @@ class _GpuTensorResumeStream:
             file_identities.append([ap, int(st.st_size), int(st.st_mtime_ns)])
         ctx = getattr(ds, "runtime_context", None)
         seed = 42 if ctx is None else int(ctx.seed)
-        return {
+        sig = {
             "kind": "gpu_katago_tensor_stream_v1",
             "files": file_identities,
             "num_rows": int(ds.num_rows),
@@ -294,10 +294,13 @@ class _GpuTensorResumeStream:
             "apply_symmetry": ds.apply_symmetry,
             "shuffle": bool(ds.shuffle),
             "drop_last": bool(ds.drop_last),
-            "has_policy_lse": ds.policy_lse is not None,
             "storage_tier": ds.storage_tier,
             "seed": seed,
         }
+        # Only tag LSE-bearing streams so legacy checkpoints without policyLseN resume seamlessly.
+        if ds.policy_lse is not None:
+            sig["has_policy_lse"] = True
+        return sig
 
     def state_dict(self) -> dict:
         return {

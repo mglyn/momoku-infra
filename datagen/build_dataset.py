@@ -3187,6 +3187,7 @@ def audit_dataset_from_disk(
     ab_ge80_draw_cap_frac: float | None = None,
     max_draw_cap_ge80_frac: float | None = None,
     require_valid_stone_parity: bool = False,
+    require_policy_lse: bool | None = None,
     workers: int = 0,
     collect_profile_chunks: bool = False,
     profile_d4_keep_prob: float = 0.0,
@@ -3230,7 +3231,8 @@ def audit_dataset_from_disk(
                 gt_raw = z["globalTargetsNC"]
                 pt_raw = z["policyTargetsNCMove"]
                 validate_npz_shard_schema(bn_raw, gi_raw, gt_raw, pt_raw, rel_name)
-                if "policyLseN" in z.files:
+                has_lse = "policyLseN" in z.files
+                if has_lse:
                     lse_raw = z["policyLseN"]
                     if lse_raw.ndim != 1 or int(lse_raw.shape[0]) != int(bn_raw.shape[0]):
                         raise ValueError(
@@ -3311,6 +3313,7 @@ def audit_dataset_from_disk(
             "violations": shard_violations,
             "ok": True,
             "n": n,
+            "has_policy_lse": has_lse,
             "bad_board": s_bad_board,
             "bad_stm": s_bad_stm,
             "bad_wld": s_bad_wld,
@@ -3347,12 +3350,19 @@ def audit_dataset_from_disk(
     ply_hist = np.zeros(226, dtype=np.int64)
     actual_shas: dict[str, str] = {}
     profile_chunks: list[dict[str, Any]] = []
+    lse_present_shards: list[str] = []
+    lse_absent_shards: list[str] = []
 
     for sr in shard_results:
         actual_shas[sr["rel_name"]] = sr["sha"]
         violations.extend(sr["violations"])
         if not sr["ok"]:
             continue
+        if sr["n"] > 0:
+            if sr.get("has_policy_lse"):
+                lse_present_shards.append(sr["rel_name"])
+            else:
+                lse_absent_shards.append(sr["rel_name"])
         total_rows += sr["n"]
         bad_board_rows += sr["bad_board"]
         bad_stm_rows += sr["bad_stm"]
@@ -3367,6 +3377,20 @@ def audit_dataset_from_disk(
         ply_hist += sr["ply_hist"]
         if collect_profile_chunks and sr["prof_chunk"] is not None:
             profile_chunks.append(sr["prof_chunk"])
+
+    if lse_present_shards and lse_absent_shards:
+        violations.append(
+            f"Mixed policyLseN presence across shards: present in {len(lse_present_shards)} "
+            f"(e.g. {lse_present_shards[0]}), missing in {len(lse_absent_shards)} (e.g. {lse_absent_shards[0]})"
+        )
+    if require_policy_lse is True and lse_absent_shards:
+        violations.append(
+            f"require_policy_lse=True but {len(lse_absent_shards)} shard(s) lack policyLseN (e.g. {lse_absent_shards[0]})"
+        )
+    elif require_policy_lse is False and lse_present_shards:
+        violations.append(
+            f"require_policy_lse=False but {len(lse_present_shards)} shard(s) contain policyLseN (e.g. {lse_present_shards[0]})"
+        )
 
     if bad_board_rows > 0:
         violations.append(f"Found {bad_board_rows} invalid board rows on disk")
